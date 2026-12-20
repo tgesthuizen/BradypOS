@@ -63,7 +63,30 @@ function(add_itest_binary name)
   )
 endfunction()
 
-set(ITEST_BINARIES itest_thread itest_ipc itest_alarm)
+# Suite selection. Default: the standard integration suites, or the IPC
+# payload distribution when BRADYPOS_PAYLOAD_TESTS=ON. The cache variable
+# BRADYPOS_ITEST_SUITES overrides the list entirely (semicolon-separated);
+# tests/run-integration-tests.sh --per-suite uses it to build single-suite
+# images for hang isolation. Always pass -D or -U for this variable explicitly
+# when reconfiguring: a stale cache entry would otherwise persist.
+if(BRADYPOS_PAYLOAD_TESTS)
+  # NOTE: binary names must be at most 15 characters: the romfs driver
+  # (lib/romfs/romfs.c, romfs_file_info) reads only the first 16 bytes of
+  # each filename (char name[16] in lib/romfs/include/romfs.h), so longer
+  # names cannot be opened and root silently skips their /etc/inittab spawn.
+  set(_itest_default_suites
+    itest_payctl
+    itest_pshint
+    itest_pgrant
+    itest_pctrl
+    itest_presvd
+    itest_pcomp)
+else()
+  set(_itest_default_suites itest_thread itest_ipc itest_alarm)
+endif()
+set(BRADYPOS_ITEST_SUITES "${_itest_default_suites}" CACHE STRING
+  "Semicolon-separated list of integration test suites to build into the image (overrides the default list)")
+set(ITEST_BINARIES ${BRADYPOS_ITEST_SUITES})
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()

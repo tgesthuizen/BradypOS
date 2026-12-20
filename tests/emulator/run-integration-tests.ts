@@ -17,6 +17,13 @@
  *   exit 2  timeout / deadlock / no manifest   (prints "TESTS FAILED")
  *   exit 3  emulator fault (e.g. breakpoint loop)
  *
+ * Every exit path also prints a final verdict line:
+ *   DISTRIBUTION RESULT: PASS (all N suites reported, M cases passed)
+ *   DISTRIBUTION RESULT: FAIL (<reason>, missing suites: ...)
+ * This is the distribution contract (see tests/README.md): the
+ * distribution is considered failing unless every suite reports
+ * ITEST-DONE with all cases PASS.
+ *
  * Usage:
  *   tsx run-integration-tests.ts --image <file.hex> --manifest <file>
  *                                [--timeout-ms <ms>] [--max-instructions <n>]
@@ -119,6 +126,7 @@ const expectedSuites: string[] = (
 
 if (expectedSuites.length === 0) {
   console.error(`TESTS FAILED: manifest ${args.manifest} lists no suites`);
+  console.error('DISTRIBUTION RESULT: FAIL (manifest lists no suites)');
   process.exit(2);
 }
 
@@ -205,7 +213,7 @@ mcu.onBreak = (code: number) => {
   );
   if (breakCount > 50) {
     console.error('TESTS FAILED: too many breakpoints (crash loop?)');
-    process.exit(3);
+    verdict(3, 'emulator breakpoint loop (crash?)');
   }
 };
 
@@ -213,6 +221,34 @@ mcu.core.PC = 0x10000000;
 
 function allSuitesDone(): boolean {
   return expectedSuites.every((s) => suites.get(s)?.done === true);
+}
+
+/** Names of expected suites that have not reported ITEST-DONE yet. */
+function missingSuites(): string[] {
+  return expectedSuites.filter((s) => suites.get(s)?.done !== true);
+}
+
+function countPassedCases(): number {
+  let n = 0;
+  for (const st of suites.values()) {
+    for (const v of st.results.values()) if (v === 'PASS') n++;
+  }
+  return n;
+}
+
+/** Final verdict line + exit, implementing the distribution contract. */
+function verdict(code: number, reason: string): never {
+  if (code === 0) {
+    console.log(
+      `DISTRIBUTION RESULT: PASS (all ${expectedSuites.length} suites reported, ${countPassedCases()} cases passed)`,
+    );
+  } else {
+    const missing = missingSuites();
+    const missingStr =
+      missing.length > 0 ? `, missing suites: ${missing.join(',')}` : '';
+    console.error(`DISTRIBUTION RESULT: FAIL (${reason}${missingStr})`);
+  }
+  process.exit(code);
 }
 
 function dumpState() {
@@ -269,22 +305,23 @@ while (true) {
     const code = evaluate();
     if (code === 0) {
       console.log('ALL TESTS PASSED');
+      verdict(0, '');
     } else {
       console.log('TESTS FAILED');
       dumpState();
+      verdict(1, 'case failures or protocol problems (see above)');
     }
-    process.exit(code);
   }
   const elapsedWall = Date.now() - startWall;
   if (elapsedWall > args.timeoutMs) {
     console.error(`TESTS FAILED: timeout after ${elapsedWall} ms wall clock`);
     dumpState();
-    process.exit(2);
+    verdict(2, `timeout after ${elapsedWall} ms wall clock`);
   }
   if (executed >= args.maxInstructions) {
     console.error(`TESTS FAILED: instruction budget of ${args.maxInstructions} exhausted`);
     dumpState();
-    process.exit(2);
+    verdict(2, `instruction budget of ${args.maxInstructions} exhausted (hang or idle wedge)`);
   }
   if (mcu.core.waiting) {
     const { nanosToNextAlarm } = clock;
@@ -293,7 +330,7 @@ while (true) {
         `TESTS FAILED: deadlock, CPU waiting with no pending alarm (pc=0x${mcu.core.PC.toString(16)})`,
       );
       dumpState();
-      process.exit(2);
+      verdict(2, `deadlock, CPU waiting with no pending alarm (pc=0x${mcu.core.PC.toString(16)})`);
     }
     clock.tick(nanosToNextAlarm);
     executed += Math.floor(nanosToNextAlarm / cycleNanos);
