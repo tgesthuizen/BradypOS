@@ -48,9 +48,11 @@ static void case_reserved_type(void)
     const struct payload_result res =
         payload_roundtrip(child, 0u, 2u, LABEL_RESERVED);
     ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
-                    "reserved: send did not fail — IPC must terminate with E=1 (SPEC-SILENT: spec p.51 assigns no semantics to 111C)");
+                    "reserved: send did not fail — IPC must terminate with E=1 "
+                    "(SPEC-SILENT: spec p.51 assigns no semantics to 111C)");
     ITEST_CHECK_MSG(payload_err_defined(res.send_error_raw),
-                    "reserved: undefined sender error code (spec p.67-68 e=1..7) — SPEC-SILENT, owner decides exact code");
+                    "reserved: undefined sender error code (spec p.67-68 "
+                    "e=1..7) — SPEC-SILENT, owner decides exact code");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
                     "reserved: receiver did not get E=1");
     ITEST_CHECK_MSG(payload_err_defined(res.child_error_raw),
@@ -60,7 +62,8 @@ static void case_reserved_type(void)
 
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "reserved: child exit code != 0");
-    ITEST_CHECK_MSG(itest_thread_delete(1), "reserved: thread-control delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "reserved: thread-control delete failed");
 }
 
 void itest_suite_main(void)
