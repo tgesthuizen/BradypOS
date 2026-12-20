@@ -57,12 +57,13 @@ if [ "$DO_BUILD" -eq 1 ]; then
   echo "== Configuring (BUILD_DIR=$BUILD_DIR) =="
   # Prefer Ninja when available: the CI container image ships ninja-build
   # but no make, and the main CI workflow uses -G Ninja as well.
-  CMAKE_GENERATOR=()
+  # POSIX-safe (this script runs under /bin/sh): no arrays.
+  CMAKE_GENERATOR=""
   if command -v ninja >/dev/null 2>&1; then
-    CMAKE_GENERATOR=(-G Ninja)
+    CMAKE_GENERATOR="-G Ninja"
   fi
   cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
-    "${CMAKE_GENERATOR[@]}" \
+    $CMAKE_GENERATOR \
     -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DBRADYPOS_KERN_SEMIHOSTING=OFF \
