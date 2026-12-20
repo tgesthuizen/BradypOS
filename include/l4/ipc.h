@@ -282,8 +282,7 @@ struct L4_simple_string_item
 
 // memcpy-based message/buffer register access for string items; see the
 // note at L4_load_map_item for why casting through unsigned * is not used.
-inline void L4_load_string_item(int i,
-                                const struct L4_simple_string_item *item)
+inline void L4_load_string_item(int i, const struct L4_simple_string_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
 }
