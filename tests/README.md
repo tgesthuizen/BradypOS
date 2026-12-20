@@ -99,6 +99,156 @@ UTCB from its stack pointer, like `usr/root` does.
 | `itest_ipc` | `ping_pong`, `nonexistent_partner` | IPC message transfer (tag + untyped words) in both directions, sender id reporting, blocking/rendezvous, error paths |
 | `itest_alarm` | `clock_advances`, `clock_monotonic` | SysTick-driven system clock and the `SYS_SYSTEM_CLOCK` syscall |
 
+## IPC payload test distribution
+
+A second test distribution (`tests/itest_p*.c`, shared helpers in
+`tests/payload_common.h`) shoots **crafted raw MR words + message tags**
+through kernel-mediated IPC (`L4_ipc`) and asserts the behavior mandated
+by the **L4 X.2 specification** (`docs/l4-x2-r7.pdf`) — not the current
+kernel's behavior. Where the kernel deviates from the spec, the test
+FAILS (or hangs); that is the point of the distribution: it documents
+spec deviations as observable, reproducible evidence.
+
+### Running it
+
+```sh
+tests/run-integration-tests.sh --payload              # all suites, one image
+tests/run-integration-tests.sh --payload --per-suite  # one image+run per suite
+```
+
+`--payload` configures with `-DBRADYPOS_PAYLOAD_TESTS=ON` (implies
+`BRADYPOS_INTEGRATION_TESTS=ON`, default build dir `build-payload`).
+The payload image contains only the kernel, root and the payload suites
+(`dist/CMakeLists.txt` drops `bsh`/`pl011`/`shterm` in payload mode):
+the kernel has `THREAD_MAX_COUNT = 16` (`kern/thread.c`) and the payload
+image uses exactly 16 threads (4 system + 6 suite mains + 6 children) —
+zero margin, so do not add suites without raising the kernel limit.
+
+**Binary names must be at most 15 characters.** The romfs driver
+(`lib/romfs/romfs.c`, `romfs_file_info()`) reads only the first 16 bytes
+of each filename (`char name[16]` in `lib/romfs/include/romfs.h`; the
+code carries a "BUG: The name can be longer than 16 chars" comment), so
+longer names cannot be opened and `usr/root` **silently skips** their
+`/etc/inittab` spawn — the machine then boots with no test output at
+all. This cost significant debugging time; the suite names
+(`itest_payctl`, `itest_pshint`, `itest_pgrant`, `itest_pctrl`,
+`itest_presvd`, `itest_pcomp`) all fit.
+
+### Payload protocol (read before modifying)
+
+Each payload binary spawns ONE child thread; parent and child share all
+globals (single address space). Per message the parent crafts
+`mr[1..u+t]` + the tag by hand (`L4_load_mr(s)`, `L4_set_msg_tag`) and
+sends it; the child receives and reports back what the kernel actually
+delivered as 8 untyped reply words (observed tag, error word, MR1..4,
+BR0 after recv, string-bytes match).
+
+**The kernel schedules fully cooperatively** — the systick ISR
+(`kern/kalarm.c`, `__isr_systick`) never reschedules; `request_reschedule()`
+is only called from syscall entry and kalarm events. A thread that
+busy-spins without syscalls starves the ENTIRE machine (verified
+empirically: an early version of this protocol spun on a shared flag and
+produced zero UART output). The protocol therefore uses **no busy
+waiting and no shared-memory handshake flags**: every wait is a blocking
+`L4_ipc` with `L4_never` timeouts (which register no kalarm event), in a
+strict request-response alternation (parent: send-only, recv-only;
+child: recv-only, send-only reply). This cannot desync: every send is
+matched by exactly one recv, and on a `copy_payload()` error the kernel
+wakes BOTH threads with E=1, after which the child still sends its reply
+and the parent still collects it. The acceptor race is safe because the
+kernel reads the receiver's BRs only inside `copy_payload()` at the
+rendezvous — strictly after the child blocked in its recv, which is
+strictly after it loaded its BRs.
+
+### Hang scope (verified empirically)
+
+`copy_payload()` runs on the **kernel thread** (`softirq_svc` ->
+`syscall_ipc`). An infinite loop there (the current kernel loops forever
+on grant/ctrl/reserved/cache-hint typed items) or a panic (compound
+strings; `reset_processor()`'s AIRCR write is not implemented by rp2040js,
+so the kernel thread wedges in its idle loop) **wedges the WHOLE
+machine**, not just the sender: in a combined run the first hanging
+suite stops all later suites from reporting (observed: `itest_pshint`
+announced its cases, then the PC froze inside kernel flash at
+`0x1000d4xx` and `itest_pgrant`/`itest_pctrl`/`itest_presvd`/`itest_pcomp`
+were "never heard from"). This is why `--per-suite` exists: it builds a
+single-suite image per run (`-DBRADYPOS_ITEST_SUITES=<suite>`) so every
+case gets an exact PASS/FAIL/HANG attribution.
+
+### Runner contract
+
+The host runner prints a final verdict line on every exit path:
+
+```
+DISTRIBUTION RESULT: PASS (all N suites reported, M cases passed)
+DISTRIBUTION RESULT: FAIL (<reason>, missing suites: <names>)
+```
+
+The distribution is **considered failing** unless every suite in the
+manifest reports `ITEST-DONE` with all cases PASS. Anything else — a
+`FAIL` line, a missing report, a timeout, an instruction-budget
+exhaustion (hang/idle wedge), a deadlock, an emulator breakpoint — means
+the distribution failed. Exit codes: 0 pass, 1 case FAIL/protocol
+violation, 2 timeout/missing report/deadlock, 3 emulator fault.
+`--per-suite` aggregates the worst per-suite code (3 > 2 > 1 > 0) and
+prints its own aggregate verdict line.
+
+### Cases, spec citations and observed behavior on the current kernel
+
+All citations are to `docs/l4-x2-r7.pdf` (extract with
+`pdftotext docs/l4-x2-r7.pdf /tmp/l4spec.txt`). "SPEC-MANDATED" means
+the spec defines the expected behavior; "SPEC-SILENT" means the spec
+does not define the kernel's reaction and the test asserts only the
+minimal robustness requirement (IPC terminates with E=1 and a defined
+error code e=1..7 per p.67-68; never hang, never crash, never read or
+write out of bounds) — **the owner decides the exact expected error
+codes for the SPEC-SILENT cases**.
+
+| # | case (suite) | spec citation | expectation | class | current kernel |
+|---|--------------|---------------|-------------|-------|-----------------|
+| 1 | `map_item_valid` (`itest_payctl`) | §5.2 p.55 ("A map operation is a no-op within the same address space"), p.51, p.66 | 2-word map item delivered intact, receiver C bit regenerated (single item => C=0), no error | SPEC-MANDATED | **PASS** |
+| 2 | `string_item_valid` (`itest_payctl`) | §5.5 p.59, p.66 (s=1 + buffer string items in BR1...) | 16 string bytes copied into the receiver's buffer | SPEC-MANDATED | **PASS** |
+| 3 | `string_item_not_accepted` (`itest_payctl`) | p.66 ("StringItems are accepted iff s = 1"; BR1... ignored if s=0), p.68 e=4 "(2) if not enough buffer string items are present" | E=1 with e=4 on both threads, nothing delivered | SPEC-MANDATED | **PASS** (positive control) |
+| 4 | `string_item_cache_hint` (`itest_pshint`, hh=01/10/11) | p.51 ("0hhC StringItem" for ALL four hh), §5.5 p.59 (hh is only a processor-dependent cacheability hint; this spec revision defines no ARM hint semantics — the changelog removed the ARM appendix) | transferred EXACTLY like hh=00: bytes delivered, no error. An error return is NOT spec-conforming | SPEC-MANDATED | **HANG** (kernel switch has no case for type fields 1..3 and no default => infinite loop; spec deviation) |
+| 5 | `grant_item` (`itest_pgrant`) | §5.3 p.57, p.66 (RcvWindow covers the snd fpage => accepted), p.51 | item accepted and delivered (2 words, C regenerated), no error | SPEC-MANDATED (delivery level) | **HANG** (grant case is a bare `break` with no MR-offset increment => infinite loop) |
+| 6a | `ctrl_xfer_not_accepted` (`itest_pctrl`, acceptor c=0) | p.66 ("CtrlXferItems are accepted iff c = 1") | not accepted; resulting error code not stated by the spec | SPEC-SILENT (code) | **HANG** (ctrl case is a bare `break` => infinite loop) |
+| 6b | `ctrl_xfer_accepted` (`itest_pctrl`, acceptor c=1) | §5.4 p.58 (kernel sets the masked control registers; ids architecture-specific; this spec revision defines no ARM ids) | IPC terminates; if it fails, a defined error code | SPEC-SILENT | **HANG** (never reached today; 6a hangs first) |
+| 7 | `reserved_type` (`itest_presvd`, type field 0b111) | p.51 assigns "Reserved" — no semantics, no section | IPC terminates with E=1 + defined error code; no hang/crash/OOB | SPEC-SILENT | **HANG** (no switch case, no default => infinite loop) |
+| 8a | `mr_file_boundary_16` (`itest_payctl`, u=14 t=2 => 1+u+t=17 > 16 MRs) | p.51/p.65 (message words live in MRs; this implementation has 16 MRs incl. tag, `include/l4/utcb.h`) | kernel must reject (words beyond the implemented MR file cannot exist) and never read/write OOB; exact code not stated | SPEC-SILENT (code) | **FAIL** — bounds check is `payload_size > L4_MR_COUNT` (16 > 16 false), so the kernel silently accepts, over-reads MR16 (aliases BR0) on the sender side and writes it OOB into the receiver's BR0 (detected via the BR0 sentinel) |
+| 8b | `mr_file_boundary_17` (`itest_payctl`, u=15 t=2 => u+t=17) | same | reject + defined code + no OOB | SPEC-SILENT (code) | **PASS** (positive control: 17 > 16 triggers the existing check) |
+| 9 | `odd_t` (`itest_payctl`, t=1 with a 2-word map item) | p.51 ("The typed items must exactly fit into MR u+1...u+t" — a sender obligation; kernel reaction not defined) | no hang; kernel either rejects (E=1 + defined code) or bounds the transfer to the declared section (receiver t <= 1) | SPEC-SILENT | **FAIL** — the typed loop reads 2 words per item without checking the item fits in t, transfers MR2 (sentinel 0xDEADBEEF) and reports t=2 to the receiver |
+| 10a | `c_bit_correct` (`itest_payctl`, sender C bits (1,0)) | p.51 ("Upon message sending, the C bits are completely ignored. The kernel will, however, ensure that the MRs on the receiver side will have the C bits set properly.") | receiver C bits (1,0) | SPEC-MANDATED | **PASS** (control: verbatim copy coincidentally complies) |
+| 10b | `c_bit_all_clear` (sender C bits (0,0)) | p.51 | receiver C bits (1,0) | SPEC-MANDATED | **FAIL** — kernel copies descriptor words verbatim, receiver sees (0,0) |
+| 10c | `c_bit_last_set` (sender C bits (1,1)) | p.51 | receiver C bits (1,0) | SPEC-MANDATED | **FAIL** — receiver sees (1,1) verbatim |
+| 11 | `compound_string` (`itest_pcomp`) | §5.5 p.59-60 (compound strings gathered/scattered as ONE logical string) | the two substrings "BradypOS"+"-payload" are delivered as one 16-byte logical string, no error | SPEC-MANDATED | **HANG (panic)** — kernel panics ("Compound strings are not yet implemented"); the panic wedges the machine (AIRCR/reset not implemented in rp2040js), detected by the runner as a missing report |
+
+**SPEC-SILENT cases awaiting an owner decision on the exact expected
+error codes: 6a, 6b, 7, 8a, 8b, 9.**
+
+**Known spec gaps (untestable in the current OS design):**
+
+* Case 5/6b address-space-level effects: BradypOS is a single-address-
+  space OS without an MMU, so the §5.3 grant side effect (mapping the
+  fpage in the grantee, implicitly unmapping conflicting pages) and the
+  §5.4 register transfer cannot be observed. The tests assert the
+  expressible delivery/acceptance level only.
+* Case 11: full compound-string semantics beyond the gather-into-buffer
+  assertion (e.g. scatter on receive) once the kernel implements them.
+
+### Actual vs expected summary (current kernel, verified in the emulator)
+
+* Combined run (`--payload`): `itest_payctl` reports 5 PASS / 4 FAIL
+  (cases 1, 2, 3, 8b, 10a pass; 8a, 9, 10b, 10c fail with the spec
+  deviations above), then `itest_pshint` hangs and wedges the whole
+  machine; the four later suites never report. Runner verdict:
+  `DISTRIBUTION RESULT: FAIL (instruction budget ... exhausted (hang or
+  idle wedge), missing suites: itest_pshint,itest_pgrant,itest_pctrl,
+  itest_presvd,itest_pcomp)`, exit 2.
+* Per-suite runs (`--payload --per-suite`): every suite gets its own
+  image and emulator run, so each hang is attributed exactly (see the
+  table's "current kernel" column); the aggregate exit code is the worst
+  per-suite code.
+
 ## Known kernel bugs found while writing these tests
 
 These are **not** fixed here (kernel changes are out of scope for this

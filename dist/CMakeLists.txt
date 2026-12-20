@@ -1,10 +1,19 @@
 set(BRADYPOS_SBIN_COMPONENTS kern root)
-set(BRADYPOS_BIN_COMPONENTS shterm bsh pl011)
 
-if(BRADYPOS_INTEGRATION_TESTS)
-  # Place the integration test binaries in /bin and spawn them via
-  # /etc/inittab alongside the regular userspace programs.
-  list(APPEND BRADYPOS_BIN_COMPONENTS ${BRADYPOS_INTEGRATION_TEST_COMPONENTS})
+if(BRADYPOS_PAYLOAD_TESTS)
+  # Payload distribution image: only the payload suites are spawned. The
+  # kernel's THREAD_MAX_COUNT is 16 (kern/thread.c); spawning the standard
+  # userspace programs (bsh, pl011) on top of the payload suites and their
+  # child threads would exceed it and panic the kernel on thread creation.
+  # See tests/README.md, "IPC payload test distribution".
+  set(BRADYPOS_BIN_COMPONENTS ${BRADYPOS_INTEGRATION_TEST_COMPONENTS})
+else()
+  set(BRADYPOS_BIN_COMPONENTS shterm bsh pl011)
+  if(BRADYPOS_INTEGRATION_TESTS)
+    # Place the integration test binaries in /bin and spawn them via
+    # /etc/inittab alongside the regular userspace programs.
+    list(APPEND BRADYPOS_BIN_COMPONENTS ${BRADYPOS_INTEGRATION_TEST_COMPONENTS})
+  endif()
 endif()
 
 find_program(GENROMFS_EXECUTABLE genromfs REQUIRED)
