@@ -1,0 +1,83 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(
+  bradypos_integration_tests
+  LANGUAGES C ASM
+  VERSION 0.1.1
+)
+
+# Same user-space link setup as the programs in usr/ (those variables are
+# set in usr/CMakeLists.txt, which is not visible from here).
+set(BRADYPOS_USER_LINKER_SCRIPT ${BRADYPOS_ROM_APP_LINKER_SCRIPT})
+set(BRADYPOS_USER_VERSION_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/../usr/version.ld)
+
+# Small test framework shared by all integration test binaries: UART0
+# reporting protocol, per-thread UTCB/stack management and child thread
+# helpers. See framework/itest.h for the protocol and thread model.
+add_library(
+  itest_framework
+  STATIC
+  framework/itest.c
+  framework/data.s
+)
+target_include_directories(
+  itest_framework
+  PUBLIC
+  framework
+)
+target_link_libraries(
+  itest_framework
+  PUBLIC
+  l4
+  libstring
+)
+
+# Test binaries are ordinary userspace programs (like usr/bsh): PIE
+# executables linked against rom_app.ld that root spawns via /etc/inittab.
+function(add_itest_binary name)
+  add_executable(
+    ${name}
+    ${name}.c
+  )
+  target_link_libraries(
+    ${name}
+    PUBLIC
+    itest_framework
+    l4
+    libstring
+  )
+  target_link_options(
+    ${name}
+    PUBLIC
+    -Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512
+    -T ${BRADYPOS_USER_LINKER_SCRIPT}
+    -Wl,--version-script,${BRADYPOS_USER_VERSION_SCRIPT}
+    -pie
+  )
+  set_target_properties(
+    ${name}
+    PROPERTIES
+    OUTPUT_NAME ${name}
+    LINK_DEPENDS "${BRADYPOS_USER_LINKER_SCRIPT};${BRADYPOS_USER_VERSION_SCRIPT}"
+    INIT_TASK spawn
+  )
+endfunction()
+
+set(ITEST_BINARIES itest_thread itest_ipc itest_alarm)
+foreach(bin ${ITEST_BINARIES})
+  add_itest_binary(${bin})
+endforeach()
+
+# Export the component list so dist/ can place the binaries in the romfs
+# and generate inittab entries for them (only used when
+# BRADYPOS_INTEGRATION_TESTS=ON).
+set(BRADYPOS_INTEGRATION_TEST_COMPONENTS ${ITEST_BINARIES} PARENT_SCOPE)
+
+# Manifest of expected test suites for the host-side runner
+# (tests/emulator/run-integration-tests.ts). Each suite announces its
+# individual test cases itself via the ITEST-CASES protocol line.
+set(ITEST_MANIFEST ${CMAKE_CURRENT_BINARY_DIR}/itest-manifest.txt)
+file(WRITE ${ITEST_MANIFEST} "")
+foreach(bin ${ITEST_BINARIES})
+  file(APPEND ${ITEST_MANIFEST} "${bin}\n")
+endforeach()

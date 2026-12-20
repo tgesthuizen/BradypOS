@@ -1,0 +1,122 @@
+#ifndef BRADYPOS_ITEST_H
+#define BRADYPOS_ITEST_H
+
+/*
+ * Minimal integration-test framework for BradypOS userspace test binaries.
+ *
+ * Test binaries are ordinary userspace programs (like usr/bsh) that are
+ * spawned by root via /etc/inittab when the image is built with
+ * -DBRADYPOS_INTEGRATION_TESTS=ON. They report results by writing protocol
+ * lines directly to UART0; the host-side runner
+ * (tests/emulator/run-integration-tests.ts) parses the emulator output.
+ *
+ * Reporting protocol (one line each, LF-terminated):
+ *   ITEST-CASES <suite> <case> [<case> ...]   announced once at suite start
+ *   TEST <suite>.<case> PASS
+ *   TEST <suite>.<case> FAIL <detail>
+ *   ITEST-DONE <suite> <passed> <failed>
+ *
+ * Every protocol line is prefixed with a newline and written with interrupts
+ * disabled, so a line can never be interleaved with output from other
+ * threads (bsh, the pl011 driver, other test binaries).
+ *
+ * Thread model / limitations (derived from the kernel sources):
+ * - All threads of a test binary share one address space (BradypOS is a
+ *   single-address-space OS), so globals are shared between the main thread
+ *   and its children.
+ * - Each thread needs its own UTCB. The kernel only accepts UTCB locations
+ *   inside the 512-byte UTCB fpage that root assigns to the binary
+ *   (syscall_thread_control() checks fpage_contains_object()), so the
+ *   framework carves up to ITEST_MAX_THREADS UTCBs of 160 bytes out of the
+ *   binary's __utcb page (see framework/data.s).
+ * - Child thread numbers are derived from our own thread number:
+ *   child_no = own_no + ITEST_THREAD_NO_STRIDE * slot. Root assigns program
+ *   thread numbers sequentially starting at 0x42, so with the stride of 0x40
+ *   children never collide with program threads as long as fewer than 0x40
+ *   programs are spawned.
+ * - KERNEL LIMITATION: only one child thread may exist at a time. The
+ *   kernel's thread-control create path links a new thread into the address
+ *   space sibling list without fixing up the previous next sibling's
+ *   prev_sibling pointer (kern/syscall/thread_control.c), which corrupts the
+ *   list when a second child is created and later deleted. Tests must
+ *   therefore spawn -> join -> delete children strictly sequentially.
+ * - The kernel has THREAD_MAX_COUNT = 16 thread slots in total; tests must
+ *   delete their children when done.
+ */
+
+#include <l4/thread.h>
+#include <l4/time.h>
+#include <l4/utcb.h>
+#include <stdbool.h>
+
+enum
+{
+    /* main thread + 2 children; 3 * 160 = 480 <= 512 byte UTCB page */
+    ITEST_MAX_THREADS = 3,
+    /* child thread number stride, see comment above */
+    ITEST_THREAD_NO_STRIDE = 0x40,
+    /* bytes of stack per child thread */
+    ITEST_CHILD_STACK_SIZE = 1024,
+};
+
+typedef void (*itest_case_fn)(void);
+
+struct itest_case
+{
+    const char *name;
+    itest_case_fn fn;
+};
+
+/* Defined by each test binary; called by the framework crt0 (_start).
+ * Must not return (call itest_run(), which parks the thread). */
+void itest_suite_main(void);
+
+/* Runs all cases, prints the protocol lines for each of them plus the
+ * final ITEST-DONE line, then parks the calling thread forever. */
+__attribute__((noreturn)) void itest_run(const char *suite,
+                                         const struct itest_case *cases,
+                                         unsigned count);
+
+/* Records a check result for the currently running test case. The first
+ * failing check of a case determines its FAIL detail string. */
+void itest_check(bool condition, const char *detail);
+
+#define ITEST_CHECK(cond) itest_check((cond), #cond)
+#define ITEST_CHECK_MSG(cond, msg) itest_check((cond), (msg))
+
+/* Writes a single line to UART0 atomically (interrupts disabled while
+ * writing). Mostly useful for debugging tests; prefer the protocol
+ * helpers above for actual results. */
+void itest_print_line(const char *line);
+
+/* Diagnostic helper: prints "<prefix><value as 8-digit hex>" as a line. */
+void itest_print_hex_line(const char *prefix, unsigned value);
+
+/* --- child thread helpers ------------------------------------------------- */
+
+typedef void (*itest_thread_fn)(void *arg);
+
+/* Creates and starts a child thread in `slot` (1..ITEST_MAX_THREADS-1) that
+ * runs fn(arg). The child runs on its own stack with its own UTCB inside
+ * this binary's address space. Returns the child's global thread id, or
+ * L4_NILTHREAD if the thread could not be created. */
+L4_thread_id itest_thread_spawn(unsigned slot, itest_thread_fn fn, void *arg);
+
+/* Blocks until the child in `slot` returns from its function and sends its
+ * completion message. Returns the child's exit code (0 if its function
+ * returned normally), or -1 on IPC errors. */
+int itest_thread_join(unsigned slot);
+
+/* Deletes the child thread in `slot`. Returns true on success. */
+bool itest_thread_delete(unsigned slot);
+
+/* Called from within a child thread to finish it immediately with the
+ * given exit code (instead of returning from its function). */
+__attribute__((noreturn)) void itest_thread_exit(int code);
+
+/* --- timing helpers ------------------------------------------------------- */
+
+/* Current value of the kernel system clock, in systick ticks. */
+unsigned long itest_clock(void);
+
+#endif

@@ -1,0 +1,310 @@
+/*
+ * Host-side runner for BradypOS integration tests.
+ *
+ * Loads a BradypOS flash image (Intel HEX) into the rp2040js emulator,
+ * wires UART0 to stdout and watches for the integration-test protocol
+ * lines (see tests/framework/itest.h):
+ *
+ *   ITEST-CASES <suite> <case> [<case> ...]
+ *   TEST <suite>.<case> PASS
+ *   TEST <suite>.<case> FAIL <detail>
+ *   ITEST-DONE <suite> <passed> <failed>
+ *
+ * The runner exits as soon as every suite listed in the manifest has
+ * printed its ITEST-DONE line:
+ *   exit 0  all expected cases passed          (prints "ALL TESTS PASSED")
+ *   exit 1  any case failed or protocol error  (prints "TESTS FAILED")
+ *   exit 2  timeout / deadlock / no manifest   (prints "TESTS FAILED")
+ *   exit 3  emulator fault (e.g. breakpoint loop)
+ *
+ * Usage:
+ *   tsx run-integration-tests.ts --image <file.hex> --manifest <file>
+ *                                [--timeout-ms <ms>] [--max-instructions <n>]
+ *
+ * Environment:
+ *   RP2040JS_HOME  location of the rp2040js checkout
+ *                  (default: /workdir/rp2040js-1.4.4, the path inside the
+ *                  rp2040js-emulator docker image)
+ *
+ * The rp2040js sources are TypeScript, so run this through tsx (like the
+ * rp2040js demo itself) or any runner that can load TS sources.
+ */
+
+const RP2040JS_HOME = process.env.RP2040JS_HOME ?? '/workdir/rp2040js-1.4.4';
+
+const { RP2040 } = await import(`${RP2040JS_HOME}/src/rp2040.js`);
+const { SimulationClock } = await import(
+  `${RP2040JS_HOME}/src/clock/simulation-clock.js`
+);
+const { bootromB1 } = await import(`${RP2040JS_HOME}/demo/bootrom.js`);
+
+interface RunnerArgs {
+  image: string;
+  manifest: string;
+  timeoutMs: number;
+  maxInstructions: number;
+}
+
+function parseArgs(argv: string[]): RunnerArgs {
+  const args: RunnerArgs = {
+    image: '',
+    manifest: '',
+    timeoutMs: 180000,
+    maxInstructions: 500000000,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const next = () => argv[++i];
+    switch (arg) {
+      case '--image':
+        args.image = next();
+        break;
+      case '--manifest':
+        args.manifest = next();
+        break;
+      case '--timeout-ms':
+        args.timeoutMs = parseInt(next(), 10);
+        break;
+      case '--max-instructions':
+        args.maxInstructions = parseInt(next(), 10);
+        break;
+      default:
+        console.error(`unknown argument: ${arg}`);
+        process.exit(2);
+    }
+  }
+  if (!args.image || !args.manifest) {
+    console.error('usage: run-integration-tests.ts --image <file.hex> --manifest <file> [--timeout-ms <ms>]');
+    process.exit(2);
+  }
+  return args;
+}
+
+/** Minimal Intel HEX loader (data records and extended linear address
+ * records), matching what arm-none-eabi-objcopy -O ihex produces. */
+function loadHex(source: string, target: Uint8Array, baseAddress: number) {
+  let highAddressBytes = 0;
+  for (const line of source.split('\n')) {
+    if (line.length < 11 || line[0] !== ':') continue;
+    const type = line.substr(7, 2);
+    if (type === '04') {
+      highAddressBytes = parseInt(line.substr(9, 4), 16);
+    } else if (type === '00') {
+      const bytes = parseInt(line.substr(1, 2), 16);
+      const addr =
+        ((highAddressBytes << 16) | parseInt(line.substr(3, 4), 16)) -
+        baseAddress;
+      for (let i = 0; i < bytes; i++) {
+        target[addr + i] = parseInt(line.substr(9 + i * 2, 2), 16);
+      }
+    }
+  }
+}
+
+interface SuiteState {
+  announced: boolean;
+  cases: string[];
+  results: Map<string, 'PASS' | 'FAIL'>;
+  done: boolean;
+}
+
+const args = parseArgs(process.argv.slice(2));
+
+const expectedSuites: string[] = (
+  await import('fs')
+).readFileSync(args.manifest, 'utf-8')
+  .split('\n')
+  .map((s) => s.trim())
+  .filter((s) => s.length > 0);
+
+if (expectedSuites.length === 0) {
+  console.error(`TESTS FAILED: manifest ${args.manifest} lists no suites`);
+  process.exit(2);
+}
+
+const suites = new Map<string, SuiteState>();
+const problems: string[] = [];
+
+function getSuite(name: string): SuiteState {
+  let st = suites.get(name);
+  if (!st) {
+    st = { announced: false, cases: [], results: new Map(), done: false };
+    suites.set(name, st);
+  }
+  return st;
+}
+
+function handleLine(line: string) {
+  let m: RegExpMatchArray | null;
+  if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
+    const suite = m[1];
+    const st = getSuite(suite);
+    if (st.announced) problems.push(`suite ${suite} announced its cases twice`);
+    if (!expectedSuites.includes(suite))
+      problems.push(`unexpected suite ${suite} (not in manifest)`);
+    st.announced = true;
+    st.cases = m[2].trim().length > 0 ? m[2].trim().split(' ') : [];
+  } else if ((m = line.match(/^TEST (\S+)\.(\S+) (PASS|FAIL)(?: (.*))?$/))) {
+    const [, suite, testCase, verdict, detail] = m;
+    const st = getSuite(suite);
+    if (!st.announced)
+      problems.push(`TEST line for suite ${suite} that never announced cases`);
+    if (st.results.has(testCase))
+      problems.push(`duplicate result for ${suite}.${testCase}`);
+    st.results.set(testCase, verdict === 'PASS' ? 'PASS' : 'FAIL');
+    if (verdict === 'FAIL')
+      problems.push(`${suite}.${testCase} FAILED: ${detail ?? '(no detail)'}`);
+  } else if ((m = line.match(/^ITEST-DONE (\S+) (\d+) (\d+)$/))) {
+    const [, suite, passedStr, failedStr] = m;
+    const st = getSuite(suite);
+    if (st.done) problems.push(`suite ${suite} reported ITEST-DONE twice`);
+    st.done = true;
+    const passed = [...st.results.values()].filter((v) => v === 'PASS').length;
+    const failed = [...st.results.values()].filter((v) => v === 'FAIL').length;
+    if (passed !== parseInt(passedStr, 10) || failed !== parseInt(failedStr, 10))
+      problems.push(
+        `suite ${suite} ITEST-DONE counts (${passedStr}/${failedStr}) do not match observed results (${passed}/${failed})`,
+      );
+  }
+  // All other UART output (boot banner, shell prompt, ...) is ignored.
+}
+
+const clock = new SimulationClock();
+const mcu = new RP2040(clock);
+
+// Load the bootrom first: reset() fills flash with 0xff and picks up the
+// initial SP from the bootrom vector table.
+mcu.loadBootrom(bootromB1);
+loadHex(
+  (await import('fs')).readFileSync(args.image, 'utf-8'),
+  mcu.flash,
+  0x10000000,
+);
+
+let lineBuf = '';
+mcu.uart[0].onByte = (value: number) => {
+  process.stdout.write(new Uint8Array([value]));
+  const ch = String.fromCharCode(value);
+  if (ch === '\n') {
+    handleLine(lineBuf);
+    lineBuf = '';
+  } else if (ch !== '\r') {
+    lineBuf += ch;
+  }
+};
+
+// The kernel is built with BRADYPOS_KERN_SEMIHOSTING=OFF, so no semihosting
+// calls are expected. Any breakpoint most likely indicates a crash
+// (unhandled exception vectors trap with bkpt #0); log them and bail out
+// if they repeat.
+let breakCount = 0;
+mcu.onBreak = (code: number) => {
+  breakCount++;
+  console.error(
+    `[emulator] bkpt code=0x${code.toString(16)} pc=0x${mcu.core.PC.toString(16)}`,
+  );
+  if (breakCount > 50) {
+    console.error('TESTS FAILED: too many breakpoints (crash loop?)');
+    process.exit(3);
+  }
+};
+
+mcu.core.PC = 0x10000000;
+
+function allSuitesDone(): boolean {
+  return expectedSuites.every((s) => suites.get(s)?.done === true);
+}
+
+function dumpState() {
+  for (const suite of expectedSuites) {
+    const st = suites.get(suite);
+    if (!st) {
+      console.error(`  suite ${suite}: never heard from`);
+      continue;
+    }
+    const results = [...st.results.entries()]
+      .map(([c, v]) => `${c}=${v}`)
+      .join(' ');
+    console.error(
+      `  suite ${suite}: announced=${st.announced} done=${st.done} cases=[${st.cases.join(',')}] results=[${results}]`,
+    );
+  }
+}
+
+function evaluate(): number {
+  if (problems.length > 0) {
+    for (const p of problems) console.error(`  protocol problem: ${p}`);
+    return 1;
+  }
+  for (const suite of expectedSuites) {
+    const st = suites.get(suite);
+    if (!st || !st.announced) {
+      console.error(`  suite ${suite} never announced its cases`);
+      return 1;
+    }
+    if (st.cases.length === 0) {
+      console.error(`  suite ${suite} announced no cases`);
+      return 1;
+    }
+    for (const c of st.cases) {
+      if (st.results.get(c) !== 'PASS') {
+        console.error(`  case ${suite}.${c} did not pass`);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+const cycleNanos = 1e9 / 125_000_000;
+const startWall = Date.now();
+let executed = 0;
+
+console.log(
+  `[runner] image=${args.image} suites=${expectedSuites.join(',')} timeout=${args.timeoutMs}ms`,
+);
+
+while (true) {
+  if (allSuitesDone()) {
+    const code = evaluate();
+    if (code === 0) {
+      console.log('ALL TESTS PASSED');
+    } else {
+      console.log('TESTS FAILED');
+      dumpState();
+    }
+    process.exit(code);
+  }
+  const elapsedWall = Date.now() - startWall;
+  if (elapsedWall > args.timeoutMs) {
+    console.error(`TESTS FAILED: timeout after ${elapsedWall} ms wall clock`);
+    dumpState();
+    process.exit(2);
+  }
+  if (executed >= args.maxInstructions) {
+    console.error(`TESTS FAILED: instruction budget of ${args.maxInstructions} exhausted`);
+    dumpState();
+    process.exit(2);
+  }
+  if (mcu.core.waiting) {
+    const { nanosToNextAlarm } = clock;
+    if (nanosToNextAlarm <= 0 || !isFinite(nanosToNextAlarm)) {
+      console.error(
+        `TESTS FAILED: deadlock, CPU waiting with no pending alarm (pc=0x${mcu.core.PC.toString(16)})`,
+      );
+      dumpState();
+      process.exit(2);
+    }
+    clock.tick(nanosToNextAlarm);
+    executed += Math.floor(nanosToNextAlarm / cycleNanos);
+  } else {
+    const cycles = mcu.core.executeInstruction();
+    clock.tick(cycles * cycleNanos);
+    executed++;
+  }
+  if (executed % 100000000 === 0) {
+    console.error(
+      `[runner] ${executed} instructions, pc=0x${mcu.core.PC.toString(16)}, ${((Date.now() - startWall) / 1000).toFixed(1)}s wall`,
+    );
+  }
+}

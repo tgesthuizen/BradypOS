@@ -1,0 +1,48 @@
+name: Integration tests (rp2040js emulator)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  integration-tests:
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}/${{ github.repository_owner }}/builder-arm-none-eabi
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.github_token }}
+      # See https://github.com/actions/checkout/issues/1014
+      options: --user root
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 20
+    env:
+      # Point this at the rp2040js checkout inside the container once the
+      # builder image ships node + rp2040js (+ tsx). The emulator step
+      # below then starts executing the integration tests automatically.
+      RP2040JS_HOME: ${{ vars.RP2040JS_HOME || '/opt/rp2040js' }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: Build BradypOS with integration tests
+        run: tests/run-integration-tests.sh --build-only
+
+      - name: Run integration tests in the rp2040js emulator
+        shell: bash
+        run: |
+          # The emulator runner (tests/emulator/run-integration-tests.ts)
+          # needs node + rp2040js + tsx. Once the builder image provides
+          # them, either set RP2040JS_HOME (above) or set
+          # ITEST_EMULATOR_CMD to the full runner command prefix; this
+          # step then runs the tests and fails the job on any failure.
+          if [ -n "${ITEST_EMULATOR_CMD:-}" ] || \
+             { command -v node >/dev/null 2>&1 && command -v tsx >/dev/null 2>&1 && \
+               [ -f "$RP2040JS_HOME/src/rp2040.ts" ]; }; then
+            tests/run-integration-tests.sh --no-build
+          else
+            echo "::warning title=Emulator unavailable::The CI container image does not ship node + rp2040js + tsx yet, so the emulator run is skipped. Set RP2040JS_HOME (and install tsx) or ITEST_EMULATOR_CMD once the image provides them; this step will then execute the integration tests and fail on regressions."
+          fi
