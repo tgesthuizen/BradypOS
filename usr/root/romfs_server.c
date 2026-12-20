@@ -242,7 +242,7 @@ static void handle_vfs_openat(L4_thread_id from, L4_msg_tag_t msg_tag)
     struct L4_simple_string_item item;
     L4_store_mr(VFS_OPENAT_FD, (unsigned *)&fd);
     L4_store_mr(VFS_OPENAT_NEWFD, (unsigned *)&new_fd);
-    L4_store_mrs(VFS_OPENAT_STR, 2, (unsigned *)&item);
+    L4_store_string_item(VFS_OPENAT_STR, &item);
     if (item.type != L4_data_type_string_item)
     {
         make_ipc_error(EINVAL);
@@ -404,7 +404,7 @@ static void handle_vfs_read(L4_thread_id from, L4_msg_tag_t msg_tag)
         .compound = 0,
         .length = size,
         .ptr = (unsigned)(rootfs_base + content_offset + offset)};
-    L4_load_mrs(VFS_READ_RET_CONTENT, 2, (unsigned *)&content_string);
+    L4_load_string_item(VFS_READ_RET_CONTENT, &content_string);
 }
 
 static void handle_vfs_write(L4_thread_id from, L4_msg_tag_t msg_tag)
@@ -474,7 +474,7 @@ static void handle_vfs_map(L4_thread_id from, L4_msg_tag_t msg_tag)
     const struct L4_map_item map_item = L4_map_item(
         L4_fpage_add_rights(L4_fpage(mapping_addr, mapping_size), perm),
         mapping_addr);
-    L4_load_mrs(VFS_MAP_RET_MAP_ITEM, 2, (unsigned *)&map_item);
+    L4_load_map_item(VFS_MAP_RET_MAP_ITEM, &map_item);
 }
 
 static L4_msg_buffer_t ipc_buffers;

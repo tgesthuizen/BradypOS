@@ -142,12 +142,15 @@ bool load_executable(unsigned char *elf_base)
         return false;
     }
 
-    // Map segments of loaded ELF files into created thread
-    struct L4_map_item *item_ptr =
-        ((struct L4_map_item *)&__utcb.mr[1 + root_state.map_count * 2]);
-    struct L4_map_item item = *item_ptr;
+    // Map segments of loaded ELF files into created thread.
+    // load_executable runs on the root thread, where L4_my_utcb() returns
+    // &__utcb (see root.c), so these helpers address the same mr[]
+    // registers as the direct __utcb accesses below.
+    const int map_item_idx = 1 + root_state.map_count * 2;
+    struct L4_map_item item;
+    L4_store_map_item(map_item_idx, &item);
     item.c = 0;
-    *item_ptr = item;
+    L4_load_map_item(map_item_idx, &item);
     __utcb.mr[0] =
         (L4_msg_tag_t){
             .u = 0, .t = root_state.map_count * 2, .flags = 0, .label = 1}

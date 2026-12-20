@@ -114,7 +114,7 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
     answer_tag.u = 1;
     answer_tag.t = 2;
     L4_load_mr(0, answer_tag.raw);
-    L4_load_mrs(1, 2, (unsigned *)&grant_item);
+    L4_load_grant_item(1, &grant_item);
 }
 
 void handle_ipc_free(L4_msg_tag_t msg_tag)
