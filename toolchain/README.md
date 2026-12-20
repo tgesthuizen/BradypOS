@@ -1,15 +1,19 @@
 # BradypOS ARM toolchain
 
 `build-toolchain.sh` builds the BradypOS cross toolchain: **binutils** and
-**GCC** for target `arm-none-eabi` (bare-metal ARM EABI), defaulting to the
-versions of the reference toolchain installed at `~/bradypos`:
+**GCC** for target `arm-none-eabi` (bare-metal ARM EABI), plus optionally a
+**gdb** built `--without-python --without-guile`.  The script defaults to
+the versions of the reference toolchain installed at `~/bradypos`;
+phase 2 of the toolchain work validated it with binutils 2.47 + GCC 16.2.0
++ gdb 18.1 into `~/bradypos-next` (see "Validation" below).
 
-| component | version | notes |
-|-----------|---------|-------|
-| binutils  | 2.45    | `arm-none-eabi-as`, `arm-none-eabi-ld` (bfd), `ar`, `nm`, `objcopy`, ... |
-| GCC       | 15.2.0  | C only, `--with-cpu=cortex-m0plus`, no multilib, no newlib, thread model `single` |
+| component | reference (~/bradypos) | phase-2 update (~/bradypos-next) |
+|-----------|------------------------|-----------------------------------|
+| binutils  | 2.45 | 2.47 (latest release; no gold/gdb/sim in the tarball anymore) |
+| GCC       | 15.2.0 | 16.2.0 (latest release) |
+| gdb       | 17.0.50-git (broken, see below) | 18.1, `--without-python --without-guile` |
 
-The toolchain targets the **RP2040** (ARM Cortex-M0+).  BradypOS is
+Both target the **RP2040** (ARM Cortex-M0+).  BradypOS is
 freestanding (no libc/newlib) and links user applications as **PIE**
 executables that the kernel relocates at load time in a single address
 space (see `rom_app.ld` and the `pie_binary` interface in the top-level
@@ -21,9 +25,10 @@ space (see `rom_app.ld` and the `pie_binary` interface in the top-level
 # Build binutils 2.45 + GCC 15.2.0 and install into ~/bradypos
 ./toolchain/build-toolchain.sh
 
-# Build different versions into a separate prefix (e.g. for an update):
+# Build the updated toolchain (binutils 2.47 + GCC 16.2.0 + gdb 18.1)
+# into a separate prefix:
 PREFIX="$HOME/bradypos-next" \
-BINUTILS_VERSION=2.47 GCC_VERSION=16.2.0 \
+BINUTILS_VERSION=2.47 GCC_VERSION=16.2.0 GDB_VERSION=18.1 \
   ./toolchain/build-toolchain.sh
 ```
 
@@ -50,6 +55,8 @@ cmake --build build -j6
 | `ALLOW_DOWNLOAD` | `1` | set to `0` to forbid downloading sources |
 | `BINUTILS_EXTRA_FLAGS` | empty | extra flags appended to the binutils configure |
 | `GCC_EXTRA_FLAGS` | empty | extra flags appended to the GCC configure |
+| `GDB_VERSION` | empty (skip gdb) | gdb version to build into the same prefix, e.g. `18.1` |
+| `GDB_EXTRA_FLAGS` | empty | extra flags appended to the gdb configure |
 | `CC` / `CXX` | system defaults | host compilers (passed through to configure) |
 
 ### Sources
@@ -93,7 +100,13 @@ For each component the script uses, in order:
    `as`/`ld`),
 4. runs a smoke test: compiles and links a freestanding PIE binary with
    the BradypOS code-model flags and inspects it with `readelf`/`size`/
-   `objdump`.
+   `objdump`,
+5. if `GDB_VERSION` is set, fetches the standalone gdb release tarball,
+   configures it `--without-python --without-guile --disable-gdbserver
+   --disable-sim --disable-nls`, builds and installs it into the same
+   `PREFIX`.  The gdb step is **failure-tolerant**: a gdb build failure
+   logs a warning and does not abort the script (binutils + GCC are the
+   critical parts).
 
 ## binutils configure flags
 
@@ -120,7 +133,7 @@ The script configures binutils as:
 | `--disable-gdbserver` | meaningless for bare-metal `arm-none-eabi` |
 | `--disable-sim` | the simulator (`arm-none-eabi-run`) is not used by BradypOS; saves build time.  The reference prefix's sim artifacts (`arm-none-eabi-run`, `libarm-none-eabi-sim.a`) date from an older (2.41) build, i.e. the reference binutils 2.45 build also had sim disabled |
 | `--disable-gprofng` | gprofng is a Linux profiler frontend, useless for bare-metal targets and requires libelf |
-| `--enable-gold` | build the gold linker plus `dwp` (which lives in `gold/` since binutils 2.45).  gold defaults to `no` in binutils 2.45, but the reference prefix contains `arm-none-eabi-ld.gold` and `arm-none-eabi-dwp`, so the reference build enabled it.  BradypOS itself links with the bfd `ld` |
+| `--enable-gold` | build the gold linker plus `dwp` (which lives in `gold/` since binutils 2.45).  gold defaults to `no` in binutils ≤ 2.46, but the reference prefix contains `arm-none-eabi-ld.gold` and `arm-none-eabi-dwp`, so the reference build enabled it.  BradypOS itself links with the bfd `ld`.  **gold was removed from binutils releases in 2.47** — the script drops this flag automatically when the source tree has no `gold/` directory |
 
 Everything else is left at upstream defaults (gprof, bfd ld, etc.).
 
@@ -174,6 +187,43 @@ files and expect breakage on the next host Python upgrade.
 (`gdb-18-branchpoint-632`, `gdb/version.in` = `19.0.50`) — it is **not** the
 source of the installed gdb; it was presumably checked out for a future gdb
 build.
+
+### Building a working gdb (phase 2)
+
+Set `GDB_VERSION` (e.g. `GDB_VERSION=18.1`) to make the script additionally
+build gdb from the standalone release tarball on
+`https://ftp.gnu.org/gnu/gdb/` into the same prefix.  The gdb configure
+flags are:
+
+```sh
+"$SRC_DIR/gdb-$GDB_VERSION/configure" \
+  --prefix="$PREFIX" --target=arm-none-eabi \
+  --without-python --without-guile \
+  --disable-gdbserver --disable-sim --disable-nls
+```
+
+* `--without-python --without-guile` — **deliberate**: a gdb linked against
+  the host `libpython` breaks as soon as the host Python is upgraded (exactly
+  what happened to the reference prefix's gdb).  Without embedded Python the
+  breakage class cannot recur; gdb's CLI, disassembler and symbol reading
+  work fine without it.
+* `--disable-gdbserver` — gdbserver needs an OS to debug on; meaningless for
+  bare-metal `arm-none-eabi`.
+* `--disable-sim` — the simulator is not used by BradypOS.
+* The standalone gdb tarball is self-contained (bundles bfd, opcodes,
+  readline, libiberty, ...), so no separate binutils build is needed for it.
+* **Host GMP/MPFR**: gdb's toplevel configure requires host GMP 4.2+ and
+  MPFR 3.1.0+ and errors out without them.  If the host lacks them, the
+  script symlinks the in-tree `gmp/`/`mpfr/` copies that the GCC step of
+  the same run fetched (via `contrib/download_prerequisites`) into
+  `$SRC_DIR/gcc-$GCC_VERSION` into the gdb source tree — gdb's configure
+  auto-detects `gmp/`/`mpfr/` in its source tree and builds them static
+  VPATH-style, so the resulting gdb is self-contained.  This only happens
+  for gdb trees the script extracted itself; for pre-existing trees,
+  install the host dev packages or pass `--with-gmp`/`--with-mpfr` via
+  `GDB_EXTRA_FLAGS`.
+* The gdb step is failure-tolerant (warning instead of abort) so a
+  troublesome gdb never blocks the binutils+GCC toolchain.
 
 ## GCC configure flags
 
@@ -305,6 +355,81 @@ The source trees were used read-only; all builds happened out-of-tree.
   appears during `make install` of GCC; the reference prefix has no
   `libquadmath.info` either.
 
+### Phase 2: updated toolchain (binutils 2.47 + GCC 16.2.0 + gdb 18.1)
+
+Validated 2026-12-20 on the same machine, into a **new** prefix
+(`/home/tibbe/bradypos-next`; `/home/tibbe/bradypos` left fully intact):
+
+```sh
+BINUTILS_VERSION=2.47 GCC_VERSION=16.2.0 GDB_VERSION=18.1 \
+PREFIX=/home/tibbe/bradypos-next \
+BUILD_DIR=/home/tibbe/bradypos-build-next \
+SRC_DIR=/home/tibbe/bradypos-build-next/src \
+JOBS=6 ./toolchain/build-toolchain.sh
+```
+
+* All three tarballs are the latest releases on ftp.gnu.org (verified
+  HTTP 200): `binutils-2.47.tar.xz`, `gcc-16.2.0.tar.xz`,
+  `gdb-18.1.tar.xz`.  The host lacks MPFR/MPC dev files, so the GCC
+  prerequisites (gmp 6.3.0, mpfr 4.2.2, mpc 1.3.1, isl 0.24) were
+  fetched automatically via `contrib/download_prerequisites`.
+* **One clean end-to-end run of the final script: EXIT=0, 13 min 34 s**
+  (binutils ~1.5 min, GCC ~8 min, gdb ~4 min at `-j6`), smoke test
+  passed.  (An earlier run of the same script built binutils+GCC in
+  13 min 48 s but gdb failed at configure — see below; the gdb step was
+  then fixed and re-validated, first in isolation (4 min 46 s) and then
+  in the clean full run above.)
+* **binutils 2.47**: the release tarball no longer contains `gold/`,
+  `gdb/` or `sim/`; the script detected the missing `gold/` and dropped
+  `--enable-gold` automatically (logged).  The prefix therefore has no
+  `ld.gold`/`dwp` — only the bfd `ld`, which is what BradypOS uses.
+  Tools report `GNU Binutils 2.47.20260726`.
+* **GCC 16.2.0**: the C++20 host guard correctly did *not* fire (fixed
+  upstream in GCC 16).  `arm-none-eabi-gcc -v` reports
+  `gcc version 16.2.0`, `Thread model: single`,
+  `Supported LTO compression algorithms: zlib zstd`, and a
+  `Configured with:` line with the **same flags as the reference**
+  (modulo prefix/srcdir).
+* **gdb 18.1**: the first build attempt failed at configure —
+  `Building GDB requires GMP 4.2+, and MPFR 3.1.0+` (the host has GMP
+  but no MPFR dev files).  Fixed in the script: when the host lacks
+  GMP/MPFR, `build_gdb` symlinks the in-tree `gmp/`/`mpfr/` copies that
+  the GCC step fetched into `$SRC_DIR/gcc-$GCC_VERSION` into the gdb
+  source tree (only for trees the script extracted itself); gdb's
+  toplevel configure auto-detects them and builds them static
+  VPATH-style.  Verified working: `arm-none-eabi-gdb --version` runs,
+  `ldd` shows **zero python/guile libraries**, `show configuration`
+  confirms `--without-python --without-guile`, and a batch session
+  loaded the BradypOS `kern` ELF, resolved `main` (`kern/main.c:11`)
+  and disassembled `_start` (Thumb) correctly.
+* **BradypOS with the new toolchain** (Debug build, `build-next`;
+  reference = `build-ref15` built with the 15.2.0 toolchain,
+  sha256 `36b592a9…f8a2`):
+  * compiles and links successfully; `bradypos.bin` is **102400 bytes,
+    same size** as the 15.2.0 build, sha256 `3fb6f423…4b18`
+    (expected to differ across GCC versions): 13573 of 102400 bytes
+    differ, **all inside the romfs — `boot.bin` is byte-identical**.
+  * ELF text/data/bss identical for `kern` (21754+2252+2768), `boot`,
+    `shterm`, `bsh`, `pl011`; `usr/root` text 56 bytes smaller
+    (15685 vs 15741).  Stripped rootfs binaries have equal file sizes;
+    byte differences: `sbin/root` 13509, `sbin/kern` 49, `shterm`/`bsh`/
+    `pl011` 1–7 bytes.
+  * `kern` symbol list identical (250 symbols, same names/types).
+  * Sanity checks: `kern` ELF is ELF32 **DYN (PIE)** with entry
+    `0xf8d` = `_start|1` (Thumb); `boot` ELF is EXEC with entry
+    `0x1000029b` (flash, Thumb bit); the vector table at `boot.bin`
+    offset 0x100 (after the 256-byte RP2040 boot2) has initial MSP
+    `0x20040200` (valid SRAM), reset vector `0x1000029b` == boot entry
+    point, fault handlers `0x10000289` — identical between both
+    toolchain versions.
+  * Determinism: rebuilding BradypOS after a toolchain reinstall
+    reproduced sha256 `3fb6f423…4b18` exactly.
+* Disk usage: new prefix `/home/tibbe/bradypos-next` **1.5 GB** (kept);
+  build trees 3.7 GB + extracted sources 2.4 GB (deleted after
+  validation; the three release tarballs, 153 MB, kept in
+  `/home/tibbe/bradypos-build-next/src/`); BradypOS build dirs ~4 MB
+  each (deleted).  Logs gzipped in the worktree `.toolchain-logs/`.
+
 ## History / superseded approaches
 
 * `~/src/bradypos-toolchain` (July 2024): a Makefile driving **in-tree**
@@ -319,19 +444,24 @@ The source trees were used read-only; all builds happened out-of-tree.
   container that uses Debian's `gcc-arm-none-eabi` package — unrelated to
   this custom toolchain.
 
-## Notes for the follow-up task (toolchain update)
+## Notes for future toolchain updates
 
-* Build into a **new** prefix (e.g. `PREFIX=~/bradypos-next`) and validate
-  before replacing `~/bradypos`.
-* **gdb**: build it separately (e.g. from a binutils-gdb release or the
-  `~/src/binutils` checkout) with `--without-python` or against the current
-  host Python dev files — see "The broken gdb" above.
-* **GCC 16.2.0**: the host's default compiler is already GCC 16.2.0; the
-  libcody/C++20 host issue described above is fixed in GCC 16, so no
-  `CXX` workaround should be needed.  Check `https://ftp.gnu.org/gnu/gcc/`
-  for the release tarball.
-* **newlib**: there is a `~/src/newlib-4.3.0.20230120` tree and an
-  `add-newlib` branch.  If newlib is added, GCC needs `--with-newlib` and
-  the header situation changes (`--without-headers` may be dropped);
-  the reference `gcc -v` history shows `--with-newlib` was tried and
-  dropped for the current toolchain.
+* Build into a **new** prefix (e.g. `PREFIX=~/bradypos-next2`) and validate
+  before replacing the current one.  Phase 2 (binutils 2.47 + GCC 16.2.0 +
+  gdb 18.1 into `~/bradypos-next`) is validated — see "Validation" above;
+  `~/bradypos` (2.45 + 15.2.0) is still intact as the fallback.
+* **binutils ≥ 2.47**: the release tarball no longer contains `gold/`,
+  `gdb/` or `sim/` — the script drops `--enable-gold` automatically and
+  gdb must be built from the standalone gdb tarball (`GDB_VERSION`).
+* **GCC ≥ 16**: the libcody/C++20 host issue is fixed upstream, so no
+  `CXX` workaround is needed (the script only applies it for GCC ≤ 15).
+* **newlib stays out of scope** (future work): there is a
+  `~/src/newlib-4.3.0.20230120` tree and an `add-newlib` branch.  Adding
+  newlib needs `--with-newlib` and likely drops `--without-headers`; the
+  reference `gcc -v` history shows `--with-newlib` was tried and dropped
+  for the current toolchain.
+* **Heads-up for the main checkout**: the obsolete Debian-packaging
+  `toolchain/` directory exists only as an *untracked nested git repo* in
+  `~/src/BradypOS` (not in this repo's history).  Now that `toolchain/` is
+  tracked here, pulling this branch into that checkout may conflict with
+  those untracked files — coordinate before merging.

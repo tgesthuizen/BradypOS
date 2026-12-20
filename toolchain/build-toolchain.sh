@@ -5,7 +5,9 @@
 # Builds binutils and GCC for target "arm-none-eabi" (bare-metal ARM EABI,
 # default CPU Cortex-M0+ as used by the RP2040, freestanding/PIE code model)
 # and installs them into PREFIX.  No newlib: BradypOS is freestanding and
-# provides its own runtime environment.
+# provides its own runtime environment.  Optionally also builds a gdb
+# (GDB_VERSION) into the same prefix, configured --without-python
+# --without-guile so it cannot break on host Python upgrades.
 #
 # See README.md in this directory for a detailed explanation of every
 # configure flag and for the validation history of this script.
@@ -13,7 +15,7 @@
 # All settings can be overridden via environment variables, e.g.:
 #
 #   PREFIX="$HOME/bradypos-next" \
-#   BINUTILS_VERSION=2.47 GCC_VERSION=16.2.0 \
+#   BINUTILS_VERSION=2.47 GCC_VERSION=16.2.0 GDB_VERSION=18.1 \
 #     ./build-toolchain.sh
 #
 # Host requirements:
@@ -48,6 +50,22 @@ ALLOW_DOWNLOAD="${ALLOW_DOWNLOAD:-1}"
 BINUTILS_URL="https://ftp.gnu.org/gnu/binutils/binutils-${BINUTILS_VERSION}.tar.xz"
 GCC_URL="https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz"
 
+# Optional gdb build (set GDB_VERSION to enable, e.g. GDB_VERSION=18.1).
+# Built from the standalone gdb release tarball into the same PREFIX.
+# Configured --without-python --without-guile on purpose: a gdb linked
+# against the host libpython breaks as soon as the host Python is upgraded
+# (this is exactly what happened to the gdb in the reference prefix).
+GDB_VERSION="${GDB_VERSION:-}"
+GDB_URL="https://ftp.gnu.org/gnu/gdb/gdb-${GDB_VERSION}.tar.xz"
+GDB_FLAGS=(
+  --without-python
+  --without-guile
+  --disable-gdbserver
+  --disable-sim
+  --disable-nls
+)
+GDB_EXTRA_FLAGS="${GDB_EXTRA_FLAGS:-}"
+
 # --- binutils configure flags ----------------------------------------------
 # Rationale (details in README.md):
 #   --disable-nls        no message catalogs; the reference toolchain
@@ -65,10 +83,13 @@ GCC_URL="https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.x
 #                        bare-metal targets and requires libelf
 #   --enable-gold        build the gold linker (and dwp, which lives in
 #                        gold/ since binutils 2.45).  gold defaults to
-#                        "no" in binutils 2.45, but the reference prefix
+#                        "no" in binutils <= 2.46, but the reference prefix
 #                        contains arm-none-eabi-ld.gold and
 #                        arm-none-eabi-dwp, so the reference build
 #                        enabled it.  BradypOS links with the bfd ld.
+#                        NOTE: gold was removed from binutils releases in
+#                        2.47; the flag is dropped automatically when the
+#                        source tree has no gold/ directory.
 # Append extra flags with BINUTILS_EXTRA_FLAGS, e.g.:
 #   BINUTILS_EXTRA_FLAGS="--enable-install-libbfd"
 BINUTILS_FLAGS=(
@@ -140,6 +161,12 @@ host_has_gmp_mpfr_mpc() {
     | "${CC:-cc}" -x c - -o /dev/null -lgmp -lmpfr -lmpc >/dev/null 2>&1
 }
 
+# host_has_gmp_mpfr: same, but only GMP+MPFR (what gdb requires).
+host_has_gmp_mpfr() {
+  printf '#include <gmp.h>\n#include <mpfr.h>\nint main(void){return 0;}\n' \
+    | "${CC:-cc}" -x c - -o /dev/null -lgmp -lmpfr >/dev/null 2>&1
+}
+
 # ---------------------------------------------------------------------------
 # binutils
 # ---------------------------------------------------------------------------
@@ -148,6 +175,20 @@ build_binutils() {
   local build="${BUILD_DIR}/binutils-${BINUTILS_VERSION}"
   # shellcheck disable=SC2206 # intentional word splitting of extra flags
   local extra=( ${BINUTILS_EXTRA_FLAGS} )
+  local flags=("${BINUTILS_FLAGS[@]}")
+
+  # gold was removed from binutils releases in 2.47; passing --enable-gold
+  # for a tree without gold/ would break the build, so drop it there.
+  if [[ ! -d "$src/gold" ]]; then
+    local filtered=() f
+    for f in "${flags[@]}"; do
+      [[ "$f" == "--enable-gold" ]] || filtered+=("$f")
+    done
+    if [[ "${#filtered[@]}" != "${#flags[@]}" ]]; then
+      log "No gold/ directory in $src (gold was removed in binutils 2.47); building without gold/dwp"
+      flags=("${filtered[@]}")
+    fi
+  fi
 
   log "Configuring binutils ${BINUTILS_VERSION} (build dir: $build)"
   mkdir -p "$build"
@@ -155,7 +196,7 @@ build_binutils() {
   "$src/configure" \
     --prefix="$PREFIX" \
     --target="$TARGET" \
-    "${BINUTILS_FLAGS[@]}" \
+    "${flags[@]}" \
     "${extra[@]}"
 
   log "Building binutils ${BINUTILS_VERSION} with -j${JOBS}"
@@ -246,6 +287,57 @@ build_gcc() {
 }
 
 # ---------------------------------------------------------------------------
+# gdb (optional, only when GDB_VERSION is set)
+#
+# Built from the standalone gdb release tarball into the same PREFIX.
+# --without-python --without-guile are deliberate: a gdb linked against the
+# host libpython breaks when the host Python is upgraded (this is what
+# happened to the gdb in the reference prefix).  The build is
+# failure-tolerant: a gdb failure logs a warning and does not abort the
+# rest of the script (binutils+GCC are the critical parts).
+# ---------------------------------------------------------------------------
+build_gdb() {
+  local src="$1" did_extract="$2"
+  local build="${BUILD_DIR}/gdb-${GDB_VERSION}"
+  # shellcheck disable=SC2206 # intentional word splitting of extra flags
+  local extra=( ${GDB_EXTRA_FLAGS} )
+
+  # gdb requires host GMP and MPFR (its toplevel configure errors out
+  # without them).  If the host lacks them, reuse the in-tree copies that
+  # the GCC step of this same run fetched into $SRC_DIR/gcc-$GCC_VERSION
+  # via contrib/download_prerequisites: the gdb toplevel configure
+  # auto-detects gmp/ and mpfr/ in its *source* tree and builds them
+  # VPATH-style inside the build dir (static, --disable-shared), so the
+  # resulting gdb is self-contained.  Only do this for trees we extracted
+  # ourselves -- never modify a pre-existing user tree.
+  if ! host_has_gmp_mpfr; then
+    local gcc_prereq_dir="${SRC_DIR}/gcc-${GCC_VERSION}"
+    if [[ "$did_extract" == "1" && -d "$gcc_prereq_dir/gmp" && -d "$gcc_prereq_dir/mpfr" ]]; then
+      log "Host lacks GMP/MPFR dev files; symlinking in-tree copies from $gcc_prereq_dir into the gdb source tree"
+      [[ -e "$src/gmp" ]] || ln -s "$gcc_prereq_dir/gmp" "$src/gmp" || return 1
+      [[ -e "$src/mpfr" ]] || ln -s "$gcc_prereq_dir/mpfr" "$src/mpfr" || return 1
+    else
+      log "WARNING: host lacks GMP/MPFR dev files and no in-tree copies are available; gdb configure will likely fail (install libgmp-dev+libmpfr-dev, put gmp//mpfr/ in the gdb source tree, or pass --with-gmp/--with-mpfr via GDB_EXTRA_FLAGS)"
+    fi
+  fi
+
+  log "Configuring gdb ${GDB_VERSION} (build dir: $build)"
+  mkdir -p "$build"
+  cd "$build"
+  "$src/configure" \
+    --prefix="$PREFIX" \
+    --target="$TARGET" \
+    "${GDB_FLAGS[@]}" \
+    "${extra[@]}" || return 1
+
+  log "Building gdb ${GDB_VERSION} with -j${JOBS}"
+  make -j"$JOBS" || return 1
+
+  log "Installing gdb ${GDB_VERSION} into $PREFIX"
+  make install || return 1
+}
+
+# ---------------------------------------------------------------------------
 # Smoke test: compile, link and inspect a freestanding PIE binary with the
 # same code model BradypOS uses.
 # ---------------------------------------------------------------------------
@@ -286,6 +378,7 @@ EOF
 main() {
   log "BradypOS toolchain build"
   log "  binutils ${BINUTILS_VERSION}, GCC ${GCC_VERSION}, target ${TARGET}, CPU ${CPU}"
+  [[ -n "$GDB_VERSION" ]] && log "  gdb ${GDB_VERSION} (optional, --without-python --without-guile)"
   log "  prefix:    ${PREFIX}"
   log "  sources:   ${SRC_DIR}"
   log "  build dir: ${BUILD_DIR}"
@@ -301,10 +394,23 @@ main() {
 
   smoke_test
 
+  if [[ -n "$GDB_VERSION" ]]; then
+    fetch_source gdb "$GDB_VERSION" "$GDB_URL"
+    local gdb_src="$FETCHED_SRC" gdb_did_extract="$FETCHED_DID_EXTRACT"
+    if build_gdb "$gdb_src" "$gdb_did_extract"; then
+      log "gdb ${GDB_VERSION} built and installed"
+    else
+      log "WARNING: gdb ${GDB_VERSION} build failed; binutils+GCC toolchain is still complete (see log above)"
+    fi
+  fi
+
   log "Done. Installed toolchain in ${PREFIX}:"
   "${PREFIX}/bin/${TARGET}-gcc" --version | head -1
   "${PREFIX}/bin/${TARGET}-ld" --version | head -1
   "${PREFIX}/bin/${TARGET}-gcc" -v 2>&1 | grep 'Configured with:' || true
+  if [[ -x "${PREFIX}/bin/${TARGET}-gdb" ]]; then
+    "${PREFIX}/bin/${TARGET}-gdb" --version | head -1
+  fi
   log "Add ${PREFIX}/bin to your PATH to use it."
 }
 
