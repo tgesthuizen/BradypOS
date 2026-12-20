@@ -23,10 +23,16 @@ jobs:
             build-type: "MinSizeRel"
             extra-flags: "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON"
     container:
-      image: ghcr.io/${{ github.actor }}/builder-arm-none-eabi
+      # The registry is selected through the repository variable
+      # CONTAINER_REGISTRY (gitea.lan on the local Gitea, ghcr.io on
+      # GitHub; the fallback default is ghcr.io). The image is built by
+      # the workflow on the orphan branch ci-container.
+      image: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}/${{ github.repository_owner }}/builder-arm-none-eabi
       credentials:
         username: ${{ github.actor }}
-        password: ${{ secrets.github_token }}
+        # PACKAGES_TOKEN (Gitea PAT with package scope) on Gitea,
+        # the automatic GITHUB_TOKEN on GitHub.
+        password: ${{ secrets.PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
       # See https://github.com/actions/checkout/issues/1014
       options: --user root
     permissions:
