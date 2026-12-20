@@ -13,6 +13,12 @@ add_compile_options(
 set(BRADYPOS_TARGET_PLATFORM "rp2040" CACHE STRING "Platform to target")
 set(BRADYPOS_ROM_APP_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/rom_app.ld")
 
+option(
+  BRADYPOS_KERN_SEMIHOSTING
+  "Emit kernel debug output through ARM semihosting calls (bkpt 0xab). Disable when running on emulators that do not serve semihosting calls."
+  ON
+)
+
 include(GNUInstallDirs)
 
 set(BRADYPOS_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR})
