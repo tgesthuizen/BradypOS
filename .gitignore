@@ -1,0 +1,9 @@
+# Editor fragments
+*~
+
+# Local toolchain validation artifacts (see toolchain/README.md)
+/.toolchain-build/
+/.toolchain-repro/
+/.toolchain-logs/
+/build-repro/
+/build-ref/
