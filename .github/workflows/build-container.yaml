@@ -1,0 +1,55 @@
+name: Build CI container
+
+# Builds the BradypOS CI container image and publishes it to the container
+# registry. This workflow lives on the orphan branch `ci-container`, which
+# contains only the Dockerfile and this workflow, so the CI container is
+# built automatically and independently of the operating system code.
+#
+# The registry is selected through the repository variable
+# CONTAINER_REGISTRY (gitea.lan on the local Gitea, ghcr.io on GitHub; the
+# fallback default is ghcr.io). Authentication uses the repository secret
+# PACKAGES_TOKEN on Gitea and the automatic GITHUB_TOKEN on GitHub.
+
+on:
+  push:
+    branches:
+      - ci-container
+  workflow_dispatch:
+
+jobs:
+  builder-arm-none-eabi:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
+      OWNER: ${{ github.repository_owner }}
+      IMAGE_NAME: builder-arm-none-eabi
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: login
+        env:
+          AUTH_TOKEN: ${{ secrets.PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+          REGISTRY_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          [ -n "$AUTH_TOKEN" ] || { echo "no registry token (set PACKAGES_TOKEN secret)" >&2; exit 1; }
+          printf '%s' "$AUTH_TOKEN" \
+            | docker login "$REGISTRY" --username "$REGISTRY_ACTOR" --password-stdin
+      - name: build
+        run: |
+          set -euo pipefail
+          docker build -t "ci/$IMAGE_NAME:ci" .
+      - name: publish
+        run: |
+          set -euo pipefail
+          short=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+          target="$REGISTRY/$OWNER/$IMAGE_NAME"
+          docker tag "ci/$IMAGE_NAME:ci" "$target:sha-$short"
+          docker push "$target:sha-$short"
+          if [ "$GITHUB_REF" = "refs/heads/ci-container" ]; then
+            docker tag "ci/$IMAGE_NAME:ci" "$target:latest"
+            docker push "$target:latest"
+          fi
