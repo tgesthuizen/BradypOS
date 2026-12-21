@@ -58,8 +58,8 @@ static void case_grant_item(void)
     /* Craft a spec-valid GrantItem via the L4_grant_item() constructor
      * (type field 0b101, C=0) and a RcvWindow that covers the snd fpage
      * (spec p.66: mappings and grants are accepted inside the window). */
-    const L4_fpage_t fpage = L4_fpage_add_rights(
-        L4_fpage_log2((unsigned)src_buf, 9), L4_readable);
+    const L4_fpage_t fpage =
+        L4_fpage_add_rights(L4_fpage_log2((unsigned)src_buf, 9), L4_readable);
     const struct L4_grant_item item = L4_grant_item(fpage, (unsigned)src_buf);
     unsigned words[2];
     memcpy(words, &item, sizeof(words));
@@ -67,14 +67,17 @@ static void case_grant_item(void)
     const struct payload_result res =
         payload_roundtrip(child, 0u, 2u, LABEL_GRANT);
     ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u,
-                    "grant: send returned E=1 — RcvWindow covers the fpage, the grant must be accepted (spec p.66, §5.3 p.57)");
+                    "grant: send returned E=1 — RcvWindow covers the fpage, "
+                    "the grant must be accepted (spec p.66, §5.3 p.57)");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
                     "grant: receiver got E=1 (spec p.66, §5.3 p.57)");
-    ITEST_CHECK_MSG(payload_tag_t(res.child_tag_raw) == 2u,
-                    "grant: receiver tag t != 2 (item must be transferred, spec p.51)");
-    ITEST_CHECK_MSG((res.child_mr[0] & ~1u) == (words[0] & ~1u) &&
-                        res.child_mr[1] == words[1],
-                    "grant: item words not delivered intact (spec §5.3 p.57, p.51)");
+    ITEST_CHECK_MSG(
+        payload_tag_t(res.child_tag_raw) == 2u,
+        "grant: receiver tag t != 2 (item must be transferred, spec p.51)");
+    ITEST_CHECK_MSG(
+        (res.child_mr[0] & ~1u) == (words[0] & ~1u) &&
+            res.child_mr[1] == words[1],
+        "grant: item words not delivered intact (spec §5.3 p.57, p.51)");
     ITEST_CHECK_MSG(payload_item_c(res.child_mr[0]) == 0u,
                     "grant: receiver C bit != 0 for last item (spec p.51)");
     ITEST_CHECK_MSG(res.child_br0_after == specs[0].br0,
@@ -82,13 +85,14 @@ static void case_grant_item(void)
 
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "grant: child exit code != 0");
-    ITEST_CHECK_MSG(itest_thread_delete(1), "grant: thread-control delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "grant: thread-control delete failed");
 }
 
 void itest_suite_main(void)
 {
-    const L4_fpage_t fpage = L4_fpage_add_rights(
-        L4_fpage_log2((unsigned)src_buf, 9), L4_readable);
+    const L4_fpage_t fpage =
+        L4_fpage_add_rights(L4_fpage_log2((unsigned)src_buf, 9), L4_readable);
     specs[0].br0 = L4_map_grant_items(fpage).raw;
 
     child = itest_thread_spawn(1, grant_child_fn, (void *)L4_my_global_id());

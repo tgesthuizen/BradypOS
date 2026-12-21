@@ -31,7 +31,8 @@
 #define LABEL_STRHINT 0x207u
 #define STRHINT_SENDS 3
 
-static const unsigned char expected_string[] = "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
+static const unsigned char expected_string[] =
+    "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
 static unsigned char src_buf[64] = "BradypOS-payload";
 static unsigned char rcv_buf[64];
 
@@ -64,20 +65,24 @@ static void case_string_item_cache_hint(void)
         const struct payload_result res =
             payload_roundtrip(child, 0u, 2u, LABEL_STRHINT);
         ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u,
-                        "strhint: send returned E=1 — hh must not change the item type or cause rejection (spec p.51, §5.5 p.59)");
+                        "strhint: send returned E=1 — hh must not change the "
+                        "item type or cause rejection (spec p.51, §5.5 p.59)");
         ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
                         "strhint: receiver got E=1 (spec p.51, §5.5 p.59)");
         ITEST_CHECK_MSG(payload_tag_t(res.child_tag_raw) == 2u,
                         "strhint: receiver tag t != 2");
         ITEST_CHECK_MSG(res.bytes_match == 1u,
-                        "strhint: string bytes not delivered like hh=00 (spec p.51 0hhC StringItem, §5.5 p.59)");
-        ITEST_CHECK_MSG(res.child_mr[1] == (unsigned)rcv_buf,
-                        "strhint: receiver item does not point at the rcv buffer");
+                        "strhint: string bytes not delivered like hh=00 (spec "
+                        "p.51 0hhC StringItem, §5.5 p.59)");
+        ITEST_CHECK_MSG(
+            res.child_mr[1] == (unsigned)rcv_buf,
+            "strhint: receiver item does not point at the rcv buffer");
     }
 
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "strhint: child exit code != 0");
-    ITEST_CHECK_MSG(itest_thread_delete(1), "strhint: thread-control delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "strhint: thread-control delete failed");
 }
 
 void itest_suite_main(void)

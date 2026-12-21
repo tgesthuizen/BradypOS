@@ -25,7 +25,8 @@
 
 #define LABEL_COMPOUND 0x20Bu
 
-static const unsigned char expected_string[] = "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
+static const unsigned char expected_string[] =
+    "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
 static unsigned char src_buf[64] = "BradypOS-payload";
 static unsigned char rcv_buf[64];
 
@@ -59,15 +60,18 @@ static void case_compound_string(void)
     const struct payload_result res =
         payload_roundtrip(child, 0u, 4u, LABEL_COMPOUND);
     ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u,
-                    "compound: send returned E=1 — compound strings are spec-valid (§5.5 p.59-60)");
+                    "compound: send returned E=1 — compound strings are "
+                    "spec-valid (§5.5 p.59-60)");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
                     "compound: receiver got E=1 (§5.5 p.59-60)");
     ITEST_CHECK_MSG(res.bytes_match == 1u,
-                    "compound: gathered logical string not delivered into receiver buffer (§5.5 p.59-60)");
+                    "compound: gathered logical string not delivered into "
+                    "receiver buffer (§5.5 p.59-60)");
 
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "compound: child exit code != 0");
-    ITEST_CHECK_MSG(itest_thread_delete(1), "compound: thread-control delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "compound: thread-control delete failed");
 }
 
 void itest_suite_main(void)

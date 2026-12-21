@@ -37,7 +37,8 @@
 
 #define PAYCTL_SENDS 9
 
-static const unsigned char expected_string[] = "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
+static const unsigned char expected_string[] =
+    "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
 static unsigned char src_buf[64] = "BradypOS-payload";
 static unsigned char rcv_buf[64];
 
@@ -92,13 +93,17 @@ static void case_map_item_valid(void)
      * ... ensure that the MRs on the receiver side will have the C bits set
      * properly" (a single item is the last one, so C=0). Spec p.66: the
      * RcvWindow (BR0) specifies the window in which mappings are accepted. */
-    const struct L4_map_item item = L4_map_item(test_fpage(), (unsigned)src_buf);
+    const struct L4_map_item item =
+        L4_map_item(test_fpage(), (unsigned)src_buf);
     unsigned words[2];
     memcpy(words, &item, sizeof(words));
     L4_load_mrs(1, 2, words);
-    const struct payload_result res = payload_roundtrip(child, 0u, 2u, LABEL_MAP);
-    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u, "map: send returned E=1");
-    ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u, "map: receiver got E=1");
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 2u, LABEL_MAP);
+    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u,
+                    "map: send returned E=1");
+    ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
+                    "map: receiver got E=1");
     ITEST_CHECK_MSG(payload_tag_u(res.child_tag_raw) == 0u &&
                         payload_tag_t(res.child_tag_raw) == 2u,
                     "map: receiver tag u/t wrong");
@@ -128,14 +133,17 @@ static void case_string_item_valid(void)
     const unsigned word0 = (16u << 10); /* length=16, hh=00, C=0, compound=0 */
     L4_load_mr(1, word0);
     L4_load_mr(2, (unsigned)src_buf);
-    const struct payload_result res = payload_roundtrip(child, 0u, 2u, LABEL_STR);
-    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u, "string: send returned E=1");
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 2u, LABEL_STR);
+    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u,
+                    "string: send returned E=1");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
                     "string: receiver got E=1");
     ITEST_CHECK_MSG(payload_tag_t(res.child_tag_raw) == 2u,
                     "string: receiver tag t != 2");
-    ITEST_CHECK_MSG(res.bytes_match == 1u,
-                    "string: bytes not delivered into receiver buffer (spec §5.5 p.59)");
+    ITEST_CHECK_MSG(
+        res.bytes_match == 1u,
+        "string: bytes not delivered into receiver buffer (spec §5.5 p.59)");
     ITEST_CHECK_MSG((res.child_mr[0] >> 10) == 16u,
                     "string: receiver item length field wrong");
     ITEST_CHECK_MSG(payload_item_c(res.child_mr[0]) == 0u,
@@ -169,8 +177,9 @@ static void case_string_item_not_accepted(void)
                     "string-not-accepted: sender error code != 4 (spec p.68)");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
                     "string-not-accepted: receiver did not get E=1");
-    ITEST_CHECK_MSG(payload_err_e(res.child_error_raw) == 4u,
-                    "string-not-accepted: receiver error code != 4 (spec p.68)");
+    ITEST_CHECK_MSG(
+        payload_err_e(res.child_error_raw) == 4u,
+        "string-not-accepted: receiver error code != 4 (spec p.68)");
     ITEST_CHECK_MSG(res.bytes_match == 0u,
                     "string-not-accepted: bytes were delivered despite s=0");
 }
@@ -198,7 +207,8 @@ static void case_mr_file_boundary_16(void)
      * (16 > 16 is false), so it silently accepts and transfers MR16 — an
      * out-of-bounds read on the sender side and an out-of-bounds write
      * into the receiver's BR0 (detected via the BR0 sentinel). */
-    const struct L4_map_item item = L4_map_item(test_fpage(), (unsigned)src_buf);
+    const struct L4_map_item item =
+        L4_map_item(test_fpage(), (unsigned)src_buf);
     unsigned item_words[2];
     memcpy(item_words, &item, sizeof(item_words));
     unsigned words[14];
@@ -210,17 +220,20 @@ static void case_mr_file_boundary_16(void)
     const struct payload_result res =
         payload_roundtrip(child, 14u, 2u, LABEL_BOUNDS);
     ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
-                    "boundary u+t=16: send not rejected (words beyond the MR file cannot exist, spec p.51/p.65)");
-    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u ||
-                        payload_err_defined(res.send_error_raw),
-                    "boundary u+t=16: undefined sender error code (spec p.67-68)");
+                    "boundary u+t=16: send not rejected (words beyond the MR "
+                    "file cannot exist, spec p.51/p.65)");
+    ITEST_CHECK_MSG(
+        payload_tag_e(res.send_tag_raw) == 0u ||
+            payload_err_defined(res.send_error_raw),
+        "boundary u+t=16: undefined sender error code (spec p.67-68)");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
                     "boundary u+t=16: receiver did not get E=1");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u ||
                         payload_err_defined(res.child_error_raw),
                     "boundary u+t=16: undefined receiver error code");
     ITEST_CHECK_MSG(res.child_br0_after == specs[3].br0,
-                    "boundary u+t=16: receiver BR0 clobbered — kernel wrote out of bounds (MR16 aliases BR0)");
+                    "boundary u+t=16: receiver BR0 clobbered — kernel wrote "
+                    "out of bounds (MR16 aliases BR0)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -240,8 +253,9 @@ static void case_mr_file_boundary_17(void)
         payload_roundtrip(child, 15u, 2u, LABEL_BOUNDS);
     ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
                     "boundary u+t=17: send not rejected");
-    ITEST_CHECK_MSG(payload_err_defined(res.send_error_raw),
-                    "boundary u+t=17: undefined sender error code (spec p.67-68)");
+    ITEST_CHECK_MSG(
+        payload_err_defined(res.send_error_raw),
+        "boundary u+t=17: undefined sender error code (spec p.67-68)");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
                     "boundary u+t=17: receiver did not get E=1");
     ITEST_CHECK_MSG(payload_err_defined(res.child_error_raw),
@@ -266,19 +280,23 @@ static void case_odd_t(void)
      * MR u+t. The current kernel reads MR2 anyway (its typed loop reads
      * two words per item without checking the item fits into the declared
      * t words) and reports t=2 to the receiver. */
-    const struct L4_map_item item = L4_map_item(test_fpage(), (unsigned)src_buf);
+    const struct L4_map_item item =
+        L4_map_item(test_fpage(), (unsigned)src_buf);
     unsigned item_words[2];
     memcpy(item_words, &item, sizeof(item_words));
     L4_load_mr(1, item_words[0]);
     /* Sentinel OUTSIDE the declared typed section (t=1 declares only
      * MR1). A conforming kernel never reads or transfers it. */
     L4_load_mr(2, 0xDEADBEEFu);
-    const struct payload_result res = payload_roundtrip(child, 0u, 1u, LABEL_ODDT);
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 1u, LABEL_ODDT);
     const int rejected = payload_tag_e(res.send_tag_raw) == 1u &&
                          payload_err_defined(res.send_error_raw);
     const int bounded = payload_tag_t(res.child_tag_raw) <= 1u;
-    ITEST_CHECK_MSG(rejected || bounded,
-                    "odd t=1: kernel neither rejected the malformed message nor bounded the transfer to the declared typed section (spec p.51)");
+    ITEST_CHECK_MSG(
+        rejected || bounded,
+        "odd t=1: kernel neither rejected the malformed message nor bounded "
+        "the transfer to the declared typed section (spec p.51)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -294,7 +312,8 @@ static void case_odd_t(void)
  * with different sender C bits; all must yield receiver C bits (1,0). */
 static void run_c_bit_variant(unsigned c_first, unsigned c_last)
 {
-    const struct L4_map_item item = L4_map_item(test_fpage(), (unsigned)src_buf);
+    const struct L4_map_item item =
+        L4_map_item(test_fpage(), (unsigned)src_buf);
     unsigned words[2];
     memcpy(words, &item, sizeof(words));
     unsigned w[4];
@@ -309,17 +328,18 @@ static void run_c_bit_variant(unsigned c_first, unsigned c_last)
                     "c-bit: send returned E=1");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
                     "c-bit: receiver got E=1");
-    ITEST_CHECK_MSG(payload_tag_t(res.child_tag_raw) == 4u,
-                    "c-bit: receiver tag t != 4 (parsing must be bounded by t, spec p.51)");
+    ITEST_CHECK_MSG(
+        payload_tag_t(res.child_tag_raw) == 4u,
+        "c-bit: receiver tag t != 4 (parsing must be bounded by t, spec p.51)");
     ITEST_CHECK_MSG(payload_item_c(res.child_mr[0]) == 1u,
-                    "c-bit: receiver first item C bit != 1 (kernel must regenerate C bits, spec p.51)");
+                    "c-bit: receiver first item C bit != 1 (kernel must "
+                    "regenerate C bits, spec p.51)");
     ITEST_CHECK_MSG(payload_item_c(res.child_mr[2]) == 0u,
                     "c-bit: receiver last item C bit != 0 (spec p.51)");
-    ITEST_CHECK_MSG((res.child_mr[0] & ~1u) == (w[0] & ~1u) &&
-                        res.child_mr[1] == w[1] &&
-                        (res.child_mr[2] & ~1u) == (w[2] & ~1u) &&
-                        res.child_mr[3] == w[3],
-                    "c-bit: item words not delivered intact");
+    ITEST_CHECK_MSG(
+        (res.child_mr[0] & ~1u) == (w[0] & ~1u) && res.child_mr[1] == w[1] &&
+            (res.child_mr[2] & ~1u) == (w[2] & ~1u) && res.child_mr[3] == w[3],
+        "c-bit: item words not delivered intact");
 }
 
 static void case_c_bit_correct(void)
@@ -348,7 +368,8 @@ static void case_c_bit_last_set(void)
      * message and delete it so the framework's leak check stays clean. */
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "c-bit: child exit code != 0");
-    ITEST_CHECK_MSG(itest_thread_delete(1), "c-bit: thread-control delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "c-bit: thread-control delete failed");
 }
 
 void itest_suite_main(void)
@@ -356,15 +377,15 @@ void itest_suite_main(void)
     /* Fill in the spec-table words that need runtime addresses. Message
      * order must match the send order of the cases above. */
     const L4_acceptor_t map_acc = L4_map_grant_items(test_fpage());
-    specs[0].br0 = map_acc.raw; /* case 1 */
+    specs[0].br0 = map_acc.raw;       /* case 1 */
     specs[1].br2 = (unsigned)rcv_buf; /* case 2 */
     specs[2].br2 = (unsigned)rcv_buf; /* case 3 */
-    specs[3].br0 = map_acc.raw; /* case 8a */
-    specs[4].br0 = map_acc.raw; /* case 8b */
-    specs[5].br0 = map_acc.raw; /* case 9 */
-    specs[6].br0 = map_acc.raw; /* case 10a */
-    specs[7].br0 = map_acc.raw; /* case 10b */
-    specs[8].br0 = map_acc.raw; /* case 10c */
+    specs[3].br0 = map_acc.raw;       /* case 8a */
+    specs[4].br0 = map_acc.raw;       /* case 8b */
+    specs[5].br0 = map_acc.raw;       /* case 9 */
+    specs[6].br0 = map_acc.raw;       /* case 10a */
+    specs[7].br0 = map_acc.raw;       /* case 10b */
+    specs[8].br0 = map_acc.raw;       /* case 10c */
 
     child = itest_thread_spawn(1, payctl_child_fn, (void *)L4_my_global_id());
     if (child == L4_NILTHREAD)
