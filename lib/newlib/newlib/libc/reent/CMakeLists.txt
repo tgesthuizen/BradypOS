@@ -1,7 +1,9 @@
-add_library(libc_reent INTERFACE)
+# Reentrant syscall wrappers (_write_r, _open_r, ...). They call the
+# underscored syscalls (_write, _open, ...) provided by the BradypOS
+# syscall layer in lib/newlib-bradypos.
 target_sources(
-  libc_reent
-  INTERFACE
+  newlib_libc
+  PRIVATE
   closer.c
   reent.c
   impure.c

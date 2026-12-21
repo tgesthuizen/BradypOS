@@ -1,10 +1,6 @@
-add_library(
-  libc_ctype
-  INTERFACE
-)
 target_sources(
-  libc_ctype
-  INTERFACE
+  newlib_libc
+  PRIVATE
   ctype_.c
   isalnum.c
   isalpha.c

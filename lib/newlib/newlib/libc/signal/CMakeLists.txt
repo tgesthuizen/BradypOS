@@ -1,7 +1,6 @@
-add_library(libc_signal INTERFACE)
 target_sources(
-  libc_signal
-  INTERFACE
+  newlib_libc
+  PRIVATE
   psignal.c
   raise.c
   signal.c

@@ -1,7 +1,8 @@
-add_library(libc_syscalls INTERFACE)
+# Public POSIX connectors (write -> _write_r -> _write, ...). The
+# underscored syscalls come from lib/newlib-bradypos.
 target_sources(
-  libc_syscalls
-  INTERFACE
+  newlib_libc
+  PRIVATE
   sysclose.c
   sysfcntl.c
   sysfstat.c

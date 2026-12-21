@@ -1,5 +1,8 @@
+# libm for BradypOS (cortex-m0plus), built from newlib's libm/common
+# sources. The long-double (*l.c) files compile against _LDBL_EQ_DBL
+# (long double == double). Archive lands directly in the sysroot.
 add_library(
-  libm
+  newlib_libm
   STATIC
   common/s_finite.c
   common/s_copysign.c
@@ -155,16 +158,36 @@ add_library(
   common/nexttowardl.c
   common/log2l.c
   common/sl_finite.c
+
+  # A few fdlibm (libm/math) routines the common/ directory does not
+  # provide but newlib's stdio needs (vfprintf uses frexp for %f/%g):
+  math/s_frexp.c
+  math/sf_frexp.c
+  math/s_ldexp.c
+  math/sf_ldexp.c
 )
 
 target_compile_options(
-  libm
+  newlib_libm
   PRIVATE
   -fbuiltin
   -fno-math-errno
 )
+target_compile_definitions(
+  newlib_libm
+  PRIVATE
+  _LIBC
+)
+target_include_directories(
+  newlib_libm
+  PRIVATE
+  ${NEWLIB_SYSROOT}/include
+  ${NEWLIB_GENERATED_PRIVATE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
 set_target_properties(
-  libm
+  newlib_libm
   PROPERTIES
   OUTPUT_NAME m
+  ARCHIVE_OUTPUT_DIRECTORY ${NEWLIB_SYSROOT}/lib
 )

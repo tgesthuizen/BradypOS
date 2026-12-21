@@ -1,8 +1,6 @@
-add_library(libc_argz INTERFACE)
-
 target_sources(
-  libc_argz
-  INTERFACE
+  newlib_libc
+  PRIVATE
   argz_add.c
   argz_add_sep.c
   argz_append.c

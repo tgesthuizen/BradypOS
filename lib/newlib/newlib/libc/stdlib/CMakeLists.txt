@@ -1,8 +1,18 @@
-add_library(libc_stdlib INTERFACE)
-
+# stdlib subset.
+#
+# EXCLUDED on purpose (documented in AGENTS.md):
+#   * the whole malloc family (malloc.c, mallocr.c, _mallocr.c, calloc.c,
+#     callocr.c, cfreer.c, freer.c, mallinfor.c, mallstatsr.c, msizer.c,
+#     mstats.c, mlock.c, realloc.c, reallocr.c, reallocf.c, reallocarray.c,
+#     aligned_alloc.c): BradypOS provides malloc/calloc/realloc/free (and
+#     the _..._r variants newlib internals call) in lib/newlib-bradypos,
+#     implemented on top of mmap via root's page-allocation protocol.
+#     Including newlib's own malloc sources would duplicate those symbols.
+#   * the gdtoa sources (gdtoa-*.c) and ldtoa.c: legacy dtoa.c is used
+#     (_WANT_USE_GDTOA undefined; long double == double on cortex-m0plus).
 target_sources(
-  libc_stdlib
-  INTERFACE
+  newlib_libc
+  PRIVATE
   __adjust.c
   __atexit.c
   __call_atexit.c
@@ -11,26 +21,18 @@ target_sources(
   _Exit.c
   abort.c
   abs.c
-  aligned_alloc.c
   assert.c
   atexit.c
   atof.c
   atoff.c
   atoi.c
   atol.c
-  calloc.c
-  callocr.c
-  cfreer.c
   div.c
   dtoa.c
-  dtoastub.c
   environ.c
   envlock.c
   eprintf.c
   exit.c
-  freer.c
-  gdtoa-gethex.c
-  gdtoa-hexnan.c
   getenv.c
   getenv_r.c
   imaxabs.c
@@ -38,40 +40,25 @@ target_sources(
   itoa.c
   labs.c
   ldiv.c
-  ldtoa.c
-  gdtoa-ldtoa.c
-  gdtoa-gdtoa.c
-  gdtoa-dmisc.c
-  gdtoa-gmisc.c
-  mallinfor.c
-  malloc.c
-  mallocr.c
-  mallstatsr.c
   mblen.c
   mblen_r.c
   mbstowcs.c
   mbstowcs_r.c
   mbtowc.c
   mbtowc_r.c
-  mlock.c
   mprec.c
-  msizer.c
-  mstats.c
   on_exit_args.c
   quick_exit.c
   rand.c
   rand_r.c
   random.c
-  realloc.c
-  reallocarray.c
-  reallocf.c
-  reallocr.c
   sb_charsets.c
   strtod.c
   strtoimax.c
   strtol.c
   strtoul.c
   strtoumax.c
+  strtold.c
   utoa.c
   wcstod.c
   wcstoimax.c

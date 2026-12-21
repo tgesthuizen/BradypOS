@@ -1,11 +1,8 @@
-add_library(libc_ssp INTERFACE)
 target_sources(
-  libc_ssp
-  INTERFACE
-
+  newlib_libc
+  PRIVATE
   chk_fail.c
   stack_protector.c
-
   memcpy_chk.c
   memmove_chk.c
   mempcpy_chk.c
@@ -16,7 +13,6 @@ target_sources(
   strcpy_chk.c
   strncat_chk.c
   strncpy_chk.c
-
   gets_chk.c
   snprintf_chk.c
   sprintf_chk.c

@@ -1,21 +1,10 @@
-add_library(libc_search INTERFACE)
+# ndbm/hash excluded: ndbm is a database library that needs headers and
+# semantics BradypOS does not provide; the hcreate/tsearch family is kept.
 target_sources(
-  libc_search
-  INTERFACE
+  newlib_libc
+  PRIVATE
   bsearch.c
-  db_local.h
-  extern.h
-  hash.h
-  ndbm.c
-  page.h
   qsort.c
-
-  hash.c
-  hash_bigkey.c
-  hash_buf.c
-  hash_func.c
-  hash_log2.c
-  hash_page.c
   hcreate.c
   hcreate_r.c
   tdelete.c

@@ -1,6 +1,9 @@
-add_library(
-  libc_string
-  STATIC
+# Generic C string/memory routines. These provide memcpy/memset/... for
+# newlib programs -- which is why newlib programs must NOT also link
+# BradypOS' libstring (duplicate symbols).
+target_sources(
+  newlib_libc
+  PRIVATE
   bcopy.c
   bzero.c
   explicit_bzero.c
@@ -29,7 +32,7 @@ add_library(
   strerror_r.c
   strlcat.c
   strlcpy.c
-  strlen.c 
+  strlen.c
   strlwr.c
   strncasecmp.c
   strncat.c
@@ -45,7 +48,7 @@ add_library(
   strtok.c
   strtok_r.c
   strupr.c
-  strxfrm.c 
+  strxfrm.c
   strstr.c
   swab.c
   timingsafe_bcmp.c
@@ -80,7 +83,7 @@ add_library(
   xpg_strerror_r.c
 )
 target_include_directories(
-  libc_string
+  newlib_libc
   PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
 )

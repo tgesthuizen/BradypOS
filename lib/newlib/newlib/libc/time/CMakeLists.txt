@@ -1,7 +1,6 @@
-add_library(libc_time INTERFACE)
 target_sources(
-  libc_time
-  INTERFACE
+  newlib_libc
+  PRIVATE
   asctime.c
   asctime_r.c
   clock.c
@@ -15,7 +14,7 @@ target_sources(
   lcltime_r.c
   mktime.c
   month_lengths.c
-  strftime.c  
+  strftime.c
   strptime.c
   time.c
   tzcalc_limits.c

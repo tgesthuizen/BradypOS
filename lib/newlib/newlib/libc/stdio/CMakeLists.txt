@@ -1,8 +1,9 @@
-add_library(libc_stdio INTERFACE)
+# stdio subset. Wide-orientation files are kept; without _WIDE_ORIENT they
+# compile to minimal stubs. nano-* files are not part of this build (full
+# formatted I/O, _NANO_FORMATTED_IO undefined).
 target_sources(
-  libc_stdio
-  INTERFACE
-
+  newlib_libc
+  PRIVATE
   fiprintf.c
   fiscanf.c
   iprintf.c
@@ -40,7 +41,6 @@ target_sources(
   vfiwprintf.c
   vfiwscanf.c
   vfwscanf.c
-
   clearerr.c
   fclose.c
   fdopen.c
@@ -72,7 +72,6 @@ target_sources(
   getchar_u.c
   getdelim.c
   getline.c
-  gets.c
   makebuf.c
   perror.c
   printf.c
@@ -108,14 +107,12 @@ target_sources(
   wbuf.c
   wbufw.c
   wsetup.c
-
   asprintf.c
   fcloseall.c
   fseeko.c
   ftello.c
   mktemp.c
   vasprintf.c
-
   asiprintf.c
   getw.c
   putw.c
