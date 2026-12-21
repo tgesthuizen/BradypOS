@@ -92,14 +92,15 @@ struct payload_msg_spec
 /* What the parent observed for one request-response roundtrip. */
 struct payload_result
 {
-    unsigned send_tag_raw;   /* parent MR0 after the send-only IPC */
-    unsigned send_error_raw; /* parent TCR error word after the send */
-    unsigned reply_tag_raw;  /* parent MR0 after collecting the reply */
-    unsigned child_tag_raw;  /* child MR0 after its recv (reply mr[1]) */
-    unsigned child_error_raw;/* child TCR error word   (reply mr[2]) */
-    unsigned child_mr[4];    /* child MR1..MR4         (reply mr[3..6]) */
-    unsigned child_br0_after;/* child BR0 after recv   (reply mr[7], OOB sentinel) */
-    unsigned bytes_match;    /* rcv_buf == expected    (reply mr[8]) */
+    unsigned send_tag_raw;    /* parent MR0 after the send-only IPC */
+    unsigned send_error_raw;  /* parent TCR error word after the send */
+    unsigned reply_tag_raw;   /* parent MR0 after collecting the reply */
+    unsigned child_tag_raw;   /* child MR0 after its recv (reply mr[1]) */
+    unsigned child_error_raw; /* child TCR error word   (reply mr[2]) */
+    unsigned child_mr[4];     /* child MR1..MR4         (reply mr[3..6]) */
+    unsigned child_br0_after; /* child BR0 after recv   (reply mr[7], OOB
+                                 sentinel) */
+    unsigned bytes_match;     /* rcv_buf == expected    (reply mr[8]) */
 };
 
 /* --- spec p.67-68 error word helpers (TCR: p bit 0, e bits 3:1) ----------- */
@@ -120,7 +121,10 @@ static inline int payload_err_defined(unsigned error_raw)
  *       flags bits 15:12 with E = bit 15, label bits 31:16) ---------------- */
 
 static inline unsigned payload_tag_u(unsigned raw) { return raw & 0x3Fu; }
-static inline unsigned payload_tag_t(unsigned raw) { return (raw >> 6) & 0x3Fu; }
+static inline unsigned payload_tag_t(unsigned raw)
+{
+    return (raw >> 6) & 0x3Fu;
+}
 static inline unsigned payload_tag_label(unsigned raw) { return raw >> 16; }
 
 /* E flag in MR0 (spec p.67: "If set (E = 1) IPC failed"). */
@@ -138,9 +142,8 @@ static inline unsigned payload_item_c(unsigned word0) { return word0 & 1u; }
  * Blocks forever (L4_never) if the kernel hangs inside copy_payload() —
  * that is the intended behavior for the hang-inducing cases: the host
  * runner then reports the suite as missing (exit 2). */
-static inline struct payload_result payload_roundtrip(L4_thread_id child,
-                                                     unsigned u, unsigned t,
-                                                     unsigned label)
+static inline struct payload_result
+payload_roundtrip(L4_thread_id child, unsigned u, unsigned t, unsigned label)
 {
     struct payload_result res;
     L4_set_msg_tag((L4_msg_tag_t){.u = u, .t = t, .flags = 0, .label = label});
@@ -192,8 +195,8 @@ static inline void payload_child_serve(const struct payload_msg_spec *specs,
         L4_load_br(2, specs[i].br2);
         memset(rcv_buf, 0, rcv_buf_size);
         L4_thread_id from;
-        const L4_msg_tag_t tag =
-            L4_ipc(L4_NILTHREAD, parent, L4_timeouts(L4_never, L4_never), &from);
+        const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, parent,
+                                        L4_timeouts(L4_never, L4_never), &from);
         /* Observe BEFORE crafting the reply: the reply overwrites mr[1..8]. */
         const unsigned tag_raw = tag.raw;
         const unsigned error_raw = L4_error_code();
@@ -204,13 +207,12 @@ static inline void payload_child_serve(const struct payload_msg_spec *specs,
         unsigned bytes_match = 0;
         if (specs[i].expected_len != 0)
             bytes_match =
-                (memcmp(rcv_buf, expected, specs[i].expected_len) == 0) ? 1u : 0u;
-        unsigned w[8] = {tag_raw, error_raw, mr[0], mr[1],
-                         mr[2],   mr[3],      br0_after, bytes_match};
-        L4_set_msg_tag((L4_msg_tag_t){.u = 8,
-                                      .t = 0,
-                                      .flags = 0,
-                                      .label = PAYLOAD_REPLY_LABEL});
+                (memcmp(rcv_buf, expected, specs[i].expected_len) == 0) ? 1u
+                                                                        : 0u;
+        unsigned w[8] = {tag_raw, error_raw, mr[0],     mr[1],
+                         mr[2],   mr[3],     br0_after, bytes_match};
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 8, .t = 0, .flags = 0, .label = PAYLOAD_REPLY_LABEL});
         L4_load_mrs(1, 8, w);
         L4_ipc(parent, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
     }
@@ -221,8 +223,8 @@ static inline void payload_child_serve(const struct payload_msg_spec *specs,
  * instead of sending to L4_NILTHREAD. Usage in itest_suite_main():
  *   child = itest_thread_spawn(1, child_fn, (void *)L4_my_global_id());
  *   if (child == L4_NILTHREAD) {
- *       static const struct itest_case fail[] = {{"spawn", payload_spawn_failed_case}};
- *       itest_run(SUITE, fail, 1);
+ *       static const struct itest_case fail[] = {{"spawn",
+ * payload_spawn_failed_case}}; itest_run(SUITE, fail, 1);
  *   }
  *   itest_run(SUITE, cases, count);
  */

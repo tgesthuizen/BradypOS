@@ -76,9 +76,11 @@ static void case_ctrl_xfer_not_accepted(void)
     const struct payload_result res =
         payload_roundtrip(child, 0u, 2u, LABEL_CTRL);
     ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
-                    "ctrl c=0: send did not fail — item not accepted per spec p.66, IPC must terminate with E=1");
+                    "ctrl c=0: send did not fail — item not accepted per spec "
+                    "p.66, IPC must terminate with E=1");
     ITEST_CHECK_MSG(payload_err_defined(res.send_error_raw),
-                    "ctrl c=0: undefined sender error code (spec p.67-68 e=1..7) — SPEC-SILENT, owner decides exact code");
+                    "ctrl c=0: undefined sender error code (spec p.67-68 "
+                    "e=1..7) — SPEC-SILENT, owner decides exact code");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
                     "ctrl c=0: receiver did not get E=1");
     ITEST_CHECK_MSG(payload_err_defined(res.child_error_raw),
@@ -95,9 +97,10 @@ static void case_ctrl_xfer_accepted(void)
     craft_ctrl_item();
     const struct payload_result res =
         payload_roundtrip(child, 0u, 2u, LABEL_CTRL);
-    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u ||
-                        payload_err_defined(res.send_error_raw),
-                    "ctrl c=1: undefined sender error code (spec p.67-68) — SPEC-SILENT");
+    ITEST_CHECK_MSG(
+        payload_tag_e(res.send_tag_raw) == 0u ||
+            payload_err_defined(res.send_error_raw),
+        "ctrl c=1: undefined sender error code (spec p.67-68) — SPEC-SILENT");
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u ||
                         payload_err_defined(res.child_error_raw),
                     "ctrl c=1: undefined receiver error code (SPEC-SILENT)");
@@ -106,7 +109,8 @@ static void case_ctrl_xfer_accepted(void)
      * message and delete it so the framework's leak check stays clean. */
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "ctrl: child exit code != 0");
-    ITEST_CHECK_MSG(itest_thread_delete(1), "ctrl: thread-control delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "ctrl: thread-control delete failed");
 }
 
 void itest_suite_main(void)

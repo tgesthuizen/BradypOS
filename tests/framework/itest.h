@@ -73,9 +73,8 @@ void itest_suite_main(void);
 
 /* Runs all cases, prints the protocol lines for each of them plus the
  * final ITEST-DONE line, then parks the calling thread forever. */
-__attribute__((noreturn)) void itest_run(const char *suite,
-                                         const struct itest_case *cases,
-                                         unsigned count);
+__attribute__((noreturn)) void
+itest_run(const char *suite, const struct itest_case *cases, unsigned count);
 
 /* Records a check result for the currently running test case. The first
  * failing check of a case determines its FAIL detail string. */
