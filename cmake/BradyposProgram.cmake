@@ -1,0 +1,79 @@
+# BradyposProgram.cmake -- helper for building standard C (newlib)
+# programs on BradypOS.
+#
+# bradypos_add_standard_program(target sources...)
+#
+# Builds a standard C program against the pure-cmake newlib sysroot
+# (lib/newlib) with the BradypOS program ABI:
+#
+#   * links the shared crt0 (lib/newlib-bradypos/crt0.c + data.s: the
+#     _start ABI usr/root/exec.c sets up, __libc_init_array() before
+#     main, exit path afterwards),
+#   * links the newlib syscall layer (lib/newlib-bradypos: terminal I/O
+#     on fds 0/1/2, VFS file I/O on the other fds, mmap/malloc via
+#     root's page allocator),
+#   * links newlib libc/libm from the build-tree sysroot (headers from
+#     sysroot/include),
+#   * applies the exact standard userspace link recipe (rom_app.ld via
+#     BRADYPOS_ROM_APP_LINKER_SCRIPT, usr/version.ld version script,
+#     -pie, -Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512)
+#     -- the same recipe tests/CMakeLists.txt add_itest_binary uses,
+#   * registers the component in the dist manifest
+#     (cmake/DistManifest.cmake) so the program can ship in YAML
+#     distributions via tools/mkdist.py.
+#
+# The program's stack size is BRADYPOS_PROGRAM_STACK_SIZE (cache
+# variable, default 4096, multiple of 512).
+#
+# NOTE: standard programs must NOT link libstring (newlib provides its
+# own string/memory functions -- duplicate symbols) and must not link
+# the `l4` target for the same reason; the helper links everything
+# needed.
+
+function(bradypos_add_standard_program target)
+  if(NOT TARGET newlib_bradypos_crt0 OR NOT TARGET newlib_bradypos OR
+     NOT TARGET newlib_sysroot)
+    message(FATAL_ERROR
+      "bradypos_add_standard_program: the newlib build (lib/newlib, "
+      "lib/newlib-bradypos) is not available; add_subdirectory(lib) "
+      "must be processed first")
+  endif()
+
+  add_executable(${target} ${ARGN})
+
+  # LINK_GROUP:BRADYPOS_RESCAN emits --start-group/--end-group around the
+  # archives (feature defined in the top-level CMakeLists.txt): the
+  # newlib archives and the BradypOS support library reference each
+  # other, so the linker must rescan the group until it stabilizes.
+  # newlib_sysroot only carries the sysroot include directories; the
+  # archive targets are listed directly so they land inside the group.
+  target_link_libraries(
+    ${target}
+    PRIVATE
+    $<TARGET_OBJECTS:newlib_bradypos_crt0>
+    newlib_sysroot
+    "$<LINK_GROUP:BRADYPOS_RESCAN,newlib_bradypos,newlib_libc,newlib_libm>"
+  )
+
+  # Same link recipe as the native userspace programs (usr/*) and the
+  # integration tests (tests/CMakeLists.txt add_itest_binary).
+  target_link_options(
+    ${target}
+    PRIVATE
+    -Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512
+    -T ${BRADYPOS_ROM_APP_LINKER_SCRIPT}
+    -Wl,--version-script,${CMAKE_SOURCE_DIR}/usr/version.ld
+    -pie
+  )
+  set_target_properties(
+    ${target}
+    PROPERTIES
+    LINK_DEPENDS "${BRADYPOS_ROM_APP_LINKER_SCRIPT};${CMAKE_SOURCE_DIR}/usr/version.ld"
+    INIT_TASK spawn
+  )
+
+  # Register with the distribution manifest so YAML specs
+  # (dist/*.yaml, tests/dist/*.yaml) can ship the program via
+  # tools/mkdist.py.
+  bradypos_register_dist_component(${target} bin)
+endfunction()

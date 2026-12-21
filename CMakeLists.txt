@@ -41,6 +41,22 @@ include(GNUInstallDirs)
 # must be included before any component registers itself.
 include(cmake/DistManifest.cmake)
 
+# Helper for building standard C (newlib) programs
+# (bradypos_add_standard_program); needs the dist manifest registry.
+include(cmake/BradyposProgram.cmake)
+
+# Custom link-group feature for standard C programs: the newlib archives
+# and the BradypOS support library reference each other (libc's reent
+# wrappers call the underscored syscalls in lib/newlib-bradypos;
+# lib/newlib-bradypos calls memcpy & friends in libc), so the linker must
+# rescan the group. The Generic system name (arm-gcc.tc) does not
+# predefine CMake's RESCAN feature, but the GNU linker supports
+# --start-group/--end-group, so define a custom feature with the same
+# effect (used by cmake/BradyposProgram.cmake).
+set(CMAKE_LINK_GROUP_USING_BRADYPOS_RESCAN "LINKER:--start-group"
+  "LINKER:--end-group")
+set(CMAKE_LINK_GROUP_USING_BRADYPOS_RESCAN_SUPPORTED TRUE)
+
 set(BRADYPOS_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR})
 set(BRADYPOS_INSTALL_BINDIR ${CMAKE_INSTALL_BINDIR})
 set(BRADYPOS_INSTALL_INCLUDEDIR ${CMAKE_INSTALL_INCLUDEDIR})
@@ -96,8 +112,11 @@ target_link_options(
 link_libraries(pie_binary)
 
 add_subdirectory(kern)
-add_subdirectory(usr)
+# lib/ before usr/: the standard-C program helper
+# (cmake/BradyposProgram.cmake) used by usr/hello needs the newlib
+# targets from lib/newlib and lib/newlib-bradypos to exist already.
 add_subdirectory(lib)
+add_subdirectory(usr)
 
 if(BRADYPOS_INTEGRATION_TESTS)
   add_subdirectory(tests)
