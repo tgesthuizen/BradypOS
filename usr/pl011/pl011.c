@@ -507,7 +507,7 @@ static void pl011_handle_read(L4_msg_tag_t tag, L4_thread_id from)
             TERM_READ_RET_OP,
             (L4_msg_tag_t){.u = 0, .t = 2, .flags = 0, .label = TERM_READ_RET}
                 .raw);
-        L4_load_mrs(TERM_READ_RET_STR, 2, (unsigned *)&empty_item);
+        L4_load_string_item(TERM_READ_RET_STR, &empty_item);
         return;
     }
 
@@ -522,7 +522,7 @@ static void pl011_handle_read(L4_msg_tag_t tag, L4_thread_id from)
     L4_load_mr(
         TERM_READ_RET_OP,
         (L4_msg_tag_t){.u = 0, .t = 2, .flags = 0, .label = TERM_READ_RET}.raw);
-    L4_load_mrs(TERM_READ_RET_STR, 2, (unsigned *)&item);
+    L4_load_string_item(TERM_READ_RET_STR, &item);
 }
 
 /* Write handler: client sent a string_item describing buffer+len. We copy from
@@ -537,7 +537,7 @@ static void pl011_handle_write(L4_msg_tag_t tag, L4_thread_id from)
         return;
     }
     struct L4_simple_string_item string_item;
-    L4_store_mrs(TERM_WRITE_BUF, 2, (unsigned *)&string_item);
+    L4_store_string_item(TERM_WRITE_BUF, &string_item);
 
     /* Safety: clamp length to IPC_BUFFER_SIZE to avoid copying huge memory */
     size_t to_write = string_item.length;
@@ -610,7 +610,7 @@ int main()
 
         /* Prepare to accept string items from clients */
         L4_load_br(0, acceptor.raw);
-        L4_load_brs(1, 2, (unsigned *)&string_acceptor);
+        L4_load_br_string_item(1, &string_acceptor);
 
         /* Block waiting for a message from any thread */
         L4_thread_id from;
