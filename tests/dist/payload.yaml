@@ -1,0 +1,36 @@
+# IPC payload test distribution: ONLY the payload suites are shipped and
+# spawned -- no bsh/pl011/shterm.
+#
+# The kernel's THREAD_MAX_COUNT is 16 (kern/thread.c) and this image uses
+# exactly 16 threads (4 system + 6 suite mains + 6 children), so the
+# standard userspace programs do not fit; mkdist's thread-budget check
+# enforces this. See tests/README.md, "IPC payload test distribution".
+#
+# Inherits the default spec's sbin components, etc files and genromfs
+# flags; the bin and init lists REPLACE the inherited lists. Requires a
+# build with the payload suites compiled in BRADYPOS_ITEST_SUITES
+# (tests/run-integration-tests.sh --payload stamps this image from the
+# same single build as the standard suites).
+base: ../../dist/default.yaml
+components:
+  bin:
+    - itest_payctl
+    - itest_pshint
+    - itest_pgrant
+    - itest_pctrl
+    - itest_presvd
+    - itest_pcomp
+init:
+  - {prog: itest_payctl, children: 1}
+  - {prog: itest_pshint, children: 1}
+  - {prog: itest_pgrant, children: 1}
+  - {prog: itest_pctrl, children: 1}
+  - {prog: itest_presvd, children: 1}
+  - {prog: itest_pcomp, children: 1}
+suites:
+  - itest_payctl
+  - itest_pshint
+  - itest_pgrant
+  - itest_pctrl
+  - itest_presvd
+  - itest_pcomp
