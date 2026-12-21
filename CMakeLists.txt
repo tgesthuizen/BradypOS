@@ -21,13 +21,13 @@ option(
 
 option(
   BRADYPOS_INTEGRATION_TESTS
-  "Build the userspace integration test binaries (tests/) into the flash image. They are spawned via /etc/inittab and report results over UART0; run them with tests/run-integration-tests.sh."
+  "Compile the userspace integration test binaries (tests/). Which of them a distribution image contains is selected by the YAML specs in tests/dist/ via tools/mkdist.py (e.g. tests/run-integration-tests.sh)."
   OFF
 )
 
 option(
   BRADYPOS_PAYLOAD_TESTS
-  "Build the IPC payload test distribution (tests/itest_p*.c) instead of the standard integration suites. Implies BRADYPOS_INTEGRATION_TESTS. The payload suites assert L4 X.2 spec behavior; on kernels that deviate from the spec several cases hang or fail by design (see tests/README.md)."
+  "Default the compiled integration test suites (BRADYPOS_ITEST_SUITES) to the IPC payload suites (tests/itest_p*.c) instead of the standard suites. Compilation only: image content comes from the YAML specs in tests/dist/ (tests/dist/payload.yaml for the payload distribution). The payload suites assert L4 X.2 spec behavior; on kernels that deviate from the spec several cases hang or fail by design (see tests/README.md)."
   OFF
 )
 
@@ -36,6 +36,10 @@ if(BRADYPOS_PAYLOAD_TESTS)
 endif()
 
 include(GNUInstallDirs)
+
+# Component registry for YAML-driven distribution assembly (tools/mkdist.py);
+# must be included before any component registers itself.
+include(cmake/DistManifest.cmake)
 
 set(BRADYPOS_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR})
 set(BRADYPOS_INSTALL_BINDIR ${CMAKE_INSTALL_BINDIR})

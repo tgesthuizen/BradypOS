@@ -1,0 +1,28 @@
+# Default BradypOS distribution.
+#
+# Reproduces the image the previously hardwired dist/CMakeLists.txt
+# produced: kernel + init in /sbin, the standard userspace programs in
+# /bin (shterm is shipped but not spawned), bsh and pl011 spawned via
+# /etc/inittab, plus /etc/version and /etc/motd.txt.
+#
+# Assembled by tools/mkdist.py (invoked by the `image` target); see the
+# mkdist.py docstring for the full spec format. Init modes come from the
+# components' INIT_TASK target properties via build/dist/manifest.json.
+volume: bradypos
+alignments:
+  - "512,/sbin/*"
+  - "512,/bin/*"
+components:
+  sbin:
+    - kern
+    - root
+  bin:
+    - shterm
+    - bsh
+    - pl011
+init:
+  - bsh
+  - pl011
+etc:
+  version: true
+  motd: true
