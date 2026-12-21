@@ -83,3 +83,8 @@ set_target_properties(
 
 
 add_subdirectory(ssp)
+
+# Register with the distribution manifest (dist/CMakeLists.txt emits
+# build/dist/manifest.json for tools/mkdist.py). The kernel is loaded by
+# the bootloader from /sbin, not spawned via /etc/inittab.
+bradypos_register_dist_component(kern sbin)
