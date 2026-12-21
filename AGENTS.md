@@ -37,9 +37,11 @@ different software components work together.
 
 ## Building
 
-Prerequisites: CMake, make, genromfs and an `arm-none-eabi-*` GCC
-toolchain. On this machine the toolchain lives in `~/bradypos/bin`,
-which must be on `PATH`:
+Prerequisites: CMake, make, genromfs, python3 with PyYAML (the
+distribution images are assembled by `tools/mkdist.py`, which parses YAML
+specs; on Debian/Ubuntu: `apt-get install python3 python3-yaml`) and an
+`arm-none-eabi-*` GCC toolchain. On this machine the toolchain lives in
+`~/bradypos/bin`, which must be on `PATH`:
 
 ```sh
 export PATH="$HOME/bradypos/bin:$PATH"
@@ -60,6 +62,30 @@ second-stage bootloader at `0x10000000`, then the BradypOS bootloader
 utilities. At boot the bootloader loads the kernel and the init
 process from the romfs and jumps to the kernel with a boot info
 structure.
+
+### Distribution images (YAML-driven)
+
+Image *content* is described by YAML specs, not by CMake logic:
+
+- `dist/default.yaml` -- the default image (built by the `image` target)
+- `tests/dist/itest.yaml` -- standard userspace + integration suites
+- `tests/dist/payload.yaml` -- IPC payload suites only
+
+The CMake build emits `build/dist/manifest.json` (component ELFs, output
+names, romfs directories, init modes from the targets' `INIT_TASK`
+properties, tool paths, the kernel's `THREAD_MAX_COUNT`), and
+`tools/mkdist.py` assembles an image from the manifest plus a spec:
+
+```sh
+python3 tools/mkdist.py --build build --spec dist/default.yaml -o out.bin [--hex]
+```
+
+See the `tools/mkdist.py` docstring for the spec format (components,
+init list, etc files, `base:` inheritance, `--only-suite` for
+single-suite test images) and `dist/README.md` for an overview. Many
+different images can be stamped from ONE cmake build; only compilation
+options (e.g. `BRADYPOS_INTEGRATION_TESTS`, `BRADYPOS_ITEST_SUITES`)
+live in CMake.
 
 Useful CMake options:
 

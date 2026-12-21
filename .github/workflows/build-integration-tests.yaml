@@ -28,6 +28,12 @@ jobs:
       - name: checkout
         uses: actions/checkout@v4
 
+      - name: install python3 + PyYAML
+        # tests/run-integration-tests.sh stamps images with
+        # tools/mkdist.py, which needs python3 with PyYAML; the builder
+        # image ships neither.
+        run: apt-get update && apt-get install -y python3 python3-yaml
+
       - name: Build BradypOS with integration tests
         run: tests/run-integration-tests.sh --build-only
 
@@ -76,6 +82,12 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+
+      - name: install python3 + PyYAML
+        # tests/run-integration-tests.sh stamps images with
+        # tools/mkdist.py, which needs python3 with PyYAML; the builder
+        # image ships neither.
+        run: apt-get update && apt-get install -y python3 python3-yaml
 
       - name: Build the payload test image
         run: tests/run-integration-tests.sh --payload --build-only
