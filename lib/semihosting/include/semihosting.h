@@ -31,7 +31,6 @@ enum semihosting_syscall
 
     SYS_ELAPSED = 0x30,
     SYS_TICKFREQ = 0x31,
-
 };
 
 inline unsigned trap_sh(enum semihosting_syscall nr, uintptr_t ptr)
