@@ -1,0 +1,27 @@
+add_library(libc_time INTERFACE)
+target_sources(
+  libc_time
+  INTERFACE
+  asctime.c
+  asctime_r.c
+  clock.c
+  ctime.c
+  ctime_r.c
+  difftime.c
+  gettzinfo.c
+  gmtime.c
+  gmtime_r.c
+  lcltime.c
+  lcltime_r.c
+  mktime.c
+  month_lengths.c
+  strftime.c  
+  strptime.c
+  time.c
+  tzcalc_limits.c
+  tzlock.c
+  tzset.c
+  tzset_r.c
+  tzvars.c
+  wcsftime.c
+)

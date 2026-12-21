@@ -1,0 +1,22 @@
+add_library(libc_syscalls INTERFACE)
+target_sources(
+  libc_syscalls
+  INTERFACE
+  sysclose.c
+  sysfcntl.c
+  sysfstat.c
+  sysgetentropy.c
+  sysgetpid.c
+  sysgettod.c
+  sysisatty.c
+  syskill.c
+  syslink.c
+  syslseek.c
+  sysopen.c
+  sysread.c
+  syssbrk.c
+  sysstat.c
+  systimes.c
+  sysunlink.c
+  syswrite.c
+)

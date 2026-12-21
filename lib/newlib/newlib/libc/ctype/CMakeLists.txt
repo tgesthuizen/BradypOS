@@ -1,0 +1,21 @@
+add_library(
+  libc_ctype
+  INTERFACE
+)
+target_sources(
+  libc_ctype
+  INTERFACE
+  ctype_.c
+  isalnum.c
+  isalpha.c
+  iscntrl.c
+  isdigit.c
+  islower.c
+  isupper.c
+  isprint.c
+  ispunct.c
+  isspace.c
+  isxdigit.c
+  tolower.c
+  toupper.c
+)

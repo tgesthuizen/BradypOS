@@ -1,0 +1,26 @@
+add_library(libc_reent INTERFACE)
+target_sources(
+  libc_reent
+  INTERFACE
+  closer.c
+  reent.c
+  impure.c
+  fcntlr.c
+  fstatr.c
+  getentropyr.c
+  getreent.c
+  gettimeofdayr.c
+  isattyr.c
+  linkr.c
+  lseekr.c
+  mkdirr.c
+  openr.c
+  readr.c
+  renamer.c
+  signalr.c
+  sbrkr.c
+  statr.c
+  timesr.c
+  unlinkr.c
+  writer.c
+)

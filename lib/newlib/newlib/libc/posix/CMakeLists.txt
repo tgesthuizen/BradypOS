@@ -1,0 +1,27 @@
+add_library(libc_posix INTERFACE)
+target_sources(
+  libc_posix
+  INTERFACE
+  closedir.c
+  collate.c
+  collcmp.c
+  creat.c
+  dirfd.c
+  fnmatch.c
+  glob.c
+  _isatty.c
+  isatty.c
+  opendir.c
+  readdir.c
+  readdir_r.c
+  regcomp.c
+  regerror.c
+  regexec.c
+  regfree.c
+  rewinddir.c
+  sleep.c
+  usleep.c
+  telldir.c
+  ftw.c
+  nftw.c
+)
