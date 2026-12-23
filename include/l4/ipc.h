@@ -152,11 +152,6 @@ inline struct L4_map_item L4_map_item(L4_fpage_t fpage, unsigned snd_base)
 }
 inline bool L4_is_map_item(unsigned *m)
 {
-    // Do not cast m to struct L4_map_item *: m typically points into the
-    // unsigned mr[]/br[] arrays, and accessing a struct object through an
-    // unsigned lvalue violates C11 6.5p7 (strict aliasing). memcpy through
-    // character types is always legal. Only the first word is copied, which
-    // is all the old cast read (the type bitfield lives in word 0).
     struct L4_map_item item;
     memcpy(&item, m, sizeof(unsigned));
     return item.type == L4_data_type_map_item;
@@ -172,20 +167,6 @@ inline unsigned L4_map_item_snd_base(struct L4_map_item *item)
     return item->snd_base << 9;
 }
 
-// Copy a map item to/from the UTCB message registers.
-//
-// mr[]/br[] are declared as unsigned arrays, so the previous practice of
-// passing (unsigned *)&item to L4_load_mrs/L4_store_mrs (or casting mr[] to
-// struct pointers) accessed these struct objects through unsigned lvalues,
-// violating C11 6.5p7 (strict aliasing). Without LTO this happened to work
-// because the punned pointer escaped through the out-of-line
-// L4_load_mrs/L4_store_mrs calls, but under LTO
-// (-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON) type-based alias analysis let
-// GCC eliminate the struct initializers as dead stores, so IPC messages
-// carried stale stack garbage. memcpy accesses through character types,
-// which C11 6.5p7 always permits, so these helpers are well-defined.
-// "load" writes the item INTO the message registers, "store" reads it OUT,
-// matching L4_load_mrs/L4_store_mrs.
 inline void L4_load_map_item(int i, const struct L4_map_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
@@ -215,8 +196,6 @@ inline struct L4_grant_item L4_grant_item(L4_fpage_t fpage, unsigned snd_base)
 }
 inline bool L4_is_grant_item(unsigned *m)
 {
-    // See L4_is_map_item: memcpy avoids the C11 6.5p7 strict-aliasing
-    // violation of casting m into the unsigned mr[]/br[] arrays.
     struct L4_grant_item item;
     memcpy(&item, m, sizeof(unsigned));
     return item.type == L4_data_type_grant_item;
@@ -232,8 +211,6 @@ inline unsigned L4_grant_item_snd_base(struct L4_grant_item *item)
     return item->snd_base << 9;
 }
 
-// memcpy-based message register access for grant items; see the note at
-// L4_load_map_item for why casting through unsigned * is not used.
 inline void L4_load_grant_item(int i, const struct L4_grant_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
@@ -255,9 +232,6 @@ struct L4_ctrl_xfer_item
 
 inline bool L4_is_ctrl_xfer_item(unsigned *item)
 {
-    // See L4_is_map_item: memcpy of just the first word (which contains the
-    // type bitfield) avoids the C11 6.5p7 strict-aliasing violation and
-    // reads exactly the bytes the old cast read.
     struct L4_ctrl_xfer_item local;
     memcpy(&local, item, sizeof(unsigned));
     return local.type == L4_data_type_ctrl_xfer_item;
@@ -280,8 +254,6 @@ struct L4_simple_string_item
     unsigned ptr;
 };
 
-// memcpy-based message/buffer register access for string items; see the
-// note at L4_load_map_item for why casting through unsigned * is not used.
 inline void L4_load_string_item(int i, const struct L4_simple_string_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
