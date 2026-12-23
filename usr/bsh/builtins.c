@@ -3,6 +3,7 @@
 #include "variables.h"
 #include "vfs.h"
 #include <stddef.h>
+#include <string.h>
 #include <vfs/client.h>
 
 int last_exit_code;
@@ -42,7 +43,7 @@ static void handle_cd_builtin(char **cmd)
 {
     ++cmd;
     const char *const dir = *cmd++;
-    if (*cmd)
+    if (dir == NULL || *cmd)
     {
         static const unsigned char usage[] = "Usage: cd <dir>\n";
         term_write(term_service, usage, sizeof usage);
@@ -61,7 +62,14 @@ static void handle_cd_builtin(char **cmd)
         return;
     }
     close(romfs_service, WD_FD);
-    move_fd(romfs_service, ret, WD_FD);
+    if (!move_fd(romfs_service, ret, WD_FD))
+    {
+        static const unsigned char err_msg[] =
+            "Could not move to target directory\n";
+        term_write(term_service, err_msg, sizeof err_msg - 1);
+        last_exit_code = -1;
+        return;
+    }
     last_exit_code = 0;
 }
 
@@ -87,8 +95,10 @@ static void handle_pwd_builtin(char **cmd)
         last_exit_code = -2;
         return;
     }
+    static const unsigned char newline[] = "\n";
     term_write(term_service, (unsigned char *)stat_res.file_name,
-               stat_res.size);
+               strlen(stat_res.file_name));
+    term_write(term_service, newline, sizeof newline - 1);
 }
 
 static const struct bsh_builtin pwd_builtin = {"pwd", handle_pwd_builtin};
@@ -96,6 +106,7 @@ static const struct bsh_builtin pwd_builtin = {"pwd", handle_pwd_builtin};
 static void handle_ls_builtin(char **cmd)
 {
     // TODO: Handle cmd
+    (void)cmd;
     // For now we just print the current directory
     struct vfs_stat_result stat_res =
         stat(romfs_service, WD_FD, (char *)ipc_buffer);
@@ -116,16 +127,23 @@ static void handle_ls_builtin(char **cmd)
         last_exit_code = -1;
         return;
     }
-    for (struct dirent_t dirent =
-             readdir(romfs_service, WD_FD, 0, (char *)ipc_buffer);
-         dirent.success;
-         dirent = readdir(romfs_service, WD_FD, dirent.next_offset,
-                          (char *)ipc_buffer))
+    // offset 0 requests the first entry, and the last entry's next_offset is
+    // also 0 (ROMFS_INVALID_FILE), so the loop must stop when the directory
+    // is exhausted instead of re-requesting the first entry forever.
+    struct dirent_t dirent =
+        readdir(romfs_service, WD_FD, 0, (char *)ipc_buffer);
+    while (dirent.success)
     {
-        dirent.file_name[dirent.size] = '\n';
-        dirent.file_name[++dirent.size] = '\0';
+        static const unsigned char newline[] = "\n";
         term_write(term_service, (unsigned char *)dirent.file_name,
-                   dirent.size);
+                   strlen(dirent.file_name));
+        term_write(term_service, newline, sizeof newline - 1);
+        if (dirent.next_offset == 0)
+        {
+            break;
+        }
+        dirent = readdir(romfs_service, WD_FD, dirent.next_offset,
+                         (char *)ipc_buffer);
     }
     last_exit_code = 0;
 }

@@ -2,11 +2,23 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-static char cmd_buffer[MAX_COMMAND_LINE_LEN + 1];
+// Each input character produces at most one output character and each word
+// adds at most one terminating NUL, so a full input line needs at most
+// 2 * MAX_COMMAND_LINE_LEN + 1 bytes of buffer.
+static char cmd_buffer[2 * MAX_COMMAND_LINE_LEN + 1];
 static char *cmd_arg[MAX_COMMAND_ARGS + 1];
 
 static char *cmd_buffer_pos;
 static char **cmd_arg_pos;
+
+// Record the start of a new argument; fail if the argument list is full.
+#define PUSH_ARG()                                                             \
+    do                                                                         \
+    {                                                                          \
+        if (cmd_arg_pos >= cmd_arg + MAX_COMMAND_ARGS)                         \
+            return failed;                                                     \
+        *cmd_arg_pos++ = cmd_buffer_pos;                                       \
+    } while (0)
 
 enum parse_result
 {
@@ -35,6 +47,12 @@ static enum parse_result parse_word()
     while (1)
     {
         int ch = getch();
+        if (ch == EOF)
+        {
+            // The line ended while a word was still open (e.g. an
+            // unterminated quote). Fail instead of looping forever.
+            return failed;
+        }
         switch (state)
         {
         case init:
@@ -51,11 +69,11 @@ static enum parse_result parse_word()
                 state = quote_start;
                 break;
             case '\\':
-                *cmd_arg_pos++ = cmd_buffer_pos;
+                PUSH_ARG();
                 state = word_escape;
                 break;
             default:
-                *cmd_arg_pos++ = cmd_buffer_pos;
+                PUSH_ARG();
                 *cmd_buffer_pos++ = ch;
                 state = word;
                 break;
@@ -100,9 +118,9 @@ static enum parse_result parse_word()
             state = word;
             break;
         case quote_start:
-            *cmd_arg_pos++ = cmd_buffer_pos;
+            PUSH_ARG();
             state = quote;
-            // falll-through
+            // fall through
         case quote:
             switch (ch)
             {
@@ -135,6 +153,9 @@ static enum parse_result parse_word()
         case quote_end:
             switch (ch)
             {
+            case '\n':
+                ungetch(ch);
+                // fall through
             case ' ':
             case '\t':
                 *cmd_buffer_pos++ = '\0';
@@ -162,9 +183,14 @@ static enum parse_result parse_word()
             case '"':
                 state = quote_start;
                 break;
+            case '\\':
+                PUSH_ARG();
+                state = word_escape;
+                break;
             default:
-                *cmd_arg_pos++ = cmd_buffer_pos;
+                PUSH_ARG();
                 *cmd_buffer_pos++ = ch;
+                state = word;
                 break;
             }
             break;

@@ -137,7 +137,20 @@ size_t romfs_openat(const struct romfs_block_iface *iface, size_t file,
             continue;
         }
         if (strcmp(file_info.name, name) == 0)
-            return current_file;
+        {
+            // Resolve hard links (e.g. the ".." entries genromfs emits):
+            // their info field points at the target file header.
+            size_t resolved = current_file;
+            while (file_info.type == romfs_ft_hard_link)
+            {
+                resolved = file_info.info;
+                if (!romfs_file_info(iface, resolved, &file_info, user))
+                {
+                    return ROMFS_INVALID_FILE;
+                }
+            }
+            return resolved;
+        }
     }
     return ROMFS_INVALID_FILE;
 }

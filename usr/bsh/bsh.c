@@ -247,6 +247,11 @@ void ungetch(int ch)
 
 void exec_command(char **args)
 {
+    if (args[0] == NULL)
+    {
+        // Empty command line, nothing to execute.
+        return;
+    }
     for (const struct bsh_builtin **builtin = builtins; *builtin; ++builtin)
     {
         if (strcmp(args[0], (*builtin)->cmd) == 0)
