@@ -14,8 +14,10 @@ enum vfs_ops
     VFS_CLOSE,
     VFS_STAT,
     VFS_READ,
+    VFS_READDIR,
     VFS_WRITE,
     VFS_MAP,
+    VFS_MOVE,
 };
 
 enum vfs_openroot_args
@@ -52,6 +54,13 @@ enum vfs_read_args
     VFS_READ_SIZE,
 };
 
+enum vfs_readdir_args
+{
+    VFS_READDIR_OP,
+    VFS_READDIR_FD,
+    VFS_READDIR_OFFSET,
+};
+
 enum vfs_write_args
 {
     VFS_WRITE_OP,
@@ -70,6 +79,13 @@ enum vfs_map_args
     VFS_MAP_PERM,
 };
 
+enum vfs_move_args
+{
+    VFS_MOVE_OP,
+    VFS_MOVE_FROM,
+    VFS_MOVE_TO,
+};
+
 enum vfs_answer_ops
 {
     VFS_ERROR,
@@ -78,8 +94,10 @@ enum vfs_answer_ops
     VFS_CLOSE_RET,
     VFS_STAT_RET,
     VFS_READ_RET,
+    VFS_READDIR_RET,
     VFS_WRITE_RET,
     VFS_MAP_RET,
+    VFS_MOVE_RET,
 };
 
 enum vfs_error_ret_args
@@ -119,6 +137,7 @@ enum vfs_stat_ret_args
     VFS_STAT_RET_OP,
     VFS_STAT_RET_TYPE,
     VFS_STAT_RET_SIZE,
+    VFS_STAT_RET_NAME,
 };
 
 enum vfs_read_ret_args
@@ -127,11 +146,26 @@ enum vfs_read_ret_args
     VFS_READ_RET_CONTENT,
 };
 
+enum vfs_readdir_ret_args
+{
+    VFS_READDIR_RET_OP,
+    VFS_READDIR_RET_TYPE,
+    VFS_READDIR_RET_SIZE,
+    VFS_READDIR_RET_OFF_NEXT,
+    VFS_READDIR_RET_NAME,
+};
+
 enum vfs_map_ret_args
 {
     VFS_MAP_RET_OP,
     VFS_MAP_RET_ADDR,
     VFS_MAP_RET_MAP_ITEM,
+};
+
+enum vfs_move_ret_args
+{
+    VFS_MOVE_RET_OP,
+    VFS_MOVE_RET_FD,
 };
 
 #endif

@@ -1,3 +1,6 @@
+#include "builtins.h"
+#include "fileio.h"
+#include "parser.h"
 #include <l4/ipc.h>
 #include <l4/schedule.h>
 #include <l4/thread.h>
@@ -5,6 +8,7 @@
 #include <service.h>
 #include <string.h>
 #include <term.h>
+#include <vfs.h>
 #include <vfs/client.h>
 
 enum
@@ -15,9 +19,10 @@ enum
 register unsigned char *got_location asm("r9");
 
 extern L4_utcb_t __utcb;
-static unsigned char ipc_buffer[IPC_BUFFER_SIZE];
-static L4_thread_id term_service;
-static L4_thread_id romfs_service;
+unsigned char ipc_buffer[IPC_BUFFER_SIZE];
+static char filename_buf[VFS_PATH_MAX];
+L4_thread_id term_service;
+L4_thread_id romfs_service;
 
 static L4_thread_id fetch_service(const char *svc)
 {
@@ -57,16 +62,8 @@ static L4_thread_id wait_for_service(const char *svc)
     return tid;
 }
 
-enum
-{
-    ROOT_FD = 3,
-    ETC_FD = 4,
-    MOTD_FD = 5,
-    VERSION_FD = 6,
-};
-
-static bool term_write(L4_thread_id term_service, const unsigned char *buf,
-                       size_t size)
+bool term_write(L4_thread_id term_service, const unsigned char *buf,
+                size_t size)
 {
     while (size)
     {
@@ -127,7 +124,8 @@ static void startup()
         {
             return;
         }
-        struct vfs_stat_result motd_stat = stat(romfs_service, MOTD_FD);
+        struct vfs_stat_result motd_stat =
+            stat(romfs_service, MOTD_FD, filename_buf);
         if (!motd_stat.success)
         {
             return;
@@ -147,7 +145,8 @@ static void startup()
         {
             return;
         }
-        struct vfs_stat_result version_stat = stat(romfs_service, VERSION_FD);
+        struct vfs_stat_result version_stat =
+            stat(romfs_service, VERSION_FD, filename_buf);
         if (!version_stat.success)
         {
             return;
@@ -162,15 +161,18 @@ static void startup()
     }
 
     close(romfs_service, ETC_FD);
+
+    static const char cur_dir_path[] = ".";
+    if (!open_at(romfs_service, ROOT_FD, WD_FD, cur_dir_path,
+                 sizeof(cur_dir_path) - 1))
+    {
+        return;
+    }
 }
 
-enum
-{
-    SHELL_LINE_MAX = 128,
-};
-
-static unsigned char line_buffer[SHELL_LINE_MAX];
+static unsigned char line_buffer[MAX_COMMAND_LINE_LEN + 1];
 static size_t line_pos = 0;
+static size_t line_len = 0;
 
 static bool readline(L4_thread_id term_service)
 {
@@ -196,37 +198,65 @@ static bool readline(L4_thread_id term_service)
 
     L4_store_string_item(TERM_READ_RET_STR, &item);
 
-    // Process received bytes
     unsigned char *buf = (unsigned char *)item.ptr;
     for (size_t i = 0; i < item.length; i++)
     {
         unsigned char c = buf[i];
 
-        // Handle line endings
         if (c == '\r' || c == '\n')
         {
-            if (line_pos < SHELL_LINE_MAX - 2)
+            if (line_pos < MAX_COMMAND_LINE_LEN - 2)
             {
                 line_buffer[line_pos++] = '\n';
                 line_buffer[line_pos] = '\0';
-                return true; // full line ready
+                line_len = line_pos;
+                line_pos = 0;
+                return true;
             }
         }
-        // Handle backspace
         else if (c == 0x7f || c == '\b')
         {
             if (line_pos > 0)
                 line_pos--;
         }
-        // Regular character
-        else if (line_pos < SHELL_LINE_MAX - 3)
+        else if (line_pos < MAX_COMMAND_LINE_LEN - 3)
         {
             line_buffer[line_pos++] = c;
         }
     }
 
-    // No full line yet
     return false;
+}
+
+int getch()
+{
+    if (line_pos >= line_len)
+    {
+        return EOF;
+    }
+    return line_buffer[line_pos++];
+}
+
+void ungetch(int ch)
+{
+    // We accept @p c for compatibility with the standard C library. With our
+    // implementation, we do not rely on its value.
+    (void)ch;
+    --line_pos;
+}
+
+void exec_command(char **args)
+{
+    for (const struct bsh_builtin **builtin = builtins; *builtin; ++builtin)
+    {
+        if (strcmp(args[0], (*builtin)->cmd) == 0)
+        {
+            (*builtin)->handler(args);
+            return;
+        }
+    }
+    static const unsigned char invalid_msg[] = "Invalid command\n";
+    term_write(term_service, invalid_msg, sizeof invalid_msg);
 }
 
 int main()
@@ -250,7 +280,7 @@ int main()
             L4_yield();
         }
 
-        term_write(term_service, line_buffer, line_pos);
+        parse();
     }
 
     while (1)
