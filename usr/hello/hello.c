@@ -18,11 +18,11 @@
  * malloc, and BradypOS' malloc maps memory from root with a spec-
  * correct grant-item reply (L4 X.2 §5.3) -- which the current kernel's
  * copy_payload (kern/syscall/ipc.c) does not deliver (the grant case is
- * unimplemented and spins the kernel). Phase 1 and 2 are therefore
+ * unimplemented; the item is skipped). Phase 1 and 2 are therefore
  * deliberately malloc-free (stdout gets a user-provided static buffer
  * via setvbuf; the file is read with open/read instead of fopen), so
- * they work today; phase 3 is expected to stop the machine at the
- * grant-item delivery. See lib/newlib-bradypos/memory.c and AGENTS.md.
+ * they work today; phase 3 fails cleanly at the grant-item delivery.
+ * See lib/newlib-bradypos/memory.c and AGENTS.md.
  */
 
 #include <_newlib_version.h>

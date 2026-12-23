@@ -200,20 +200,23 @@ Program properties:
   `ROOT_ALLOC_MEM` reply is spec-correct (L4 X.2 p. 51: tag `u=0, t=2`,
   two-word grant item at MR 1..2; §5.3 grant semantics), but the
   kernel's `copy_payload` (`kern/syscall/ipc.c`) does not implement the
-  grant-item case (bare `break` without advancing the parse offset), so
-  delivering the reply currently spins the kernel. This is tracked as a
+  grant-item case (the item is skipped), so delivering the reply
+  terminates without handing the item over. This is tracked as a
   kernel gap (see the IPC payload integration tests, PR #8); userspace
   is written to the spec and does not work around it. Consequence:
   anything that mallocs -- including `fopen` (newlib allocates a FILE)
-  and buffered printf (newlib allocates the stdio buffer) -- stops the
-  machine today. Give stdout a user-provided buffer with `setvbuf`
+  and buffered printf (newlib allocates the stdio buffer) -- fails today
+  (the allocation comes back empty). Give stdout a user-provided buffer
+  with `setvbuf`
   and use `open`/`read` instead of `fopen` to stay malloc-free (this is
   what `usr/hello` does for its working phases).
 - Standard programs must **not** link `libstring` or the `l4` target
   (newlib provides its own string/memory functions and the L4 wrapper
   externals are compiled into `lib/newlib-bradypos` directly --
   duplicate symbols otherwise). The helper handles this.
-- Further limitations: no dirent (no VFS directory-listing op), no
+- Further limitations: no dirent (the VFS has a directory-listing op
+  since the bsh merge, but `lib/newlib-bradypos` does not wrap it yet),
+  no
   wall clock (`_times`/`_gettimeofday` are `ENOSYS` stubs), single
   "C" locale (`lib/newlib-bradypos/locale.c` answers `_localeconv_r`),
   no float printf/scanf (see above).
@@ -221,14 +224,9 @@ Program properties:
 ## Running in the emulator
 
 BradypOS runs in [rp2040js](https://github.com/wokwi/rp2040js), wokwi's
-RP2040 emulator, packaged as a Docker image via
-`emulator/emulator/Dockerfile`. The Dockerfile takes the rp2040js
-version as the build argument `RPJS_VER` (default `0.1.0`); use a
-recent version such as `1.4.4`, whose demo supports `--image`:
-
-```sh
-docker build --build-arg RPJS_VER=1.4.4 -t rp2040js-emulator:1.4.4 emulator/emulator
-```
+RP2040 emulator, used through the `rp2040js-emulator:1.4.4` Docker
+image (see `tests/README.md` for how the integration tests drive it;
+`tests/run-integration-tests.sh` runs images in it automatically).
 
 ### Semihosting caveat
 
@@ -238,8 +236,7 @@ its debug output through semihosting (`bkpt 0xab` via `sh_write0` in
 `kern/debug.c`). With a default kernel build the emulator therefore
 stops at the kernel's first `dbg_puts` and nothing else happens.
 
-To boot in the emulator, build with semihosting disabled (branch
-`emulator-no-semihosting`):
+To boot in the emulator, build with semihosting disabled:
 
 ```sh
 cmake -S . -B build-no-sh -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \

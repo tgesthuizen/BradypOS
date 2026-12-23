@@ -8,8 +8,8 @@
  *
  * NOTE (known kernel conformance gap): root's spec-correct reply carries
  * a grant item (L4 X.2 §5.3), which the current kernel's copy_payload
- * does not deliver (kern/syscall/ipc.c grant case is unimplemented and
- * spins). See memory.c for details.
+ * does not deliver (kern/syscall/ipc.c grant case is unimplemented;
+ * the item is skipped). See memory.c for details.
  */
 #ifndef BRADYPOS_NEWLIB_MMAP_H
 #define BRADYPOS_NEWLIB_MMAP_H

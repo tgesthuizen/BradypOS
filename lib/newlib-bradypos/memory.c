@@ -11,9 +11,9 @@
  *
  * KNOWN KERNEL CONFORMANCE GAP: the reply is spec-correct (tag u=0, t=2,
  * grant item at MR 1..2 -- L4 X.2 p. 51), but the kernel's copy_payload
- * (kern/syscall/ipc.c) does not implement the grant-item case (bare break
- * without advancing the parse offset), so delivering the reply currently
- * spins the kernel instead of handing the item to the receiver. This is a
+ * (kern/syscall/ipc.c) does not implement the grant-item case (the item
+ * is skipped), so delivering the reply terminates without handing the
+ * item to the receiver. This is a
  * kernel gap (tracked by the IPC payload integration tests), not something
  * userspace works around: the protocol exchange below is written to the
  * spec.

@@ -96,13 +96,12 @@ static void create_ipc_alloc_error(int errno)
  * MapItem m)" with u = 0, t = 2 and the item at MR 1,2).
  *
  * KNOWN KERNEL CONFORMANCE GAP: the kernel's copy_payload (kern/syscall/
- * ipc.c) does not implement the grant-item case (bare break without
- * advancing the parse offset), so delivering this spec-correct reply
- * currently spins the kernel forever instead of handing the grant item to
- * the receiver. Per L4 X.2 §5.3 (p. 57) a grant item hands the fpage over
- * to the grantee (conflicting pages in the grantee are implicitly unmapped,
- * the granter loses access until the page is returned). This is tracked as
- * a kernel gap (see the IPC payload integration tests); userspace is
+ * ipc.c) does not implement the grant-item case (the item is skipped),
+ * so delivering this spec-correct reply terminates without handing the
+ * grant item to the receiver. Per L4 X.2 §5.3 (p. 57) a grant item hands the
+ * fpage over to the grantee (conflicting pages in the grantee are implicitly
+ * unmapped, the granter loses access until the page is returned). This is
+ * tracked as a kernel gap (see the IPC payload integration tests); userspace is
  * written to the spec and does not work around it.
  */
 void handle_ipc_alloc(L4_msg_tag_t msg_tag)

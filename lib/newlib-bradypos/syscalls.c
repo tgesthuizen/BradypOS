@@ -279,7 +279,12 @@ static int vfs_close_fd(L4_thread_id server, int fd)
 static int vfs_stat_fd(L4_thread_id server, int fd, unsigned *type,
                        size_t *size)
 {
-    accept_nothing();
+    /* The stat reply carries the file name as a trailing string item
+     * (tag t = 2), so the acceptor must accept string items even though
+     * only type and size are needed here; without it the kernel refuses
+     * the reply with a message-overflow IPC error. */
+    static char name_buf[VFS_PATH_MAX];
+    accept_string_item(name_buf, sizeof(name_buf));
     L4_load_mr(
         VFS_STAT_OP,
         (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = VFS_STAT}.raw);
