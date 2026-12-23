@@ -12,6 +12,13 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+      - name: Install native build tools
+        # The ubuntu-runner image has no cmake (the job failed with
+        # 'cmake: command not found', exit 127, on main @ 9d0083200).
+        run: |
+          if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; else SUDO=; fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends cmake make gcc genromfs
       - name: configure
         run: cmake -S lib/elf -B build -DCMAKE_BUILD_TYPE=Debug -DLIBELF_BUILD_DEMOS=ON
       - name: build
