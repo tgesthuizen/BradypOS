@@ -167,6 +167,7 @@ inline unsigned L4_map_item_snd_base(struct L4_map_item *item)
     return item->snd_base << 9;
 }
 
+// Non-standard extension
 inline void L4_load_map_item(int i, const struct L4_map_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
@@ -211,6 +212,7 @@ inline unsigned L4_grant_item_snd_base(struct L4_grant_item *item)
     return item->snd_base << 9;
 }
 
+// Non-standard extension
 inline void L4_load_grant_item(int i, const struct L4_grant_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
@@ -254,6 +256,7 @@ struct L4_simple_string_item
     unsigned ptr;
 };
 
+// Non-standard extension
 inline void L4_load_string_item(int i, const struct L4_simple_string_item *item)
 {
     memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
