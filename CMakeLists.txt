@@ -8,6 +8,7 @@ project(BradypOS
 add_compile_options(
   -Wall
   -Wextra
+  -Wstrict-aliasing=2
 )
 
 set(BRADYPOS_TARGET_PLATFORM "rp2040" CACHE STRING "Platform to target")

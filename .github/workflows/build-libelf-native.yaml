@@ -9,6 +9,14 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    container:
+      # Host-toolchain image for the native lib builds, published by the
+      # workflow on the orphan branch ci-container (Dockerfile.native).
+      image: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}/${{ github.repository_owner }}/builder-native
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+      options: --user root
     steps:
       - name: checkout
         uses: actions/checkout@v4

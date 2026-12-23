@@ -7,6 +7,7 @@
 #include <l4/time.h>
 #include <l4/utcb.h>
 #include <stdbool.h>
+#include <string.h>
 
 // L4 5.1 Messages and Message Registers
 
@@ -90,8 +91,10 @@ inline unsigned L4_msg_label(L4_msg_t *msg)
 }
 inline void L4_set_msg_label(L4_msg_t *msg, unsigned label)
 {
-    L4_msg_tag_t *tag = (L4_msg_tag_t *)&msg->raw[0];
-    tag->label = label;
+    L4_msg_tag_t tag;
+    memcpy(&tag, &msg->raw[0], sizeof tag);
+    tag.label = label;
+    memcpy(&msg->raw[0], &tag, sizeof tag);
 }
 
 void L4_msg_load(L4_msg_t *msg);
@@ -151,7 +154,9 @@ inline struct L4_map_item L4_map_item(L4_fpage_t fpage, unsigned snd_base)
 }
 inline bool L4_is_map_item(unsigned *m)
 {
-    return ((struct L4_map_item *)m)->type == L4_data_type_map_item;
+    struct L4_map_item item;
+    memcpy(&item, m, sizeof(unsigned));
+    return item.type == L4_data_type_map_item;
 }
 inline L4_fpage_t L4_map_item_snd_fpage(struct L4_map_item *item)
 {
@@ -162,6 +167,16 @@ inline L4_fpage_t L4_map_item_snd_fpage(struct L4_map_item *item)
 inline unsigned L4_map_item_snd_base(struct L4_map_item *item)
 {
     return item->snd_base << 9;
+}
+
+// Non-standard extension
+inline void L4_load_map_item(int i, const struct L4_map_item *item)
+{
+    memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
+}
+inline void L4_store_map_item(int i, struct L4_map_item *item)
+{
+    memcpy(item, &L4_my_utcb()->mr[i], sizeof *item);
 }
 
 struct L4_grant_item
@@ -184,7 +199,9 @@ inline struct L4_grant_item L4_grant_item(L4_fpage_t fpage, unsigned snd_base)
 }
 inline bool L4_is_grant_item(unsigned *m)
 {
-    return ((struct L4_grant_item *)m)->type == L4_data_type_grant_item;
+    struct L4_grant_item item;
+    memcpy(&item, m, sizeof(unsigned));
+    return item.type == L4_data_type_grant_item;
 }
 inline L4_fpage_t L4_grant_item_snd_fpage(struct L4_grant_item *item)
 {
@@ -195,6 +212,16 @@ inline L4_fpage_t L4_grant_item_snd_fpage(struct L4_grant_item *item)
 inline unsigned L4_grant_item_snd_base(struct L4_grant_item *item)
 {
     return item->snd_base << 9;
+}
+
+// Non-standard extension
+inline void L4_load_grant_item(int i, const struct L4_grant_item *item)
+{
+    memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
+}
+inline void L4_store_grant_item(int i, struct L4_grant_item *item)
+{
+    memcpy(item, &L4_my_utcb()->mr[i], sizeof *item);
 }
 
 struct L4_ctrl_xfer_item
@@ -209,8 +236,9 @@ struct L4_ctrl_xfer_item
 
 inline bool L4_is_ctrl_xfer_item(unsigned *item)
 {
-    return ((struct L4_ctrl_xfer_item *)item)->type ==
-           L4_data_type_ctrl_xfer_item;
+    struct L4_ctrl_xfer_item local;
+    memcpy(&local, item, sizeof(unsigned));
+    return local.type == L4_data_type_ctrl_xfer_item;
 }
 
 inline void L4_ctrl_xfer_item_init(struct L4_ctrl_xfer_item *item, unsigned id)
@@ -229,6 +257,21 @@ struct L4_simple_string_item
     unsigned length : 22;
     unsigned ptr;
 };
+
+// Non-standard extension
+inline void L4_load_string_item(int i, const struct L4_simple_string_item *item)
+{
+    memcpy(&L4_my_utcb()->mr[i], item, sizeof *item);
+}
+inline void L4_store_string_item(int i, struct L4_simple_string_item *item)
+{
+    memcpy(item, &L4_my_utcb()->mr[i], sizeof *item);
+}
+inline void L4_load_br_string_item(int i,
+                                   const struct L4_simple_string_item *item)
+{
+    memcpy(&L4_my_utcb()->br[i], item, sizeof *item);
+}
 
 struct L4_compound_string_item
 {
