@@ -91,3 +91,14 @@ set(ITEST_BINARIES
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()
+
+# libc-integration suite: a STANDARD C program built through
+# bradypos_add_standard_program() (like usr/hello), NOT through
+# add_itest_binary -- the native itest framework links the l4/libstring
+# targets, whose symbols conflict with newlib's own. itest_libc emits the
+# same UART reporting protocol via newlib printf (stdout line-buffered on
+# a static buffer, so reporting needs no malloc). See the file header for
+# which cases pass today and which fail at the known kernel grant-item
+# gap. Image content comes from tests/dist/libc.yaml;
+# tests/run-integration-tests.sh --libc stamps and runs it.
+bradypos_add_standard_program(itest_libc itest_libc.c)
