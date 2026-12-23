@@ -20,6 +20,12 @@ option(
   ON
 )
 
+option(
+  BRADYPOS_INTEGRATION_TESTS
+  "Build the userspace integration test binaries (tests/) into the flash image. They are spawned via /etc/inittab and report results over UART0; run them with tests/run-integration-tests.sh."
+  OFF
+)
+
 include(GNUInstallDirs)
 
 set(BRADYPOS_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR})
@@ -79,6 +85,10 @@ link_libraries(pie_binary)
 add_subdirectory(kern)
 add_subdirectory(usr)
 add_subdirectory(lib)
+
+if(BRADYPOS_INTEGRATION_TESTS)
+  add_subdirectory(tests)
+endif()
 
 add_subdirectory(dist)
 file(

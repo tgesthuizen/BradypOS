@@ -1,6 +1,12 @@
 set(BRADYPOS_SBIN_COMPONENTS kern root)
 set(BRADYPOS_BIN_COMPONENTS shterm bsh pl011)
 
+if(BRADYPOS_INTEGRATION_TESTS)
+  # Place the integration test binaries in /bin and spawn them via
+  # /etc/inittab alongside the regular userspace programs.
+  list(APPEND BRADYPOS_BIN_COMPONENTS ${BRADYPOS_INTEGRATION_TEST_COMPONENTS})
+endif()
+
 find_program(GENROMFS_EXECUTABLE genromfs REQUIRED)
 
 add_custom_target(
