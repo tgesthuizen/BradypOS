@@ -1,10 +1,12 @@
 #!/bin/sh
 # tests/run-integration-tests.sh
 #
-# Builds BradypOS with the kernel semihosting disabled (required by the
-# emulator) and runs the userspace integration tests in the rp2040js
-# emulator. Exits non-zero if any test fails, if the emulator times out,
-# or if no emulator is available.
+# Builds BradypOS ONCE with the kernel semihosting disabled (required by
+# the emulator) and ALL integration test suites compiled in, then stamps
+# the distribution images from that single build with tools/mkdist.py and
+# the YAML specs in tests/dist/ (no reconfiguration per mode), and runs
+# them in the rp2040js emulator. Exits non-zero if any test fails, if the
+# emulator times out, or if no emulator is available.
 #
 # Usage:
 #   tests/run-integration-tests.sh [--build-only] [--no-build]
@@ -12,21 +14,25 @@
 #
 # Modes:
 #   (default)   standard integration suites (itest_thread, itest_ipc,
-#               itest_alarm); configures with -DBRADYPOS_INTEGRATION_TESTS=ON
-#   --payload   IPC payload test distribution (tests/itest_p*.c); configures
-#               with -DBRADYPOS_PAYLOAD_TESTS=ON (implies INTEGRATION_TESTS).
-#               Several payload cases hang or fail on kernels that deviate
-#               from the L4 X.2 spec — that is the intended demonstration
-#               (see tests/README.md).
-#   --per-suite build and run each suite in a SEPARATE emulator run
-#               (single-suite image via -DBRADYPOS_ITEST_SUITES=<suite>), so
-#               a kernel hang in one suite cannot mask the others. Prints a
-#               per-suite result line and an aggregate verdict; exit code is
-#               the worst per-suite code (3 > 2 > 1 > 0).
+#               itest_alarm) on top of the standard userspace; image
+#               stamped from tests/dist/itest.yaml
+#   --payload   IPC payload test distribution (tests/itest_p*.c, no
+#               bsh/pl011/shterm); image stamped from
+#               tests/dist/payload.yaml. Several payload cases hang or
+#               fail on kernels that deviate from the L4 X.2 spec -- that
+#               is the intended demonstration (see tests/README.md).
+#   --per-suite stamp and run each suite of the selected distribution in
+#               a SEPARATE emulator run (mkdist --only-suite <suite>), so
+#               a kernel hang in one suite cannot mask the others. Prints
+#               a per-suite result line and an aggregate verdict; exit
+#               code is the worst per-suite code (3 > 2 > 1 > 0).
+#
+# All modes share ONE cmake build (default build dir build-itests): the
+# configure step compiles every suite the specs can select, and image
+# content is chosen at stamp time by the YAML spec + --only-suite.
 #
 # Environment:
-#   BUILD_DIR           build directory (default: <repo>/build-itests, or
-#                       <repo>/build-payload with --payload)
+#   BUILD_DIR           build directory (default: <repo>/build-itests)
 #   BUILD_TYPE          CMake build type (default: Debug)
 #   EMULATOR_IMAGE      docker image providing node + rp2040js + tsx
 #                       (default: rp2040js-emulator:1.4.4)
@@ -47,6 +53,12 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 BUILD_TYPE=${BUILD_TYPE:-Debug}
 EMULATOR_IMAGE=${EMULATOR_IMAGE:-rp2040js-emulator:1.4.4}
 ITEST_TIMEOUT_MS=${ITEST_TIMEOUT_MS:-180000}
+BUILD_DIR=${BUILD_DIR:-"$REPO_ROOT/build-itests"}
+
+# All suites (standard + payload) are always compiled in the single
+# shared build, exactly like the regular usr/ programs, so every image
+# (standard, payload, per-suite) can be stamped from it via
+# tools/mkdist.py without reconfiguring.
 
 DO_BUILD=1
 DO_RUN=1
@@ -66,9 +78,11 @@ for arg in "$@"; do
 done
 
 if [ "$PAYLOAD" -eq 1 ]; then
-  BUILD_DIR=${BUILD_DIR:-"$REPO_ROOT/build-payload"}
+  SPEC="$SCRIPT_DIR/dist/payload.yaml"
+  IMAGE_BASE="$BUILD_DIR/bradypos-payload"
 else
-  BUILD_DIR=${BUILD_DIR:-"$REPO_ROOT/build-itests"}
+  SPEC="$SCRIPT_DIR/dist/itest.yaml"
+  IMAGE_BASE="$BUILD_DIR/bradypos-itest"
 fi
 
 # Pick up the local toolchain if it is not on PATH yet.
@@ -87,46 +101,53 @@ if [ ! -f "$BUILD_DIR/CMakeCache.txt" ] && command -v ninja >/dev/null 2>&1; the
   CMAKE_GENERATOR="-G Ninja"
 fi
 
-# configure_build <extra cmake args...>
-# Reconfigures BUILD_DIR. Always passes -U BRADYPOS_ITEST_SUITES unless the
-# caller explicitly sets it, so a stale cache entry from a previous
-# --per-suite run cannot leak into a normal run.
-configure_build() {
-  set -- "$@"
+MKDIST="$REPO_ROOT/tools/mkdist.py"
+
+if [ "$DO_BUILD" -eq 1 ]; then
+  echo "== Configuring (BUILD_DIR=$BUILD_DIR, all suites compiled) =="
   # shellcheck disable=SC2086
   cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
     $CMAKE_GENERATOR \
     -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-    -DBRADYPOS_KERN_SEMIHOSTING=OFF \
-    "$@"
-}
-
-build_and_convert() {
+    -DBRADYPOS_KERN_SEMIHOSTING=OFF
   echo "== Building =="
   cmake --build "$BUILD_DIR" -j "$(nproc 2>/dev/null || echo 2)"
-  echo "== Converting flash image to Intel HEX =="
-  arm-none-eabi-objcopy -I binary -O ihex -B arm \
-    --change-addresses 0x10000000 \
-    "$BUILD_DIR/bradypos.bin" "$BUILD_DIR/bradypos.hex"
+fi
+
+if [ ! -f "$BUILD_DIR/dist/manifest.json" ]; then
+  echo "error: missing $BUILD_DIR/dist/manifest.json (run without --no-build first)" >&2
+  exit 2
+fi
+
+# stamp_image <spec> <output-base> [extra mkdist args...]
+# Stamps <output-base>.bin (+ .hex) and <output-base>.suites (the suites
+# contained in the image, for the emulator runner) from the shared build.
+stamp_image() {
+  spec=$1
+  base=$2
+  shift 2
+  echo "== Stamping image: $base.bin (spec: $spec) =="
+  python3 "$MKDIST" --build "$BUILD_DIR" --spec "$spec" \
+    -o "$base.bin" --hex --emit-suite-manifest "$base.suites" "$@"
 }
 
-# run_emulator <manifest> — runs the runner against the current hex image.
+# run_emulator <hex> <manifest> -- runs the runner against one image.
 # Returns the runner's exit code (0 pass, 1 test FAIL, 2 timeout/missing
 # report, 3 emulator fault).
 run_emulator() {
-  manifest=$1
-  HEX="$BUILD_DIR/bradypos.hex"
+  HEX=$1
+  MANIFEST=$2
   RUNNER="$SCRIPT_DIR/emulator/run-integration-tests.ts"
   if [ -n "${ITEST_EMULATOR_CMD:-}" ]; then
     # shellcheck disable=SC2086
     $ITEST_EMULATOR_CMD "$RUNNER" \
-      --image "$HEX" --manifest "$manifest" --timeout-ms "$ITEST_TIMEOUT_MS"
+      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS"
   elif command -v docker >/dev/null 2>&1; then
     docker run --rm \
       --entrypoint /workdir/rp2040js-1.4.4/node_modules/.bin/tsx \
       -v "$HEX:/workdir/bradypos.hex:ro" \
-      -v "$manifest:/workdir/itest-manifest.txt:ro" \
+      -v "$MANIFEST:/workdir/itest-manifest.txt:ro" \
       -v "$SCRIPT_DIR/emulator:/workdir/itests:ro" \
       "$EMULATOR_IMAGE" \
       /workdir/itests/run-integration-tests.ts \
@@ -139,7 +160,7 @@ run_emulator() {
     # class-field emit semantics -- running from another directory makes
     # RP2040 construction fail. Run from the rp2040js checkout.
     (cd "$RP2040JS_HOME" && RP2040JS_HOME="$RP2040JS_HOME" tsx "$RUNNER" \
-      --image "$HEX" --manifest "$manifest" --timeout-ms "$ITEST_TIMEOUT_MS")
+      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS")
   else
     echo "error: no emulator available." >&2
     echo "       Install docker (image $EMULATOR_IMAGE), or set" >&2
@@ -148,29 +169,15 @@ run_emulator() {
   fi
 }
 
-if [ "$DO_BUILD" -eq 1 ]; then
-  echo "== Configuring (BUILD_DIR=$BUILD_DIR, payload=$PAYLOAD) =="
-  if [ "$PAYLOAD" -eq 1 ]; then
-    configure_build -DBRADYPOS_PAYLOAD_TESTS=ON -U BRADYPOS_ITEST_SUITES
-  else
-    configure_build -DBRADYPOS_INTEGRATION_TESTS=ON -U BRADYPOS_ITEST_SUITES
-  fi
-  build_and_convert
-fi
+# Stamp the full image of the selected distribution (also yields the
+# suite list for --per-suite).
+stamp_image "$SPEC" "$IMAGE_BASE"
 
 [ "$DO_RUN" -eq 1 ] || exit 0
 
-HEX="$BUILD_DIR/bradypos.hex"
-MANIFEST="$BUILD_DIR/tests/itest-manifest.txt"
-
-if [ ! -f "$HEX" ] || [ ! -f "$MANIFEST" ]; then
-  echo "error: missing $HEX or $MANIFEST (run without --no-build first)" >&2
-  exit 2
-fi
-
 if [ "$PER_SUITE" -eq 0 ]; then
   echo "== Running integration tests in the rp2040js emulator =="
-  if run_emulator "$MANIFEST"; then
+  if run_emulator "$IMAGE_BASE.hex" "$IMAGE_BASE.suites"; then
     rc=0
   else
     rc=$?
@@ -178,29 +185,23 @@ if [ "$PER_SUITE" -eq 0 ]; then
   exit "$rc"
 fi
 
-# --- per-suite mode: one emulator run per suite, for hang isolation -------
+# --- per-suite mode: one stamped image + emulator run per suite, for
+# --- hang isolation ----------------------------------------------------------
 # A kernel hang (e.g. the copy_payload infinite loop on grant/ctrl/reserved
 # items) wedges the WHOLE machine (the kernel schedules cooperatively and
 # copy_payload runs on the kernel thread), so suites that would run after
 # the hanging one never report. Running each suite in its own image/run
-# attributes every case precisely.
+# attributes every case precisely. The single-suite images are stamped
+# from the SAME build via mkdist --only-suite; nothing is recompiled.
 
-SUITES=$(grep -v '^[[:space:]]*$' "$MANIFEST" | tr '\n' ' ')
+SUITES=$(grep -v '^[[:space:]]*$' "$IMAGE_BASE.suites" | tr '\n' ' ')
 echo "== Per-suite runs: $SUITES=="
 
 worst=0
 for suite in $SUITES; do
   echo "== Suite: $suite =="
-  # Reconfigure the same build dir for a single-suite image. Keep the
-  # payload/standard mode of the outer invocation.
-  if [ "$PAYLOAD" -eq 1 ]; then
-    configure_build -DBRADYPOS_PAYLOAD_TESTS=ON "-DBRADYPOS_ITEST_SUITES=$suite"
-  else
-    configure_build -DBRADYPOS_INTEGRATION_TESTS=ON "-DBRADYPOS_ITEST_SUITES=$suite"
-  fi
-  build_and_convert >/dev/null
-  SUITE_MANIFEST="$BUILD_DIR/tests/itest-manifest.txt"
-  if run_emulator "$SUITE_MANIFEST"; then
+  stamp_image "$SPEC" "$BUILD_DIR/bradypos-$suite" --only-suite "$suite" >/dev/null
+  if run_emulator "$BUILD_DIR/bradypos-$suite.hex" "$BUILD_DIR/bradypos-$suite.suites"; then
     rc=0
   else
     rc=$?
@@ -211,14 +212,6 @@ for suite in $SUITES; do
     worst=$rc
   fi
 done
-
-# Restore the full default suite list in the cache so a later plain run of
-# this build dir does not inherit the last single-suite configuration.
-if [ "$PAYLOAD" -eq 1 ]; then
-  configure_build -DBRADYPOS_PAYLOAD_TESTS=ON -U BRADYPOS_ITEST_SUITES >/dev/null
-else
-  configure_build -DBRADYPOS_INTEGRATION_TESTS=ON -U BRADYPOS_ITEST_SUITES >/dev/null
-fi
 
 case "$worst" in
   0) echo "DISTRIBUTION RESULT: PASS (all per-suite runs passed)" ;;

@@ -20,23 +20,11 @@ option(
   ON
 )
 
-option(
-  BRADYPOS_INTEGRATION_TESTS
-  "Build the userspace integration test binaries (tests/) into the flash image. They are spawned via /etc/inittab and report results over UART0; run them with tests/run-integration-tests.sh."
-  OFF
-)
-
-option(
-  BRADYPOS_PAYLOAD_TESTS
-  "Build the IPC payload test distribution (tests/itest_p*.c) instead of the standard integration suites. Implies BRADYPOS_INTEGRATION_TESTS. The payload suites assert L4 X.2 spec behavior; on kernels that deviate from the spec several cases hang or fail by design (see tests/README.md)."
-  OFF
-)
-
-if(BRADYPOS_PAYLOAD_TESTS)
-  set(BRADYPOS_INTEGRATION_TESTS ON)
-endif()
-
 include(GNUInstallDirs)
+
+# Component registry for YAML-driven distribution assembly (tools/mkdist.py);
+# must be included before any component registers itself.
+include(cmake/DistManifest.cmake)
 
 set(BRADYPOS_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR})
 set(BRADYPOS_INSTALL_BINDIR ${CMAKE_INSTALL_BINDIR})
@@ -95,10 +83,7 @@ link_libraries(pie_binary)
 add_subdirectory(kern)
 add_subdirectory(usr)
 add_subdirectory(lib)
-
-if(BRADYPOS_INTEGRATION_TESTS)
-  add_subdirectory(tests)
-endif()
+add_subdirectory(tests)
 
 add_subdirectory(dist)
 file(

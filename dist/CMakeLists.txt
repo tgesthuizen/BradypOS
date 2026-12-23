@@ -1,135 +1,131 @@
-set(BRADYPOS_SBIN_COMPONENTS kern root)
-
-if(BRADYPOS_PAYLOAD_TESTS)
-  # Payload distribution image: only the payload suites are spawned. The
-  # kernel's THREAD_MAX_COUNT is 16 (kern/thread.c); spawning the standard
-  # userspace programs (bsh, pl011) on top of the payload suites and their
-  # child threads would exceed it and panic the kernel on thread creation.
-  # See tests/README.md, "IPC payload test distribution".
-  set(BRADYPOS_BIN_COMPONENTS ${BRADYPOS_INTEGRATION_TEST_COMPONENTS})
-else()
-  set(BRADYPOS_BIN_COMPONENTS shterm bsh pl011)
-  if(BRADYPOS_INTEGRATION_TESTS)
-    # Place the integration test binaries in /bin and spawn them via
-    # /etc/inittab alongside the regular userspace programs.
-    list(APPEND BRADYPOS_BIN_COMPONENTS ${BRADYPOS_INTEGRATION_TEST_COMPONENTS})
-  endif()
-endif()
+# YAML-driven distribution assembly.
+#
+# The content of the flash image is described by a YAML distribution spec
+# (dist/default.yaml for the default image, tests/dist/*.yaml for the test
+# distributions) and assembled by tools/mkdist.py. This file only:
+#
+#   1. emits build/dist/manifest.json -- what this build produced (component
+#      ELFs, output names, romfs directories, init modes from the targets'
+#      INIT_TASK properties, tool paths, the kernel's THREAD_MAX_COUNT),
+#   2. runs mkdist.py with dist/default.yaml to assemble the default image.
+#
+# See tools/mkdist.py for the spec format and dist/README.md for an
+# overview.
 
 find_program(GENROMFS_EXECUTABLE genromfs REQUIRED)
 
-add_custom_target(
-  clean-romfs
-  COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/rootfs
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/rootfs
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(
+  COMMAND ${Python3_EXECUTABLE} -c "import yaml"
+  RESULT_VARIABLE _mkdist_yaml_result
+  OUTPUT_QUIET
+  ERROR_QUIET
 )
-file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/rootfs)
+if(NOT _mkdist_yaml_result EQUAL 0)
+  message(FATAL_ERROR
+    "PyYAML is required to assemble distribution images (tools/mkdist.py), "
+    "but '${Python3_EXECUTABLE}' cannot import the yaml module. Install it "
+    "(e.g. 'apt-get install python3-yaml') or configure with "
+    "-DPython3_EXECUTABLE=<python with PyYAML>.")
+endif()
 
-set(romfs_dependencies "")
-
-function(place_stripped_bin_in_rootfs dir target)
-  get_target_property(OUTPUT_NAME ${target} OUTPUT_NAME)
-  set(TARGET_FILE ${CMAKE_CURRENT_BINARY_DIR}/rootfs/${dir}/${OUTPUT_NAME})
-  set(SRC_FILE $<TARGET_FILE:${target}>)
-  add_custom_command(
-    OUTPUT ${TARGET_FILE}
-    COMMAND ${CMAKE_COMMAND} -E copy ${SRC_FILE} ${TARGET_FILE}
-    COMMAND ${CMAKE_OBJCOPY} -S ${TARGET_FILE}
-    DEPENDS ${SRC_FILE}
-    COMMENT "Installing ${target} in rootfs"
-  )
-  list(APPEND romfs_dependencies ${TARGET_FILE})
-  set(romfs_dependencies ${romfs_dependencies} PARENT_SCOPE)
-endfunction()
-
+# /etc/version content (configured from version.in); mkdist.py copies it
+# into the romfs of every spec that enables etc.version.
 configure_file(version.in version)
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/version
-  COMMAND ${CMAKE_COMMAND} -E copy
-          ${CMAKE_CURRENT_BINARY_DIR}/version
-	  ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/version
-  DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/version
-  COMMENT "Installing /etc/version in rootfs"
-)
-list(APPEND romfs_dependencies
-  ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/version)
 
-foreach(bin ${BRADYPOS_SBIN_COMPONENTS})
-  place_stripped_bin_in_rootfs("sbin" ${bin})
-endforeach()
-set(inittab "")
-foreach(bin ${BRADYPOS_BIN_COMPONENTS})
-  place_stripped_bin_in_rootfs("bin" "${bin}")
-  get_target_property(inittype ${bin} INIT_TASK)
-  if(NOT (inittype STREQUAL "inittype-NOTFOUND"))
-    get_target_property(bin_name ${bin} OUTPUT_NAME)
-    set(inittab "${inittab}${inittype}:/bin/${bin_name}\n")
+# --- build/dist/manifest.json ----------------------------------------------
+
+get_property(_dist_components GLOBAL PROPERTY BRADYPOS_DIST_COMPONENTS)
+
+set(_manifest "{}")
+string(JSON _manifest SET "${_manifest}" version 1)
+string(JSON _manifest SET "${_manifest}" components "{}")
+foreach(_entry ${_dist_components})
+  string(REPLACE "|" ";" _pair "${_entry}")
+  list(GET _pair 0 _target)
+  list(GET _pair 1 _dir)
+  get_target_property(_output_name ${_target} OUTPUT_NAME)
+  if(NOT _output_name)
+    set(_output_name ${_target})
   endif()
+  # The init mode comes from the target's INIT_TASK property (set next to
+  # the target definition); components without it get JSON null.
+  get_target_property(_init_task ${_target} INIT_TASK)
+  set(_init_json "null")
+  if(_init_task)
+    set(_init_json "\"${_init_task}\"")
+  endif()
+  string(JSON _component SET "{}" elf "\"$<TARGET_FILE:${_target}>\"")
+  string(JSON _component SET "${_component}" output_name "\"${_output_name}\"")
+  string(JSON _component SET "${_component}" dir "\"${_dir}\"")
+  string(JSON _component SET "${_component}" init ${_init_json})
+  string(JSON _manifest SET "${_manifest}" components ${_target} "${_component}")
 endforeach()
-set(INITTAB_FILE "${CMAKE_CURRENT_BINARY_DIR}/inittab")
-file(GENERATE OUTPUT "${INITTAB_FILE}" CONTENT "${inittab}")
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/inittab
-  COMMAND ${CMAKE_COMMAND} -E copy
-  	  ${INITTAB_FILE}
-	  ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/inittab
-  DEPENDS ${INITTAB_FILE}
-  COMMENT "Installing /etc/inittab in rootfs"
-)
-list(APPEND romfs_dependencies
-  ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/inittab)
 
-set(MOTD_FILE "${CMAKE_CURRENT_SOURCE_DIR}/motd.txt")
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/motd.txt
-  COMMAND ${CMAKE_COMMAND} -E copy
-          ${MOTD_FILE}
-	  ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/motd.txt
-  DEPENDS ${MOTD_FILE}
-  COMMENT "Installing /etc/motd in rootfs"
-)
-list(APPEND romfs_dependencies
-  ${CMAKE_CURRENT_BINARY_DIR}/rootfs/etc/motd.txt)
+string(JSON _manifest SET "${_manifest}" boot_elf "\"$<TARGET_FILE:boot>\"")
+string(JSON _manifest SET "${_manifest}"
+  version_file "\"${CMAKE_CURRENT_BINARY_DIR}/version\"")
+string(JSON _manifest SET "${_manifest}"
+  motd_file "\"${CMAKE_CURRENT_SOURCE_DIR}/motd.txt\"")
+string(JSON _tools SET "{}" objcopy "\"${CMAKE_OBJCOPY}\"")
+string(JSON _tools SET "${_tools}" objdump "\"${CMAKE_OBJDUMP}\"")
+string(JSON _tools SET "${_tools}" genromfs "\"${GENROMFS_EXECUTABLE}\"")
+string(JSON _manifest SET "${_manifest}" tools "${_tools}")
+
+# The kernel's thread limit, parsed from kern/thread.c so the manifest
+# cannot drift out of sync with the kernel. mkdist.py checks each spec's
+# inittab against it (see the thread-budget check in tools/mkdist.py).
+file(STRINGS "${CMAKE_SOURCE_DIR}/kern/thread.c" _thread_max_line
+  REGEX "THREAD_MAX_COUNT = [0-9]+")
+if(NOT _thread_max_line)
+  message(FATAL_ERROR
+    "Could not parse THREAD_MAX_COUNT from kern/thread.c; the distribution "
+    "manifest needs it for the inittab thread-budget check.")
+endif()
+string(REGEX MATCH "[0-9]+" _thread_max "${_thread_max_line}")
+string(JSON _manifest SET "${_manifest}" thread_max_count ${_thread_max})
+
+file(GENERATE
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/manifest.json"
+  CONTENT "${_manifest}")
+
+# --- default image -----------------------------------------------------------
+
+set(MKDIST "${CMAKE_SOURCE_DIR}/tools/mkdist.py")
+set(DIST_SPEC "${CMAKE_CURRENT_SOURCE_DIR}/default.yaml")
+
+# The image depends on every registered component so mkdist.py never runs
+# before the ELFs it may copy exist (the default spec only selects a subset;
+# test distribution specs are stamped manually from the same build).
+set(_image_deps boot "${CMAKE_CURRENT_BINARY_DIR}/manifest.json")
+foreach(_entry ${_dist_components})
+  string(REPLACE "|" ";" _pair "${_entry}")
+  list(GET _pair 0 _target)
+  list(APPEND _image_deps ${_target})
+endforeach()
 
 add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/root.romfs
-  COMMAND ${GENROMFS_EXECUTABLE}
-          -V bradypos
-	  -d ${CMAKE_CURRENT_BINARY_DIR}/rootfs
-	  -f ${CMAKE_CURRENT_BINARY_DIR}/root.romfs
-	  -A '512,/sbin/*' -A '512,/bin/*'
-  DEPENDS ${romfs_dependencies}
-  COMMENT "Generating root.romfs"
-)
-
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/boot.bin
-  COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:boot> ${CMAKE_CURRENT_BINARY_DIR}/boot.bin
-  DEPENDS boot
-)
-
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin
-  COMMAND OBJDUMP=${CMAKE_OBJDUMP}
-          ${CMAKE_CURRENT_SOURCE_DIR}/create_image.sh
-          $<TARGET_FILE:boot>
-	  ${CMAKE_CURRENT_BINARY_DIR}/boot.bin
-	  ${CMAKE_CURRENT_BINARY_DIR}/root.romfs
-	  ${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin
-  DEPENDS boot
-	  ${CMAKE_CURRENT_SOURCE_DIR}/create_image.sh
-          ${CMAKE_CURRENT_BINARY_DIR}/boot.bin
-	  ${CMAKE_CURRENT_BINARY_DIR}/root.romfs
-  COMMENT "Constructing flash binary"
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin"
+  COMMAND ${Python3_EXECUTABLE} "${MKDIST}"
+          --build "${CMAKE_BINARY_DIR}"
+          --spec "${DIST_SPEC}"
+          -o "${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin"
+  DEPENDS ${_image_deps}
+          "${MKDIST}"
+          "${DIST_SPEC}"
+          "${CMAKE_CURRENT_BINARY_DIR}/version"
+          "${CMAKE_CURRENT_SOURCE_DIR}/motd.txt"
+  COMMENT "Assembling flash image from dist/default.yaml (mkdist.py)"
+  VERBATIM
 )
 
 add_custom_target(
   image
   ALL
-  DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin
+  DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin"
 )
 
 install(
-  FILES ${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin
+  FILES "${CMAKE_CURRENT_BINARY_DIR}/bradypos.bin"
   DESTINATION ${CMAKE_INSTALL_DATADIR}
 )
