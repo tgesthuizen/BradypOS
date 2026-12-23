@@ -5,3 +5,15 @@ add_subdirectory(bsh)
 add_subdirectory(pl011)
 add_subdirectory(root)
 add_subdirectory(shterm)
+
+# Register the userspace components with the distribution manifest
+# (dist/CMakeLists.txt emits build/dist/manifest.json for tools/mkdist.py).
+# Which of them a distribution image actually contains, and which are
+# spawned via /etc/inittab, is decided by the YAML specs (dist/*.yaml,
+# tests/dist/*.yaml), not here. root is loaded by the bootloader from
+# /sbin; the INIT_TASK properties next to the target definitions (bsh,
+# pl011) remain the source of the init mode in the manifest.
+bradypos_register_dist_component(root sbin)
+bradypos_register_dist_component(bsh bin)
+bradypos_register_dist_component(pl011 bin)
+bradypos_register_dist_component(shterm bin)

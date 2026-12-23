@@ -1,0 +1,30 @@
+# Standard integration-test distribution: the default userspace plus the
+# standard integration suites, all spawned via /etc/inittab.
+#
+# Inherits the default spec (sbin components, etc files, genromfs flags);
+# the bin and init lists REPLACE the inherited lists (see the inheritance
+# semantics in tools/mkdist.py). All suites are always compiled
+# (tests/CMakeLists.txt); tests/run-integration-tests.sh stamps this image
+# plus per-suite variants from the shared build via mkdist --only-suite).
+base: ../../dist/default.yaml
+components:
+  bin:
+    - shterm
+    - bsh
+    - pl011
+    - itest_thread
+    - itest_ipc
+    - itest_alarm
+init:
+  - bsh
+  - pl011
+  # children: estimated peak concurrent child threads of the suite (the
+  # itest framework runs at most one child per binary at a time), used
+  # for mkdist's THREAD_MAX_COUNT budget check.
+  - {prog: itest_thread, children: 1}
+  - {prog: itest_ipc, children: 1}
+  - itest_alarm
+suites:
+  - itest_thread
+  - itest_ipc
+  - itest_alarm

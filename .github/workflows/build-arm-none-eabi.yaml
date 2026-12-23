@@ -42,6 +42,10 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+      - name: install python3 + PyYAML
+        # tools/mkdist.py (invoked by the image target) needs python3 with
+        # PyYAML; the builder image ships neither.
+        run: apt-get update && apt-get install -y python3 python3-yaml
       - name: configure
         run: cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc -DCMAKE_BUILD_TYPE=${{ matrix.build-flags.build-type }} ${{ matrix.build-flags.extra-flags}} -DCMAKE_INSTALL_PREFIX=$PWD/install
       - name: build

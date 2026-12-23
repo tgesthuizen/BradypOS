@@ -1,2 +1,5 @@
 # Editor fragments
 *~
+
+# build folders
+/build*
