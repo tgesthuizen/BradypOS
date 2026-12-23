@@ -80,7 +80,7 @@ static bool term_write(L4_thread_id term_service, const unsigned char *buf,
                                              .compound = 0,
                                              .length = size,
                                              .ptr = (unsigned)buf};
-        L4_load_mrs(TERM_WRITE_BUF, 2, (unsigned *)&item);
+        L4_load_string_item(TERM_WRITE_BUF, &item);
         L4_thread_id from;
         L4_msg_tag_t answer_tag = L4_ipc(
             term_service, term_service, L4_timeouts(L4_never, L4_never), &from);
@@ -181,7 +181,7 @@ static bool readline(L4_thread_id term_service)
                                          .ptr = (unsigned)&ipc_buffer};
 
     L4_load_br(0, L4_string_items_acceptor.raw);
-    L4_load_brs(1, 2, (unsigned *)&item);
+    L4_load_br_string_item(1, &item);
     L4_load_mr(
         TERM_READ_OP,
         (L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = TERM_READ}.raw);
@@ -194,7 +194,7 @@ static bool readline(L4_thread_id term_service)
     if (L4_ipc_failed(answer_tag) || answer_tag.label != TERM_READ_RET)
         return false;
 
-    L4_store_mrs(TERM_READ_RET_STR, 2, (unsigned *)&item);
+    L4_store_string_item(TERM_READ_RET_STR, &item);
 
     // Process received bytes
     unsigned char *buf = (unsigned char *)item.ptr;

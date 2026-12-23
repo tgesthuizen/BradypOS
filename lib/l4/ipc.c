@@ -57,16 +57,24 @@ void L4_load_mrs(int offset, int count, const unsigned *words);
 
 struct L4_map_item L4_map_item(L4_fpage_t fpage, unsigned snd_base);
 bool L4_is_map_item(unsigned *m);
+void L4_load_map_item(int i, const struct L4_map_item *item);
+void L4_store_map_item(int i, struct L4_map_item *item);
 L4_fpage_t L4_map_item_snd_fpage(struct L4_map_item *item);
 unsigned L4_map_item_snd_base(struct L4_map_item *item);
 
 struct L4_grant_item L4_grant_item(L4_fpage_t fpage, unsigned snd_base);
 bool L4_is_grant_item(unsigned *m);
+void L4_load_grant_item(int i, const struct L4_grant_item *item);
+void L4_store_grant_item(int i, struct L4_grant_item *item);
 L4_fpage_t L4_grant_item_snd_fpage(struct L4_grant_item *item);
 unsigned L4_grant_item_snd_base(struct L4_grant_item *item);
 
 bool L4_is_ctrl_xfer_item(unsigned *item);
 void L4_ctrl_xfer_item_init(struct L4_ctrl_xfer_item *item, unsigned id);
+
+void L4_load_string_item(int i, const struct L4_simple_string_item *item);
+void L4_store_string_item(int i, struct L4_simple_string_item *item);
+void L4_load_br_string_item(int i, const struct L4_simple_string_item *item);
 
 L4_acceptor_t L4_map_grant_items(L4_fpage_t recv_window);
 L4_acceptor_t L4_add_acceptor(L4_acceptor_t lhs, L4_acceptor_t rhs);

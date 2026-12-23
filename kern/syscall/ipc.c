@@ -46,33 +46,32 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
             break;
         case L4_data_type_string_item:
         {
-            struct L4_simple_string_item *item =
-                (struct L4_simple_string_item *)&from->utcb->mr[from_mr_offset];
+            struct L4_simple_string_item item;
+            memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
             if (to_acceptor.s == 0)
             {
                 return L4_ipc_error_message_overflow;
             }
-            if (item->compound != 0)
+            if (item.compound != 0)
             {
                 // TODO: Implement
                 panic("Compound strings are not yet implemented\n");
             }
-            struct L4_simple_string_item *to_item =
-                (struct L4_simple_string_item *)&to->utcb->br[to_br_offset];
-            if (to_item->compound != 0)
+            struct L4_simple_string_item to_item;
+            memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
+            if (to_item.compound != 0)
             {
                 // TODO: Implement
                 panic("Compound strings are not yet implemented\n");
             }
-            if (to_item->length < item->length)
+            if (to_item.length < item.length)
             {
                 return L4_ipc_error_message_overflow;
             }
-            memcpy((void *)to_item->ptr, (void *)item->ptr, item->length);
-            struct L4_simple_string_item *res_item =
-                (struct L4_simple_string_item *)&to->utcb->mr[to_mr_offset];
-            *res_item = *item;
-            res_item->ptr = to_item->ptr;
+            memcpy((void *)to_item.ptr, (void *)item.ptr, item.length);
+            struct L4_simple_string_item res_item = item;
+            res_item.ptr = to_item.ptr;
+            memcpy(&to->utcb->mr[to_mr_offset], &res_item, sizeof res_item);
             from_mr_offset += 2;
             to_br_offset += 2;
             to_mr_offset += 2;
@@ -263,8 +262,10 @@ static void pager_start_thread(struct tcb_t *pager, struct tcb_t *target)
 
 static inline void set_ipc_error(struct tcb_t *target)
 {
-    ((L4_msg_tag_t *)&target->utcb->mr[0])->flags |=
-        1 << L4_msg_tag_flag_error_indicator;
+    L4_msg_tag_t tag;
+    memcpy(&tag, &target->utcb->mr[0], sizeof tag);
+    tag.flags |= 1 << L4_msg_tag_flag_error_indicator;
+    memcpy(&target->utcb->mr[0], &tag, sizeof tag);
 }
 
 enum ipc_phase_result
