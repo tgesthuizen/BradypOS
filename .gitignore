@@ -1,5 +1,8 @@
 # Editor fragments
 *~
+\#*#
+.#*
 
-# build folders
+# build folders (root and any nesting level)
 /build*
+build*/
