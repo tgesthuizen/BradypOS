@@ -56,7 +56,7 @@ static void shterm_handle_read(L4_msg_tag_t tag, L4_thread_id from)
     L4_load_mr(
         TERM_READ_RET_OP,
         (L4_msg_tag_t){.u = 0, .t = 2, .flags = 0, .label = TERM_READ_RET}.raw);
-    L4_load_mrs(TERM_READ_RET_STR, 2, (unsigned *)&item);
+    L4_load_string_item(TERM_READ_RET_STR, &item);
 }
 
 static void shterm_handle_write(L4_msg_tag_t tag, L4_thread_id from)
@@ -68,7 +68,7 @@ static void shterm_handle_write(L4_msg_tag_t tag, L4_thread_id from)
         return;
     }
     struct L4_simple_string_item string_item;
-    L4_store_mrs(TERM_WRITE_BUF, 2, (unsigned *)&string_item);
+    L4_store_string_item(TERM_WRITE_BUF, &string_item);
     const size_t len =
         sh_write(STDOUT, (void *)string_item.ptr, string_item.length);
     L4_load_mr(
@@ -115,7 +115,7 @@ int main()
     while (1)
     {
         L4_load_br(0, acceptor.raw);
-        L4_load_brs(1, 2, (unsigned *)&string_acceptor);
+        L4_load_br_string_item(1, &string_acceptor);
         L4_thread_id from;
         L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_ANYTHREAD,
                                   L4_timeouts(L4_never, L4_never), &from);

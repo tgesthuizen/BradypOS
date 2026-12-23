@@ -39,7 +39,7 @@ bool open_at(L4_thread_id romfs_server, int fd, int new_fd, const char *path,
     L4_load_mr(VFS_OPENAT_OP, msg_tag.raw);
     L4_load_mr(VFS_OPENAT_FD, fd);
     L4_load_mr(VFS_OPENAT_NEWFD, new_fd);
-    L4_load_mrs(VFS_OPENAT_STR, 2, (unsigned *)&ssi);
+    L4_load_string_item(VFS_OPENAT_STR, &ssi);
     const L4_msg_tag_t answer_tag = L4_ipc(
         romfs_server, romfs_server, L4_timeouts(L4_never, L4_never), &from);
     if (L4_ipc_failed(answer_tag) || answer_tag.label != VFS_OPENAT_RET ||
@@ -108,7 +108,7 @@ struct map_result map(L4_thread_id romfs_server, int fd, size_t offset,
     struct L4_map_item map_item;
     unsigned address;
     L4_store_mr(VFS_MAP_RET_ADDR, &address);
-    L4_store_mrs(VFS_MAP_RET_MAP_ITEM, 2, (unsigned *)&map_item);
+    L4_store_map_item(VFS_MAP_RET_MAP_ITEM, &map_item);
     result.addr = (void *)address;
     result.fpage = L4_map_item_snd_fpage(&map_item);
     return result;

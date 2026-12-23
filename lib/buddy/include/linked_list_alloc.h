@@ -10,11 +10,13 @@ enum
     LINKED_LIST_ALLOC_PAGE_SIZE = 1 << LINKED_LIST_ALLOC_PAGE_SIZE_LOG2,
 };
 
+struct linked_list_node;
+
 struct linked_list_alloc_state
 {
     void *start;
     size_t page_count;
-    void *first_free_item;
+    struct linked_list_node *first_free_item;
 };
 
 void init_linked_list_alloc_state(struct linked_list_alloc_state *state,
