@@ -8,6 +8,7 @@ project(BradypOS
 add_compile_options(
   -Wall
   -Wextra
+  -Wstrict-aliasing=2
 )
 
 set(BRADYPOS_TARGET_PLATFORM "rp2040" CACHE STRING "Platform to target")
@@ -18,22 +19,6 @@ option(
   "Emit kernel debug output through ARM semihosting calls (bkpt 0xab). Disable when running on emulators that do not serve semihosting calls."
   ON
 )
-
-option(
-  BRADYPOS_INTEGRATION_TESTS
-  "Compile the userspace integration test binaries (tests/). Which of them a distribution image contains is selected by the YAML specs in tests/dist/ via tools/mkdist.py (e.g. tests/run-integration-tests.sh)."
-  OFF
-)
-
-option(
-  BRADYPOS_PAYLOAD_TESTS
-  "Default the compiled integration test suites (BRADYPOS_ITEST_SUITES) to the IPC payload suites (tests/itest_p*.c) instead of the standard suites. Compilation only: image content comes from the YAML specs in tests/dist/ (tests/dist/payload.yaml for the payload distribution). The payload suites assert L4 X.2 spec behavior; on kernels that deviate from the spec several cases hang or fail by design (see tests/README.md)."
-  OFF
-)
-
-if(BRADYPOS_PAYLOAD_TESTS)
-  set(BRADYPOS_INTEGRATION_TESTS ON)
-endif()
 
 include(GNUInstallDirs)
 
@@ -117,10 +102,7 @@ add_subdirectory(kern)
 # targets from lib/newlib and lib/newlib-bradypos to exist already.
 add_subdirectory(lib)
 add_subdirectory(usr)
-
-if(BRADYPOS_INTEGRATION_TESTS)
-  add_subdirectory(tests)
-endif()
+add_subdirectory(tests)
 
 add_subdirectory(dist)
 file(

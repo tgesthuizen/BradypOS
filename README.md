@@ -6,14 +6,14 @@ implementing an adapted version of the L4 kernel API.
 
 Not to be confused:
 <table>
-<tr> <td> Bradypus </td> <td> BradypOS </td> <tr>
-<tr> <td>
+<tr> <td> Bradypus </td> <td> BradypOS </td> </tr>
+<tr> <td width="50%">
 
-<img src="https://upload.wikimedia.org/wikipedia/commons/thumb/b/be/Bicho-pregui%C3%A7a_3.jpg/960px-Bicho-pregui%C3%A7a_3.jpg" width="50%">
+<img src="https://upload.wikimedia.org/wikipedia/commons/thumb/b/be/Bicho-pregui%C3%A7a_3.jpg/960px-Bicho-pregui%C3%A7a_3.jpg" width="100%">
 </td>
-<td>
-
-```
+<td width="50%">
+<center>
+<h1><pre align="center">
    .-~ ~.  ( )) (( )))
   {h  y h)////  / // )
   (``~ w``~/ )~/ ~/  }
@@ -21,9 +21,10 @@ Not to be confused:
    \  V  ``    W``   )
     \   W    v    V /
      ``~=._._._.=~’’
-```
-
+</pre></h1>
+</center>
 </td>
+</tr>
 </table>
 
 # What is this?

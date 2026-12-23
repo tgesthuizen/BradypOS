@@ -19,7 +19,7 @@ struct libbuddy_meta_block
 enum
 {
     LIBBUDDY_SLOTS_PER_PAGE =
-        (LIBBUDDY_PAGE_SIZE - sizeof(struct libbuddy_meta_block)) /
+            (LIBBUDDY_PAGE_SIZE - sizeof(struct libbuddy_meta_block)) /
         sizeof(struct libbuddy_block_info)
 };
 

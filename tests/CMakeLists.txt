@@ -68,35 +68,26 @@ function(add_itest_binary name)
   bradypos_register_dist_component(${name} bin)
 endfunction()
 
-# Suite selection (COMPILATION only). Default: the standard integration
-# suites, or the IPC payload suites when BRADYPOS_PAYLOAD_TESTS=ON. The
-# cache variable BRADYPOS_ITEST_SUITES overrides the list entirely
-# (semicolon-separated). Which of the compiled suites end up in an image
-# -- and in /etc/inittab -- is decided by the YAML distribution specs
-# (tests/dist/itest.yaml, tests/dist/payload.yaml) at image-assembly time
-# via tools/mkdist.py, so tests/run-integration-tests.sh builds ALL suites
-# it may need once and stamps per-suite images with mkdist --only-suite
-# without reconfiguring. Always pass -D or -U for this variable explicitly
-# when reconfiguring: a stale cache entry would otherwise persist.
-if(BRADYPOS_PAYLOAD_TESTS)
-  # NOTE: binary names must be at most 15 characters: the romfs driver
-  # (lib/romfs/romfs.c, romfs_file_info) reads only the first 16 bytes of
-  # each filename (char name[16] in lib/romfs/include/romfs.h), so longer
-  # names cannot be opened and root silently skips their /etc/inittab spawn.
-  # tools/mkdist.py validates this limit for every spec.
-  set(_itest_default_suites
-    itest_payctl
-    itest_pshint
-    itest_pgrant
-    itest_pctrl
-    itest_presvd
-    itest_pcomp)
-else()
-  set(_itest_default_suites itest_thread itest_ipc itest_alarm)
-endif()
-set(BRADYPOS_ITEST_SUITES "${_itest_default_suites}" CACHE STRING
-  "Semicolon-separated list of integration test suites to COMPILE (image content is selected by the YAML specs in tests/dist/ via tools/mkdist.py)")
-set(ITEST_BINARIES ${BRADYPOS_ITEST_SUITES})
+# All test suites are always compiled, exactly like the regular programs
+# in usr/. Which of them a distribution image contains -- and spawns via
+# /etc/inittab -- is decided exclusively by the YAML specs in tests/dist/
+# at image-assembly time via tools/mkdist.py (tests/dist/itest.yaml,
+# tests/dist/payload.yaml, and mkdist --only-suite for single-suite
+# images). NOTE: binary names must be at most 15 characters: the romfs
+# driver (lib/romfs/romfs.c, romfs_file_info) reads only the first 16
+# bytes of each filename (char name[16] in lib/romfs/include/romfs.h), so
+# longer names cannot be opened and root silently skips their /etc/inittab
+# spawn. tools/mkdist.py validates this limit for every spec.
+set(ITEST_BINARIES
+  itest_thread
+  itest_ipc
+  itest_alarm
+  itest_payctl
+  itest_pshint
+  itest_pgrant
+  itest_pctrl
+  itest_presvd
+  itest_pcomp)
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()

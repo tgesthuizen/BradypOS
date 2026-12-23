@@ -1,6 +1,6 @@
 #include <romfs.h>
 
-static inline bool is_romfs_magic(char *data)
+static inline bool is_romfs_magic(const unsigned char *data)
 {
     static const char romfs_magic[] = "-rom1fs-";
     for (unsigned i = 0; i < (sizeof(romfs_magic) - 1); ++i)
@@ -15,11 +15,12 @@ bool is_valid_romfs(const struct romfs_block_iface *iface, void *user)
      * Right now we solely check whether the romfs magic is found in the header.
      * Checksums are not verified.
      */
-    char *data = NULL;
-    if (iface->map((void **)&data, 0, 32, user) != 0)
+    void *vdata = NULL;
+    if (iface->map(&vdata, 0, 32, user) != 0)
         return false;
+    unsigned char *data = vdata;
     const bool ret = is_romfs_magic(data);
-    iface->unmap((void **)&data, 32, user);
+    iface->unmap(&vdata, 32, user);
     return ret;
 }
 
@@ -36,9 +37,10 @@ static unsigned read_big_endian(unsigned char *data)
 bool romfs_info(const struct romfs_block_iface *iface, void *user,
                 struct romfs_info *info)
 {
-    unsigned char *data = NULL;
-    if (iface->map((void **)&data, 0, 32, user) != 0)
+    void *vdata = NULL;
+    if (iface->map(&vdata, 0, 32, user) != 0)
         return false;
+    unsigned char *data = vdata;
     for (unsigned i = 0; i < 16; ++i)
         info->name[i] = data[i + 16];
     // Integers are stored in big endian
@@ -49,9 +51,10 @@ bool romfs_info(const struct romfs_block_iface *iface, void *user,
 bool romfs_file_info(const struct romfs_block_iface *iface, size_t file,
                      struct romfs_file_info *info, void *user)
 {
-    unsigned char *data;
-    if (iface->map((void **)&data, file, 32, user) != 0)
+    void *vdata = NULL;
+    if (iface->map(&vdata, file, 32, user) != 0)
         return false;
+    unsigned char *data = vdata;
     const unsigned next_file_hdr = read_big_endian(data);
     info->executable = next_file_hdr & 0b1000;
     info->type = (enum romfs_file_type)(next_file_hdr & 0b0111);
@@ -134,7 +137,20 @@ size_t romfs_openat(const struct romfs_block_iface *iface, size_t file,
             continue;
         }
         if (strcmp(file_info.name, name) == 0)
-            return current_file;
+        {
+            // Resolve hard links (e.g. the ".." entries genromfs emits):
+            // their info field points at the target file header.
+            size_t resolved = current_file;
+            while (file_info.type == romfs_ft_hard_link)
+            {
+                resolved = file_info.info;
+                if (!romfs_file_info(iface, resolved, &file_info, user))
+                {
+                    return ROMFS_INVALID_FILE;
+                }
+            }
+            return resolved;
+        }
     }
     return ROMFS_INVALID_FILE;
 }

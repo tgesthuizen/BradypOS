@@ -1,0 +1,47 @@
+name: clang-format
+
+on:
+  push:
+    paths:
+      - '**.c'
+      - '**.h'
+      - .clang-format
+      - scripts/check-clang-format.sh
+      - .github/workflows/clang-format.yaml
+  pull_request:
+    paths:
+      - '**.c'
+      - '**.h'
+      - .clang-format
+      - scripts/check-clang-format.sh
+      - .github/workflows/clang-format.yaml
+
+jobs:
+  check-formatting:
+    runs-on: ubuntu-latest
+    container:
+      # Same registry pattern as the build workflow: CONTAINER_REGISTRY
+      # repository variable (gitea.lan locally, ghcr.io on GitHub).
+      image: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}/${{ github.repository_owner }}/builder-arm-none-eabi
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+      options: --user root
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: install clang-format
+        # Pinned to the latest clang-format release (23.1.8) via its pip
+        # wheel. The builder image is Debian 13, whose apt ships 19.1.7;
+        # formatting output differs between clang-format major versions,
+        # so the pip pin is the reference for this check (see
+        # scripts/check-clang-format.sh).
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 python3-venv
+          python3 -m venv /tmp/clang-format-venv
+          /tmp/clang-format-venv/bin/pip install --quiet clang-format==23.1.8
+          /tmp/clang-format-venv/bin/clang-format --version
+      - name: check formatting
+        run: PATH=/tmp/clang-format-venv/bin:$PATH sh scripts/check-clang-format.sh

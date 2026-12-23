@@ -105,6 +105,13 @@ static struct vfs_file_state file_states[FILE_STATE_COUNT];
 
 static char filename_buf[VFS_PATH_MAX + 1];
 
+// Reply string items must point at static memory, not at handler locals:
+// the handlers return before the reply IPC is sent from romfs_main, and the
+// SVC exception frame is pushed onto the stack region their locals occupied,
+// clobbering stack-resident reply data before the kernel copies it.
+static char stat_reply_name[VFS_PATH_MAX];
+static char readdir_reply_name[VFS_PATH_MAX];
+
 static unsigned hash_combine(unsigned a, unsigned b)
 {
     a ^= b + 0x9e3779b9 + (a << 6) + (a >> 2);
@@ -342,7 +349,7 @@ static void handle_vfs_stat(L4_thread_id from, L4_msg_tag_t msg_tag)
     }
     L4_load_mr(
         VFS_STAT_RET_OP,
-        (L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = VFS_STAT_RET}.raw);
+        (L4_msg_tag_t){.u = 2, .t = 2, .flags = 0, .label = VFS_STAT_RET}.raw);
     L4_load_mr(VFS_STAT_RET_SIZE, file_info.size);
     enum vfs_file_type vfs_type = VFS_FT_OTHER;
     switch (file_info.type)
@@ -367,6 +374,17 @@ static void handle_vfs_stat(L4_thread_id from, L4_msg_tag_t msg_tag)
         break;
     }
     L4_load_mr(VFS_STAT_RET_TYPE, (unsigned)vfs_type);
+    // Include the terminating NUL so the receiver gets a valid C string.
+    const size_t name_len = strlen(file_info.name) + 1;
+    memcpy(stat_reply_name, file_info.name, name_len);
+    const struct L4_simple_string_item name_item = {
+        .c = 0,
+        .type = L4_data_type_string_item,
+        .compound = 0,
+        .length = name_len,
+        .ptr = (unsigned)stat_reply_name,
+    };
+    L4_load_string_item(VFS_STAT_RET_NAME, &name_item);
 }
 
 static void handle_vfs_read(L4_thread_id from, L4_msg_tag_t msg_tag)
@@ -405,6 +423,61 @@ static void handle_vfs_read(L4_thread_id from, L4_msg_tag_t msg_tag)
         .length = size,
         .ptr = (unsigned)(rootfs_base + content_offset + offset)};
     L4_load_string_item(VFS_READ_RET_CONTENT, &content_string);
+}
+
+static void handle_vfs_readdir(L4_thread_id from, L4_msg_tag_t msg_tag)
+{
+    if (msg_tag.u != 2 || msg_tag.t != 0)
+    {
+        make_ipc_error(EINVAL);
+        return;
+    }
+    int fd;
+    size_t offset;
+    L4_store_mr(VFS_READDIR_FD, (unsigned *)&fd);
+    L4_store_mr(VFS_READDIR_OFFSET, &offset);
+    struct vfs_file_state *const file_state = find_vfs_file_state(from, fd);
+    if (file_state == NULL)
+    {
+        make_ipc_error(EINVAL);
+        return;
+    }
+    if (offset == 0)
+    {
+        // If the user put offset zero, they want the first entry. Fetch it for
+        // them.
+        struct romfs_file_info info;
+        if (!romfs_file_info(&romfs_ops, file_state->file_off, &info, NULL))
+        {
+            make_ipc_error(EINVAL);
+            return;
+        }
+        offset = info.info;
+    }
+    struct romfs_file_info target_info;
+    if (!romfs_file_info(&romfs_ops, offset, &target_info, NULL))
+    {
+        make_ipc_error(ENOENT);
+        return;
+    }
+    L4_load_mr(
+        VFS_READDIR_RET_OP,
+        (L4_msg_tag_t){.u = 3, .t = 2, .flags = 0, .label = VFS_READDIR_RET}
+            .raw);
+    L4_load_mr(VFS_READDIR_RET_TYPE, target_info.type);
+    L4_load_mr(VFS_READDIR_RET_SIZE, target_info.size);
+    L4_load_mr(VFS_READDIR_RET_OFF_NEXT,
+               romfs_next_file(&romfs_ops, offset, NULL));
+    // Include the terminating NUL so the receiver gets a valid C string.
+    const size_t name_len = strlen(target_info.name) + 1;
+    memcpy(readdir_reply_name, target_info.name, name_len);
+    const struct L4_simple_string_item name_item = {
+        .c = 0,
+        .type = L4_data_type_string_item,
+        .compound = 0,
+        .length = name_len,
+        .ptr = (unsigned)readdir_reply_name};
+    L4_load_string_item(VFS_READDIR_RET_NAME, &name_item);
 }
 
 static void handle_vfs_write(L4_thread_id from, L4_msg_tag_t msg_tag)
@@ -477,6 +550,47 @@ static void handle_vfs_map(L4_thread_id from, L4_msg_tag_t msg_tag)
     L4_load_map_item(VFS_MAP_RET_MAP_ITEM, &map_item);
 }
 
+static void handle_vfs_move(L4_thread_id from, L4_msg_tag_t msg_tag)
+{
+
+    if (msg_tag.u != 2 || msg_tag.t != 0)
+    {
+        make_ipc_error(EINVAL);
+        return;
+    }
+    int fd;
+    int new_fd;
+    L4_store_mr(VFS_MOVE_FROM, (unsigned *)&fd);
+    L4_store_mr(VFS_MOVE_TO, (unsigned *)&new_fd);
+    struct vfs_file_state *const old_file_state = find_vfs_file_state(from, fd);
+    if (old_file_state == NULL)
+    {
+        make_ipc_error(EBADF);
+        return;
+    }
+
+    struct vfs_file_state *const new_file_state =
+        find_vfs_file_state_insertion_point(from, new_fd);
+    // The insertion point may be a tombstone left by a previously closed
+    // descriptor (e.g. the old working directory in bsh's cd); only a slot
+    // that is still in use may not be taken over.
+    if (new_file_state == NULL || new_file_state->status == HASH_ITEM_USED)
+    {
+        make_ipc_error(EINVAL);
+        return;
+    }
+    memcpy(new_file_state, old_file_state, sizeof *new_file_state);
+    // Re-key the moved state to the new descriptor, otherwise lookups of
+    // new_fd would not find it.
+    new_file_state->fd = new_fd;
+    old_file_state->status = HASH_ITEM_TOMBSTONE;
+
+    L4_load_mr(
+        VFS_MOVE_RET_OP,
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = VFS_MOVE_RET}.raw);
+    L4_load_mr(VFS_MOVE_RET_FD, new_fd);
+}
+
 static L4_msg_buffer_t ipc_buffers;
 
 static void romfs_main(L4_utcb_t *utcb);
@@ -537,11 +651,17 @@ __attribute__((noreturn)) static void romfs_main(L4_utcb_t *utcb)
         case VFS_READ:
             handle_vfs_read(from, msg_tag);
             break;
+        case VFS_READDIR:
+            handle_vfs_readdir(from, msg_tag);
+            break;
         case VFS_WRITE:
             handle_vfs_write(from, msg_tag);
             break;
         case VFS_MAP:
             handle_vfs_map(from, msg_tag);
+            break;
+        case VFS_MOVE:
+            handle_vfs_move(from, msg_tag);
             break;
         }
 

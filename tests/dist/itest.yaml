@@ -3,11 +3,9 @@
 #
 # Inherits the default spec (sbin components, etc files, genromfs flags);
 # the bin and init lists REPLACE the inherited lists (see the inheritance
-# semantics in tools/mkdist.py). Requires a build configured with
-# -DBRADYPOS_INTEGRATION_TESTS=ON and the suites compiled in
-# BRADYPOS_ITEST_SUITES (tests/run-integration-tests.sh configures one
-# build with all suites and stamps this image plus per-suite variants
-# via mkdist --only-suite).
+# semantics in tools/mkdist.py). All suites are always compiled
+# (tests/CMakeLists.txt); tests/run-integration-tests.sh stamps this image
+# plus per-suite variants from the shared build via mkdist --only-suite).
 base: ../../dist/default.yaml
 components:
   bin:

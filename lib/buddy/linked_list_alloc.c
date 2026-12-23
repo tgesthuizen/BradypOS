@@ -13,9 +13,8 @@ void init_linked_list_alloc_state(struct linked_list_alloc_state *state,
     state->start = base;
     state->page_count = num_pages;
     state->first_free_item = base;
-    *(struct linked_list_node *)state->first_free_item =
-        (struct linked_list_node){
-            .num_pages = num_pages, .prev = NULL, .next = NULL};
+    *state->first_free_item = (struct linked_list_node){
+        .num_pages = num_pages, .prev = NULL, .next = NULL};
 }
 
 static void split_node_at(struct linked_list_node *node, size_t split_at)
@@ -44,8 +43,7 @@ static void delete_node_from_list(struct linked_list_node **node)
 void *linked_list_alloc_pages(struct linked_list_alloc_state *state,
                               size_t num_pages)
 {
-    struct linked_list_node **current_node =
-        (struct linked_list_node **)&state->first_free_item;
+    struct linked_list_node **current_node = &state->first_free_item;
     while (*current_node && (*current_node)->num_pages < num_pages)
         current_node = &(*current_node)->next;
     if (*current_node == NULL)
@@ -66,8 +64,7 @@ void linked_list_free_pages(struct linked_list_alloc_state *state, void *base,
                             size_t num_pages)
 {
     struct linked_list_node *node = base;
-    struct linked_list_node **first_node_ptr =
-        (struct linked_list_node **)&state->first_free_item;
+    struct linked_list_node **first_node_ptr = &state->first_free_item;
     *node = (struct linked_list_node){
         .num_pages = num_pages, .prev = NULL, .next = *first_node_ptr};
     *first_node_ptr = node;

@@ -7,10 +7,10 @@
 # enforces this. See tests/README.md, "IPC payload test distribution".
 #
 # Inherits the default spec's sbin components, etc files and genromfs
-# flags; the bin and init lists REPLACE the inherited lists. Requires a
-# build with the payload suites compiled in BRADYPOS_ITEST_SUITES
-# (tests/run-integration-tests.sh --payload stamps this image from the
-# same single build as the standard suites).
+# flags; the bin and init lists REPLACE the inherited lists. All suites
+# are always compiled (tests/CMakeLists.txt);
+# tests/run-integration-tests.sh --payload stamps this image from the
+# same single build as the standard suites.
 base: ../../dist/default.yaml
 components:
   bin:
