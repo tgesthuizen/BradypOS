@@ -1,0 +1,19 @@
+FROM debian:stable
+RUN apt-get update \
+    && apt-get -y upgrade \
+    && apt-get install -y --no-install-recommends build-essential cmake ninja-build genromfs nodejs npm \
+    && apt-get clean
+# Native (host) toolchain image for the native library builds and tests
+# (libelf, libheap, libromfs, tinyprintf). Unlike builder-arm-none-eabi,
+# this image provides a HOST C compiler (build-essential), because the
+# native builds compile for the host, not for arm-none-eabi.
+#
+# The Gitea k3s runner executes JavaScript actions (actions/checkout@v4,
+# actions/upload-artifact@v4) inside the job container with `node`, so the
+# image must provide a node runtime (node >= 20 for actions/checkout@v4),
+# same as builder-arm-none-eabi.
+RUN node --version
+
+RUN useradd -ms /bin/bash agent
+USER agent
+WORKDIR /home/agent

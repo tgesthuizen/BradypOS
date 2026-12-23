@@ -1,10 +1,15 @@
 name: Build CI container
 
-# Builds the BradypOS CI container image and publishes it to the container
+# Builds the BradypOS CI container images and publishes them to the container
 # registry. This workflow lives on the orphan branch `ci-container`, which
-# contains only build infrastructure (the Dockerfile, this workflow and the
-# toolchain build scripts in toolchain/), so the CI container is built
+# contains only build infrastructure (the Dockerfiles, this workflow and the
+# toolchain build scripts in toolchain/), so the CI containers are built
 # automatically and independently of the operating system code.
+#
+# Two images are built from one matrix job:
+#   builder-arm-none-eabi  cross toolchain image (Dockerfile)
+#   builder-native         host toolchain image for the native lib builds
+#                          (Dockerfile.native)
 #
 # The registry is selected through the repository variable
 # CONTAINER_REGISTRY (gitea.lan on the local Gitea, ghcr.io on GitHub; the
@@ -18,15 +23,22 @@ on:
   workflow_dispatch:
 
 jobs:
-  builder-arm-none-eabi:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      matrix:
+        include:
+          - image: builder-arm-none-eabi
+            dockerfile: Dockerfile
+          - image: builder-native
+            dockerfile: Dockerfile.native
     env:
       REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
       OWNER: ${{ github.repository_owner }}
-      IMAGE_NAME: builder-arm-none-eabi
+      IMAGE_NAME: ${{ matrix.image }}
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -42,7 +54,7 @@ jobs:
       - name: build
         run: |
           set -euo pipefail
-          docker build -t "ci/$IMAGE_NAME:ci" .
+          docker build -f "${{ matrix.dockerfile }}" -t "ci/$IMAGE_NAME:ci" .
       - name: publish
         run: |
           set -euo pipefail
