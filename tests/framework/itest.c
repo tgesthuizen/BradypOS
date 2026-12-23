@@ -185,8 +185,8 @@ static void park_forever(void)
      * without consuming CPU time. */
     L4_thread_id from;
     while (1)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 static void itest_thread_finish(struct itest_slot *slot, int code)
@@ -293,9 +293,8 @@ L4_thread_id itest_thread_spawn(unsigned slot, itest_thread_fn fn, void *arg)
     L4_load_mr(1, (unsigned)&itest_thread_trampoline);
     L4_load_mr(2, (unsigned)sp);
     L4_thread_id from;
-    const L4_msg_tag_t tag =
-        L4_ipc(child_id, L4_NILTHREAD,
-               L4_timeouts(L4_zero_time, L4_zero_time), &from);
+    const L4_msg_tag_t tag = L4_ipc(
+        child_id, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time), &from);
     if (L4_ipc_failed(tag))
         goto fail_delete;
     return child_id;
@@ -316,8 +315,8 @@ int itest_thread_join(unsigned slot)
     if (s->state != SLOT_RUNNING && s->state != SLOT_DONE)
         return -1;
     L4_thread_id from;
-    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, s->tid,
-                                    L4_timeouts(L4_never, L4_never), &from);
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, s->tid, L4_timeouts(L4_never, L4_never), &from);
     if (L4_ipc_failed(tag) || tag.label != ITEST_LABEL_THREAD_DONE)
         return -1;
     unsigned code;
@@ -371,8 +370,8 @@ static void report_case_result(const char *suite, const char *case_name)
     if (current_failed)
     {
         p = append_str(p, " FAIL ");
-        p = append_str(p,
-                       current_detail != NULL ? current_detail : "check-failed");
+        p = append_str(p, current_detail != NULL ? current_detail
+                                                 : "check-failed");
     }
     else
     {
