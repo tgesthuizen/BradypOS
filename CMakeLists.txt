@@ -83,11 +83,6 @@ link_libraries(pie_binary)
 add_subdirectory(kern)
 add_subdirectory(usr)
 add_subdirectory(lib)
-
-# Test programs are always built, exactly like the regular programs in
-# usr/. Which of them a distribution image contains (and spawns via
-# /etc/inittab) is decided exclusively by the YAML specs in tests/dist/
-# at image-assembly time via tools/mkdist.py.
 add_subdirectory(tests)
 
 add_subdirectory(dist)
