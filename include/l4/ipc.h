@@ -91,8 +91,10 @@ inline unsigned L4_msg_label(L4_msg_t *msg)
 }
 inline void L4_set_msg_label(L4_msg_t *msg, unsigned label)
 {
-    L4_msg_tag_t *tag = (L4_msg_tag_t *)&msg->raw[0];
-    tag->label = label;
+    L4_msg_tag_t tag;
+    memcpy(&tag, &msg->raw[0], sizeof tag);
+    tag.label = label;
+    memcpy(&msg->raw[0], &tag, sizeof tag);
 }
 
 void L4_msg_load(L4_msg_t *msg);
