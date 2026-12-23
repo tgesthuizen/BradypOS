@@ -13,8 +13,8 @@ tests/run-integration-tests.sh
 The script
 
 1. configures ONE build with `-DBRADYPOS_KERN_SEMIHOSTING=OFF`
-   (mandatory for the emulator), `-DBRADYPOS_INTEGRATION_TESTS=ON` and
-   all suites in `BRADYPOS_ITEST_SUITES`,
+   (mandatory for the emulator); all test suites are always compiled,
+   exactly like the regular `usr/` programs,
 2. builds it once,
 3. stamps the distribution image from that build with
    `tools/mkdist.py` and the YAML specs in `tests/dist/`
@@ -38,12 +38,11 @@ runner). `--build-only` / `--no-build` skip the build / the emulator run.
 
 Test binaries are ordinary BradypOS userspace programs (like `usr/bsh`):
 PIE executables linked against `rom_app.ld` with `__sp`/`__utcb` symbols,
-spawned by `usr/root` via `/etc/inittab`. They are only compiled when
-`BRADYPOS_INTEGRATION_TESTS=ON` (default OFF, so normal images are
-unaffected); which of the compiled suites end up in an image -- in
-`/bin` and in `/etc/inittab` -- is selected by the YAML distribution
-specs in `tests/dist/` at image-assembly time (`tools/mkdist.py`), not
-by CMake.
+spawned by `usr/root` via `/etc/inittab`. They are always compiled,
+exactly like the regular `usr/` programs; which of them end up in an
+image -- in `/bin` and in `/etc/inittab` -- is selected exclusively by
+the YAML distribution specs in `tests/dist/` at image-assembly time
+(`tools/mkdist.py`), not by CMake.
 
 ### Reporting protocol
 

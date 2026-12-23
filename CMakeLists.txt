@@ -20,22 +20,6 @@ option(
   ON
 )
 
-option(
-  BRADYPOS_INTEGRATION_TESTS
-  "Compile the userspace integration test binaries (tests/). Which of them a distribution image contains is selected by the YAML specs in tests/dist/ via tools/mkdist.py (e.g. tests/run-integration-tests.sh)."
-  OFF
-)
-
-option(
-  BRADYPOS_PAYLOAD_TESTS
-  "Default the compiled integration test suites (BRADYPOS_ITEST_SUITES) to the IPC payload suites (tests/itest_p*.c) instead of the standard suites. Compilation only: image content comes from the YAML specs in tests/dist/ (tests/dist/payload.yaml for the payload distribution). The payload suites assert L4 X.2 spec behavior; on kernels that deviate from the spec several cases hang or fail by design (see tests/README.md)."
-  OFF
-)
-
-if(BRADYPOS_PAYLOAD_TESTS)
-  set(BRADYPOS_INTEGRATION_TESTS ON)
-endif()
-
 include(GNUInstallDirs)
 
 # Component registry for YAML-driven distribution assembly (tools/mkdist.py);
@@ -100,9 +84,11 @@ add_subdirectory(kern)
 add_subdirectory(usr)
 add_subdirectory(lib)
 
-if(BRADYPOS_INTEGRATION_TESTS)
-  add_subdirectory(tests)
-endif()
+# Test programs are always built, exactly like the regular programs in
+# usr/. Which of them a distribution image contains (and spawns via
+# /etc/inittab) is decided exclusively by the YAML specs in tests/dist/
+# at image-assembly time via tools/mkdist.py.
+add_subdirectory(tests)
 
 add_subdirectory(dist)
 file(

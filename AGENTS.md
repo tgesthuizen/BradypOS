@@ -83,9 +83,10 @@ python3 tools/mkdist.py --build build --spec dist/default.yaml -o out.bin [--hex
 See the `tools/mkdist.py` docstring for the spec format (components,
 init list, etc files, `base:` inheritance, `--only-suite` for
 single-suite test images) and `dist/README.md` for an overview. Many
-different images can be stamped from ONE cmake build; only compilation
-options (e.g. `BRADYPOS_INTEGRATION_TESTS`, `BRADYPOS_ITEST_SUITES`)
-live in CMake.
+different images can be stamped from ONE cmake build. Test programs are
+always compiled, exactly like the regular `usr/` programs; only image
+content lives in the YAML specs. The remaining compilation options
+(e.g. `BRADYPOS_KERN_SEMIHOSTING`) live in CMake.
 
 Useful CMake options:
 

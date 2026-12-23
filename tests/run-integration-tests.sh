@@ -55,12 +55,10 @@ EMULATOR_IMAGE=${EMULATOR_IMAGE:-rp2040js-emulator:1.4.4}
 ITEST_TIMEOUT_MS=${ITEST_TIMEOUT_MS:-180000}
 BUILD_DIR=${BUILD_DIR:-"$REPO_ROOT/build-itests"}
 
-# Every suite the specs in tests/dist/ can select; all of them are
-# compiled in the single shared build so that every image (standard,
-# payload, per-suite) can be stamped from it without reconfiguring.
-# Suite names must stay <= 15 characters (romfs limit, validated by
-# mkdist.py).
-ALL_SUITES="itest_thread;itest_ipc;itest_alarm;itest_payctl;itest_pshint;itest_pgrant;itest_pctrl;itest_presvd;itest_pcomp"
+# All suites (standard + payload) are always compiled in the single
+# shared build, exactly like the regular usr/ programs, so every image
+# (standard, payload, per-suite) can be stamped from it via
+# tools/mkdist.py without reconfiguring.
 
 DO_BUILD=1
 DO_RUN=1
@@ -112,9 +110,7 @@ if [ "$DO_BUILD" -eq 1 ]; then
     $CMAKE_GENERATOR \
     -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-    -DBRADYPOS_KERN_SEMIHOSTING=OFF \
-    -DBRADYPOS_INTEGRATION_TESTS=ON \
-    "-DBRADYPOS_ITEST_SUITES=$ALL_SUITES"
+    -DBRADYPOS_KERN_SEMIHOSTING=OFF
   echo "== Building =="
   cmake --build "$BUILD_DIR" -j "$(nproc 2>/dev/null || echo 2)"
 fi
