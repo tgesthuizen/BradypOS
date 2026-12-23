@@ -8,10 +8,23 @@ project(BradypOS
 add_compile_options(
   -Wall
   -Wextra
+  -Wstrict-aliasing=2
 )
 
 set(BRADYPOS_TARGET_PLATFORM "rp2040" CACHE STRING "Platform to target")
 set(BRADYPOS_ROM_APP_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/rom_app.ld")
+
+option(
+  BRADYPOS_KERN_SEMIHOSTING
+  "Emit kernel debug output through ARM semihosting calls (bkpt 0xab). Disable when running on emulators that do not serve semihosting calls."
+  ON
+)
+
+option(
+  BRADYPOS_INTEGRATION_TESTS
+  "Build the userspace integration test binaries (tests/) into the flash image. They are spawned via /etc/inittab and report results over UART0; run them with tests/run-integration-tests.sh."
+  OFF
+)
 
 include(GNUInstallDirs)
 
@@ -72,6 +85,10 @@ link_libraries(pie_binary)
 add_subdirectory(kern)
 add_subdirectory(usr)
 add_subdirectory(lib)
+
+if(BRADYPOS_INTEGRATION_TESTS)
+  add_subdirectory(tests)
+endif()
 
 add_subdirectory(dist)
 file(

@@ -45,9 +45,15 @@ target_link_libraries(
   kernel_headers
   l4
   libstring
-  semihosting
   tinyprintf
 )
+
+if(BRADYPOS_KERN_SEMIHOSTING)
+  target_link_libraries(kern PUBLIC semihosting)
+else()
+  # Prevent the kernel from emitting any ARM semihosting calls.
+  target_compile_definitions(kern PRIVATE BRADYPOS_KERN_NO_SEMIHOSTING)
+endif()
 target_compile_options(
   kern
   PRIVATE
