@@ -116,6 +116,12 @@ tests/run-integration-tests.sh --payload              # all suites, one image
 tests/run-integration-tests.sh --payload --per-suite  # one image+run per suite
 ```
 
+CI does **not** run the payload distribution yet: on the current kernel
+several cases fail or hang by design (they document spec deviations), so
+there is no green baseline to enforce. Run it manually with the commands
+above; enable a CI job once expected-deviation annotations give the suite
+a green baseline (see the hang-scope notes below).
+
 `--payload` configures with `-DBRADYPOS_PAYLOAD_TESTS=ON` (implies
 `BRADYPOS_INTEGRATION_TESTS=ON`, default build dir `build-payload`).
 The payload image contains only the kernel, root and the payload suites
