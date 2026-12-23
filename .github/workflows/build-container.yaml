@@ -2,8 +2,9 @@ name: Build CI container
 
 # Builds the BradypOS CI container image and publishes it to the container
 # registry. This workflow lives on the orphan branch `ci-container`, which
-# contains only the Dockerfile and this workflow, so the CI container is
-# built automatically and independently of the operating system code.
+# contains only build infrastructure (the Dockerfile, this workflow and the
+# toolchain build scripts in toolchain/), so the CI container is built
+# automatically and independently of the operating system code.
 #
 # The registry is selected through the repository variable
 # CONTAINER_REGISTRY (gitea.lan on the local Gitea, ghcr.io on GitHub; the
