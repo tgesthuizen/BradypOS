@@ -1,6 +1,10 @@
 	.cpu cortex-m0plus
+	/* Uninitialized areas live in .bss: loaders (lib/elf/elf.c
+	 * load_elf_file, used by boot/ and usr/root/exec.c) allocate
+	 * p_memsz, copy p_filesz and memset the rest, so .bss costs
+	 * RAM but no flash. */
 
-	.section ".data", "aw"
+	.section ".bss", "aw", %nobits
 	.global __sp, __utcb
 	
 	.align 5

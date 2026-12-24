@@ -15,6 +15,12 @@
  *     below __sp. BRADYPOS_PROGRAM_STACK_SIZE must be a multiple of 512 so
  *     that __sp stays 512-aligned and __utcb lands exactly at __sp (same
  *     layout as usr/bsh/data.s).
+ *
+ * All of this lives in .bss, not .data: the areas are uninitialized, and
+ * every loader (lib/elf/elf.c load_elf_file, used by both boot/ and
+ * usr/root/exec.c) allocates p_memsz, copies p_filesz and memsets the
+ * remainder -- so .bss costs RAM but no flash, while the same .space in
+ * .data would ship kilobytes of zeros in every binary.
  */
 
 #ifndef BRADYPOS_PROGRAM_STACK_SIZE
@@ -23,7 +29,7 @@
 
 	.cpu cortex-m0plus
 
-	.section ".data", "aw"
+	.section ".bss", "aw", %nobits
 	.global __sp, __utcb
 
 	.align 9
