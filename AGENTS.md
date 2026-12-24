@@ -135,8 +135,9 @@ newer release is a follow-up.
   CMake files: newlib's own **malloc family** (BradypOS provides malloc
   itself, see below), `libc/sys/*` OS ports (BradypOS has its own
   syscall layer), `libc/machine/arm` armv7/thumb2 assembly (generic C
-  routines are used), dirent (the VFS protocol has no directory
-  listing), stdio64, locale, iconv, ndbm, fnmatch, glob/ftw.
+  routines are used), dirent (BradypOS implements it itself in
+  `lib/newlib-bradypos`, see below), stdio64, locale, iconv, ndbm,
+  fnmatch, glob/ftw.
 - `NO_FLOATING_POINT` is defined for the libc build: float printf/scanf
   (%f) is **not supported**. newlib's float printing pulls in libgcc's
   `divdf3`/`divsf3`, which carry absolute function-pointer tables; in a
@@ -214,9 +215,20 @@ Program properties:
   (newlib provides its own string/memory functions and the L4 wrapper
   externals are compiled into `lib/newlib-bradypos` directly --
   duplicate symbols otherwise). The helper handles this.
-- Further limitations: no dirent (the VFS has a directory-listing op
-  since the bsh merge, but `lib/newlib-bradypos` does not wrap it yet),
-  no
+- **dirent** (`opendir`/`fdopendir`/`readdir`/`readdir_r`/`rewinddir`/
+  `seekdir`/`telldir`/`closedir`/`dirfd`) is implemented in
+  `lib/newlib-bradypos/syscalls.c` on top of the VFS `readdir` op, with
+  the platform `<sys/dirent.h>` overlaid onto the sysroot
+  (`lib/newlib-bradypos/include/sys/dirent.h`). Directory streams come
+  from a **static pool of 4** (malloc-free, so listing works despite the
+  kernel grant-item gap); `opendir` fails with `EMFILE` when the pool is
+  exhausted. `MAXNAMLEN` is 64 (= `VFS_PATH_MAX`), `d_ino` carries the
+  romfs offset, hardlinks report `DT_UNKNOWN` (genromfs emits `.` as the
+  root header itself but as a hardlink in subdirectories, and `..`
+  always as a hardlink; hardlinks are not resolved at readdir time).
+  `scandir`/`alphasort`
+  are **not** provided (they need malloc).
+- Further limitations: no
   wall clock (`_times`/`_gettimeofday` are `ENOSYS` stubs), single
   "C" locale (`lib/newlib-bradypos/locale.c` answers `_localeconv_r`),
   no float printf/scanf (see above).

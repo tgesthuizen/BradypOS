@@ -1,8 +1,10 @@
 # Directory-functions (opendir/readdir/closedir/...) are NOT included:
-# newlib's generic <sys/dirent.h> is a deliberate #error stub -- real
-# dirent support comes from the libc/sys/<os> ports, which this build
-# excludes. The BradypOS VFS protocol (lib/vfs/include/vfs.h) has no
-# directory-listing operation either, so dirent cannot be implemented.
+# newlib's generic implementations expect a libc/sys/<os> <sys/dirent.h>
+# port, which this build excludes. BradypOS implements dirent itself in
+# lib/newlib-bradypos/syscalls.c on top of the VFS readdir operation
+# (lib/vfs/include/vfs.h), with the platform <sys/dirent.h> overlaid
+# onto the sysroot by lib/newlib-bradypos/CMakeLists.txt -- the newlib
+# copies must stay excluded to avoid duplicate symbols.
 # fnmatch.c excluded: it references the GNU extensions FNM_CASEFOLD /
 # FNM_LEADING_DIR, which newlib's <fnmatch.h> only exposes under
 # _GNU_SOURCE.

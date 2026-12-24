@@ -10,6 +10,28 @@ project(
 # newlib syscall layer (terminal + VFS), and mmap/malloc via root's page
 # allocator. See AGENTS.md, "Writing standard C programs".
 
+# Overlay the BradypOS <sys/dirent.h> onto the newlib sysroot: newlib's
+# generic sys/dirent.h is a deliberate #error stub (real dirent support
+# comes from the libc/sys/<os> ports, which this build excludes), and
+# BradypOS implements dirent itself on top of the VFS readdir operation
+# (see syscalls.c). The overlay must land in the SYSROOT copy: programs
+# and this library see the sysroot include directory first. This
+# directory is processed after lib/newlib, so the sysroot already
+# exists.
+#
+# Use configure_file(COPYONLY), NOT file(COPY): file(COPY) skips the
+# copy when source and destination mtimes are equal (a quick check that
+# assumes equal mtimes mean identical files), which is exactly the
+# situation in a fresh checkout where all files share the checkout
+# mtime -- the overlay would silently never apply there (CI caught
+# this). configure_file compares content and also re-runs CMake when
+# the header is edited.
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/sys/dirent.h
+  ${NEWLIB_SYSROOT}/include/sys/dirent.h
+  COPYONLY
+)
+
 # Stack size for standard C programs, in bytes. Must be a multiple of 512
 # (see data.s for the layout contract with usr/root/exec.c). newlib's
 # printf needs considerably more stack than the 512 bytes the native
