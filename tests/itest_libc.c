@@ -19,6 +19,9 @@
  * Case groups:
  *   - File I/O (open/read/write/close/lseek/stat, POSIX level): these
  *     PASS today.
+ *   - Directory listing (dirent: opendir/readdir/rewinddir/seekdir/
+ *     telldir/fdopendir/..., on top of the VFS readdir operation with
+ *     a static DIR pool): these PASS today and need no malloc.
  *   - Memory allocation (malloc/calloc/realloc/free, stdio fopen): these
  *     check the behavior required by the C standard and currently FAIL
  *     because malloc maps memory with root's ROOT_ALLOC_MEM grant-item
@@ -30,8 +33,10 @@
  *         tests/run-integration-tests.sh --libc
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -538,6 +543,439 @@ static const char *case_stdio_fopen_fgets(void)
     return NULL;
 }
 
+/* ----- directory listing cases (dirent via VFS readdir; PASS today) ---- */
+
+static int name_in(char names[][MAXNAMLEN + 1], unsigned n, const char *name)
+{
+    for (unsigned i = 0; i < n; ++i)
+        if (strcmp(names[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+static const char *case_dirent_list_etc(void)
+{
+    /* The libc.yaml image's /etc holds version, inittab and motd.txt
+     * plus the genromfs "." and ".." entries. */
+    static const char *const expected[] = {".", "..", "version", "inittab",
+                                           "motd.txt"};
+    DIR *const d = opendir("/etc");
+    if (d == NULL)
+        return "opendir(/etc) failed";
+    static char names[8][MAXNAMLEN + 1];
+    static unsigned char types[8];
+    unsigned n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL)
+    {
+        if (n >= 8)
+        {
+            closedir(d);
+            return "more than 8 entries in /etc";
+        }
+        strncpy(names[n], de->d_name, MAXNAMLEN);
+        names[n][MAXNAMLEN] = '\0';
+        types[n] = de->d_type;
+        ++n;
+    }
+    if (n != 5)
+    {
+        closedir(d);
+        return "wrong entry count in /etc";
+    }
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        if (!name_in(names, n, expected[i]))
+        {
+            closedir(d);
+            return "expected entry missing in /etc listing";
+        }
+    }
+    /* d_type mapping: regular files DT_REG. genromfs emits "." and
+     * ".." as hardlinks in subdirectories ("." points at the directory
+     * header, ".." at the parent -- see the romfs header chain), and
+     * hardlinks are not resolved at readdir time, so both report
+     * DT_UNKNOWN. (In the root directory "." is the root header itself
+     * and reports DT_DIR -- see case_dirent_list_root_types.) */
+    static char detail[128];
+    for (unsigned i = 0; i < n; ++i)
+    {
+        unsigned char want;
+        if (strcmp(names[i], ".") == 0 || strcmp(names[i], "..") == 0)
+            want = DT_UNKNOWN;
+        else
+            want = DT_REG;
+        if (types[i] != want)
+        {
+            snprintf(detail, sizeof(detail),
+                     "wrong d_type for /etc/%s: got %u want %u", names[i],
+                     (unsigned)types[i], (unsigned)want);
+            closedir(d);
+            return detail;
+        }
+    }
+    /* End of directory: readdir returns NULL and leaves errno alone. */
+    errno = 0;
+    if (readdir(d) != NULL || errno != 0)
+    {
+        closedir(d);
+        return "readdir at end did not return NULL with errno unchanged";
+    }
+    if (closedir(d) != 0)
+        return "closedir failed";
+    return NULL;
+}
+
+static const char *case_dirent_list_root_types(void)
+{
+    /* Root of the libc.yaml image: . .. etc sbin bin. */
+    static const char *const expected[] = {".", "..", "etc", "sbin", "bin"};
+    DIR *const d = opendir("/");
+    if (d == NULL)
+        return "opendir(/) failed";
+    static char names[8][MAXNAMLEN + 1];
+    static unsigned char types[8];
+    unsigned n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL)
+    {
+        if (n >= 8)
+        {
+            closedir(d);
+            return "more than 8 entries in /";
+        }
+        if (de->d_reclen !=
+            offsetof(struct dirent, d_name) + strlen(de->d_name) + 1)
+        {
+            closedir(d);
+            return "d_reclen does not match the entry name length";
+        }
+        strncpy(names[n], de->d_name, MAXNAMLEN);
+        names[n][MAXNAMLEN] = '\0';
+        types[n] = de->d_type;
+        ++n;
+    }
+    if (n != 5)
+    {
+        closedir(d);
+        return "wrong entry count in /";
+    }
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        if (!name_in(names, n, expected[i]))
+        {
+            closedir(d);
+            return "expected entry missing in / listing";
+        }
+    }
+    /* d_type mapping: in the ROOT directory genromfs names the root
+     * header itself ".", so it reports DT_DIR; ".." is a hardlink to
+     * the root header and reports DT_UNKNOWN (hardlinks are not
+     * resolved at readdir time); real subdirectories report DT_DIR. */
+    static char detail[128];
+    for (unsigned i = 0; i < n; ++i)
+    {
+        unsigned char want;
+        if (strcmp(names[i], "..") == 0)
+            want = DT_UNKNOWN;
+        else
+            want = DT_DIR;
+        if (types[i] != want)
+        {
+            snprintf(detail, sizeof(detail),
+                     "wrong d_type for /%s: got %u want %u", names[i],
+                     (unsigned)types[i], (unsigned)want);
+            closedir(d);
+            return detail;
+        }
+    }
+    if (closedir(d) != 0)
+        return "closedir failed";
+    return NULL;
+}
+
+static const char *case_dirent_notdir(void)
+{
+    errno = 0;
+    DIR *const d = opendir("/etc/version");
+    const int e = errno;
+    if (d != NULL)
+    {
+        closedir(d);
+        return "opendir on a regular file succeeded";
+    }
+    if (e != ENOTDIR)
+        return "errno != ENOTDIR for opendir on a regular file";
+    return NULL;
+}
+
+static const char *case_dirent_nonexistent(void)
+{
+    errno = 0;
+    DIR *const d = opendir("/no-such-dir");
+    const int e = errno;
+    if (d != NULL)
+    {
+        closedir(d);
+        return "opendir of a nonexistent path succeeded";
+    }
+    if (e != ENOENT)
+        return "errno != ENOENT for opendir of a nonexistent path";
+    return NULL;
+}
+
+static const char *case_dirent_rewind_seek_tell(void)
+{
+    DIR *const d = opendir("/etc");
+    if (d == NULL)
+        return "opendir(/etc) failed";
+    struct dirent *const first = readdir(d);
+    if (first == NULL)
+    {
+        closedir(d);
+        return "first readdir failed";
+    }
+    static char first_name[MAXNAMLEN + 1];
+    strncpy(first_name, first->d_name, MAXNAMLEN);
+    first_name[MAXNAMLEN] = '\0';
+    const long after_first = telldir(d);
+    struct dirent *const second = readdir(d);
+    if (second == NULL)
+    {
+        closedir(d);
+        return "second readdir failed";
+    }
+    static char second_name[MAXNAMLEN + 1];
+    strncpy(second_name, second->d_name, MAXNAMLEN);
+    second_name[MAXNAMLEN] = '\0';
+    /* d_off is the seekdir() cookie for the position after the entry:
+     * the same value telldir() returns now. */
+    if ((long)second->d_off != telldir(d))
+    {
+        closedir(d);
+        return "d_off != telldir cookie after the entry";
+    }
+    /* rewinddir restarts the listing. */
+    rewinddir(d);
+    struct dirent *const again = readdir(d);
+    if (again == NULL || strcmp(again->d_name, first_name) != 0)
+    {
+        closedir(d);
+        return "readdir after rewinddir did not return the first entry";
+    }
+    /* seekdir to the cookie saved after the first entry must return the
+     * second entry again. */
+    seekdir(d, after_first);
+    struct dirent *const third = readdir(d);
+    if (third == NULL || strcmp(third->d_name, second_name) != 0)
+    {
+        closedir(d);
+        return "seekdir(telldir) did not restore the position";
+    }
+    /* Drain to the end: telldir reports the end cookie (-1), seeking to
+     * it keeps readdir at the end, and rewinddir recovers from it. */
+    while (readdir(d) != NULL)
+        ;
+    if (telldir(d) != -1)
+    {
+        closedir(d);
+        return "telldir at end of directory != -1";
+    }
+    seekdir(d, -1);
+    errno = 0;
+    if (readdir(d) != NULL || errno != 0)
+    {
+        closedir(d);
+        return "readdir after seekdir to the end cookie did not stay at end";
+    }
+    rewinddir(d);
+    if (readdir(d) == NULL)
+    {
+        closedir(d);
+        return "readdir after rewinddir from the end state failed";
+    }
+    if (closedir(d) != 0)
+        return "closedir failed";
+    return NULL;
+}
+
+static const char *case_dirent_fdopendir(void)
+{
+    const int fd = open("/etc", O_RDONLY);
+    if (fd < 0)
+        return "open(/etc) for fdopendir failed";
+    DIR *const d = fdopendir(fd);
+    if (d == NULL)
+    {
+        close(fd);
+        return "fdopendir on a directory fd failed";
+    }
+    if (dirfd(d) != fd)
+    {
+        closedir(d);
+        return "dirfd did not return the wrapped fd";
+    }
+    if (readdir(d) == NULL)
+    {
+        closedir(d);
+        return "readdir on an fdopendir stream failed";
+    }
+    /* closedir closes the wrapped fd. */
+    if (closedir(d) != 0)
+        return "closedir on an fdopendir stream failed";
+    char c;
+    errno = 0;
+    if (read(fd, &c, 1) != -1 || errno != EBADF)
+        return "fd still open after closedir of an fdopendir stream";
+    /* fdopendir on a regular file fails with ENOTDIR and leaves the fd
+     * open (the caller keeps ownership on failure). */
+    const int fd2 = open("/etc/version", O_RDONLY);
+    if (fd2 < 0)
+        return "open(/etc/version) for the fdopendir failure test failed";
+    errno = 0;
+    DIR *const bad = fdopendir(fd2);
+    const int e = errno;
+    if (bad != NULL)
+    {
+        closedir(bad);
+        close(fd2);
+        return "fdopendir on a regular file succeeded";
+    }
+    if (e != ENOTDIR)
+    {
+        close(fd2);
+        return "errno != ENOTDIR for fdopendir on a regular file";
+    }
+    if (close(fd2) != 0)
+        return "fd was closed by a failed fdopendir (caller must keep it)";
+    return NULL;
+}
+
+static const char *case_dirent_pool_exhaustion(void)
+{
+    /* DIR_POOL_SIZE = 4 static directory streams. */
+    DIR *dirs[4];
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        dirs[i] = opendir("/etc");
+        if (dirs[i] == NULL)
+        {
+            while (i > 0)
+                closedir(dirs[--i]);
+            return "opendir failed before the DIR pool was full";
+        }
+    }
+    errno = 0;
+    DIR *const extra = opendir("/etc");
+    const int e = errno;
+    if (extra != NULL)
+    {
+        closedir(extra);
+        for (unsigned i = 0; i < 4; ++i)
+            closedir(dirs[i]);
+        return "5th concurrent opendir succeeded (EMFILE expected)";
+    }
+    if (e != EMFILE)
+    {
+        for (unsigned i = 0; i < 4; ++i)
+            closedir(dirs[i]);
+        return "DIR pool exhaustion errno != EMFILE";
+    }
+    /* A pool-exhausted opendir must not leak the fd it opened (4 dirs
+     * hold 4 of the 5 VFS fds; one free fd must remain). */
+    const int fd = open("/etc/version", O_RDONLY);
+    if (fd < 0)
+    {
+        for (unsigned i = 0; i < 4; ++i)
+            closedir(dirs[i]);
+        return "open failed after a pool-exhausted opendir (fd leak?)";
+    }
+    close(fd);
+    /* Freeing a slot makes opendir work again; a second closedir on the
+     * same stream fails with EBADF. */
+    if (closedir(dirs[0]) != 0)
+    {
+        for (unsigned i = 1; i < 4; ++i)
+            closedir(dirs[i]);
+        return "closedir failed";
+    }
+    errno = 0;
+    if (closedir(dirs[0]) != -1 || errno != EBADF)
+    {
+        for (unsigned i = 1; i < 4; ++i)
+            closedir(dirs[i]);
+        return "double closedir did not return EBADF";
+    }
+    DIR *const again = opendir("/etc");
+    if (again == NULL)
+    {
+        for (unsigned i = 1; i < 4; ++i)
+            closedir(dirs[i]);
+        return "opendir after freeing a pool slot failed";
+    }
+    closedir(again);
+    for (unsigned i = 1; i < 4; ++i)
+        closedir(dirs[i]);
+    return NULL;
+}
+
+static const char *case_dirent_readdir_r(void)
+{
+    DIR *const d = opendir("/etc");
+    if (d == NULL)
+        return "opendir(/etc) for readdir_r failed";
+    struct dirent entry;
+    struct dirent *result;
+    unsigned n = 0;
+    for (;;)
+    {
+        const int rc = readdir_r(d, &entry, &result);
+        if (rc != 0)
+        {
+            closedir(d);
+            return "readdir_r returned an error";
+        }
+        if (result == NULL)
+            break; /* end of directory */
+        if (result != &entry)
+        {
+            closedir(d);
+            return "readdir_r did not return the caller's entry buffer";
+        }
+        if (entry.d_name[0] == '\0')
+        {
+            closedir(d);
+            return "readdir_r returned an empty name";
+        }
+        ++n;
+    }
+    if (n != 5)
+    {
+        closedir(d);
+        return "readdir_r listed a wrong entry count for /etc";
+    }
+    if (closedir(d) != 0)
+        return "closedir failed";
+    return NULL;
+}
+
+static const char *case_dirent_bad_args(void)
+{
+    errno = 0;
+    if (readdir(NULL) != NULL || errno != EBADF)
+        return "readdir(NULL) did not return NULL/EBADF";
+    errno = 0;
+    if (closedir(NULL) != -1 || errno != EBADF)
+        return "closedir(NULL) did not return -1/EBADF";
+    errno = 0;
+    if (dirfd(NULL) != -1 || errno != EBADF)
+        return "dirfd(NULL) did not return -1/EBADF";
+    errno = 0;
+    if (telldir(NULL) != -1 || errno != EBADF)
+        return "telldir(NULL) did not return -1/EBADF";
+    return NULL;
+}
+
 /* ----- suite runner ------------------------------------------------------ */
 
 static const struct libc_case cases[] = {
@@ -554,6 +992,17 @@ static const struct libc_case cases[] = {
     {"close_semantics", case_close_semantics},
     {"fd_exhaustion", case_fd_exhaustion},
     {"stat_path", case_stat_path},
+    /* Directory listing (dirent via VFS readdir): pass today, static
+     * DIR pool, no malloc needed. */
+    {"dirent_list_etc", case_dirent_list_etc},
+    {"dirent_list_root_types", case_dirent_list_root_types},
+    {"dirent_notdir", case_dirent_notdir},
+    {"dirent_nonexistent", case_dirent_nonexistent},
+    {"dirent_rewind_seek_tell", case_dirent_rewind_seek_tell},
+    {"dirent_fdopendir", case_dirent_fdopendir},
+    {"dirent_pool_exhaustion", case_dirent_pool_exhaustion},
+    {"dirent_readdir_r", case_dirent_readdir_r},
+    {"dirent_bad_args", case_dirent_bad_args},
     /* Memory: fail today (kernel grant-item gap), pass once fixed. */
     {"free_null_noop", case_free_null_noop},
     {"malloc_free", case_malloc_free},

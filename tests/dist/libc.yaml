@@ -13,7 +13,8 @@
 # NOTE: the memory-allocation cases currently FAIL by design: malloc maps
 # memory with root's ROOT_ALLOC_MEM grant-item reply, which the kernel's
 # copy_payload does not deliver yet (known kernel conformance gap, see
-# lib/newlib-bradypos/memory.c). The file-I/O cases pass today. Run with:
+# lib/newlib-bradypos/memory.c). The file-I/O and directory-listing
+# (dirent) cases pass today. Run with:
 #   tests/run-integration-tests.sh --libc
 base: ../../dist/default.yaml
 components:
