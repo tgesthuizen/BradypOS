@@ -1,7 +1,15 @@
 	.cpu cortex-m0plus
 	.thumb
-	.section ".data.kip", "dwa"
-	.align 8
+	# .kipdata is placed last in .data and .kipbss first in .bss by
+	# rom_app.ld (see the comment there). the_kip must be 512-byte
+	# aligned so the runtime KIP fpage (L4_fpage_log2(&the_kip, 10),
+	# kern/memory.c) starts exactly at the_kip: the fpage base is
+	# floor512(&the_kip), and with any lower alignment the fpage would
+	# reach back into the preceding .data objects and expose them to
+	# userspace (root maps the KIP fpage into every program it spawns,
+	# usr/root/exec.c).
+	.section ".kipdata", "dwa"
+	.align 9
 	.global the_kip, __L4_boot_info
 	.hidden the_kip
 	.type the_kip, %object
@@ -54,8 +62,24 @@ proc_desc:
 	.size proc_desc,.-proc_desc
 
 	.align 3
+	# Written by the boot loader (boot/bootinfo.c) after the kernel is
+	# loaded. This label is the last symbol of .kipdata; rom_app.ld
+	# places .kipdata last in .data and .kipbss first in .bss, so this
+	# address is also the start of the NOLOAD reservation below and the
+	# boot info region stays contiguous with it inside the single rw
+	# PT_LOAD (the ELF loader relocates each PT_LOAD independently,
+	# lib/elf/elf.c, so the the_kip-relative offset words in the_kip
+	# only stay valid within one segment).
 __L4_boot_info:
-	# This gets written by the boot loader
+	.Lkip_boot_info_off = __L4_boot_info - the_kip
 
-	# Fill the rest of the page
-	.fill (the_kip + 1024) - .
+	# Zero-filled reservation for the boot info records up to the end of
+	# the KIP page (the_kip + 1024). NOLOAD: the ELF loader memsets the
+	# rw segment tail (lib/elf/elf.c load_elf_file), so these bytes do
+	# not ship in the flash image. the_kip is 512-byte aligned, so the
+	# KIP fpage is exactly [the_kip, the_kip + 1024) and this reservation
+	# ends exactly at the fpage end; all other .data objects precede
+	# .kipdata and stay outside the fpage.
+	.section ".kipbss", "aw", %nobits
+	.align 3
+	.space 1024 - .Lkip_boot_info_off
