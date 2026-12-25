@@ -10,12 +10,22 @@
 #
 # Usage:
 #   tests/run-integration-tests.sh [--build-only] [--no-build]
-#                                  [--payload] [--libc] [--per-suite]
+#                                  [--sequential] [--payload] [--libc]
+#                                  [--standard] [--per-suite]
 #
 # Modes:
-#   (default)   standard integration suites (itest_thread, itest_ipc,
-#               itest_alarm) on top of the standard userspace; image
-#               stamped from tests/dist/itest.yaml
+#   (default)   sequential driver distribution: a single driver binary
+#               auto-discovers all test suites from /libexec/tests/ via
+#               VFS readdir and runs them one at a time via ROOT_SPAWN.
+#               Image stamped from tests/dist/sequential.yaml. Runs all
+#               9 suites (~47 test cases) in a single emulator run.
+#               This is the recommended mode for CI.
+#   --sequential  Explicitly select the sequential driver mode (same as
+#               the default).
+#   --standard  Old concurrent model: standard integration suites
+#               (itest_thread, itest_ipc, itest_alarm) spawned at boot
+#               via /etc/inittab; image stamped from tests/dist/itest.yaml.
+#               Limited to 3 suites by THREAD_MAX_COUNT=16.
 #   --payload   IPC payload test distribution (tests/itest_p*.c, no
 #               bsh/pl011/shterm); image stamped from
 #               tests/dist/payload.yaml. Several payload cases hang or
@@ -34,6 +44,8 @@
 #               a kernel hang in one suite cannot mask the others. Prints
 #               a per-suite result line and an aggregate verdict; exit
 #               code is the worst per-suite code (3 > 2 > 1 > 0).
+#               Only meaningful with --standard/--payload/--libc (the
+#               sequential driver already runs suites one at a time).
 #
 # All modes share ONE cmake build (default build dir build-itests): the
 # configure step compiles every suite the specs can select, and image
@@ -72,11 +84,14 @@ DO_BUILD=1
 DO_RUN=1
 PAYLOAD=0
 LIBC=0
+STANDARD=0
 PER_SUITE=0
 for arg in "$@"; do
   case "$arg" in
     --build-only) DO_RUN=0 ;;
     --no-build) DO_BUILD=0 ;;
+    --sequential) ;; # default, no-op
+    --standard) STANDARD=1 ;;
     --payload) PAYLOAD=1 ;;
     --libc) LIBC=1 ;;
     --per-suite) PER_SUITE=1 ;;
@@ -87,8 +102,19 @@ for arg in "$@"; do
   esac
 done
 
-if [ "$PAYLOAD" -eq 1 ] && [ "$LIBC" -eq 1 ]; then
-  echo "error: --payload and --libc are mutually exclusive" >&2
+# Mutually exclusive distribution modes
+_mode_count=$((PAYLOAD + LIBC + STANDARD))
+if [ "$_mode_count" -gt 1 ]; then
+  echo "error: --payload, --libc and --standard are mutually exclusive" >&2
+  exit 2
+fi
+
+# --per-suite is incompatible with the sequential driver: mkdist
+# --only-suite filters the suites: list, which would remove itest_driver
+# from the image, leaving nothing to spawn the remaining suite.
+if [ "$PER_SUITE" -eq 1 ] && [ "$_mode_count" -eq 0 ]; then
+  echo "error: --per-suite requires --standard, --payload or --libc" >&2
+  echo "       (the sequential driver already runs suites one at a time)" >&2
   exit 2
 fi
 
@@ -98,9 +124,13 @@ if [ "$PAYLOAD" -eq 1 ]; then
 elif [ "$LIBC" -eq 1 ]; then
   SPEC="$SCRIPT_DIR/dist/libc.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-libc"
-else
+elif [ "$STANDARD" -eq 1 ]; then
   SPEC="$SCRIPT_DIR/dist/itest.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-itest"
+else
+  # Default: sequential driver (auto-discovers all suites)
+  SPEC="$SCRIPT_DIR/dist/sequential.yaml"
+  IMAGE_BASE="$BUILD_DIR/bradypos-sequential"
 fi
 
 # Pick up the local toolchain if it is not on PATH yet.
