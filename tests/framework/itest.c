@@ -74,8 +74,11 @@ static const char *current_detail;
  * (usr/pl011/pl011.c, IPC_BUFFER_SIZE). Longer writes are chunked; lines
  * that fit in one chunk are emitted as a single IPC and therefore cannot
  * interleave with output from other threads or binaries (pl011 processes
- * one message at a time). */
-#define ITEST_TERM_CHUNK 512u
+ * one message at a time). Must stay <= pl011's IPC_BUFFER_SIZE -- the
+ * kernel rejects larger string items with message_overflow. Sized to the
+ * largest line this framework emits (frame buffer below: 199 bytes with
+ * newline framing). */
+#define ITEST_TERM_CHUNK 200u
 
 /* Root's well-known thread id -- the same constant usr/pl011 uses for
  * SERV_REGISTER. Using it instead of __utcb.t_pager keeps service
