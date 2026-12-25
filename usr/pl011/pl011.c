@@ -128,7 +128,9 @@ enum
     UART_BAUD = 115200,
 };
 
-#define RX_RING_CAP IPC_BUFFER_SIZE
+/* UART RX ring capacity. Deliberately independent of IPC_BUFFER_SIZE: the
+ * ring buffers bytes received from the wire, not IPC payloads. */
+#define RX_RING_CAP 128
 
 struct rx_ring
 {
