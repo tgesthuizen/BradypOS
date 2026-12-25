@@ -45,6 +45,18 @@ L4_thread_id L4_global_id_of(L4_thread_id tid);
 L4_thread_id L4_my_global_id();
 L4_thread_id L4_my_local_id();
 
+/*
+ * All L4 syscall wrappers (here and in the other l4/*.h headers) declare
+ * a "memory" clobber on their asm volatile("svc #0"), even where the
+ * handler merely returns values in registers. A syscall can alter memory
+ * in non-obvious ways: most kernel handlers write the caller's UTCB
+ * (error codes read back via L4_error_code(), message registers for
+ * L4_ipc), and L4_unmap changes the address space mappings. Without the
+ * clobber, optimizing builds (-Os/LTO) can cache memory reads across the
+ * svc and return stale values. Keep the clobber on every wrapper,
+ * including new ones; dropping it requires auditing what the kernel
+ * handler writes.
+ */
 inline unsigned L4_thread_control(L4_thread_id dest,
                                   L4_thread_id space_specifier,
                                   L4_thread_id scheduler, L4_thread_id pager,
