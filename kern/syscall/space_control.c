@@ -59,7 +59,7 @@ void syscall_space_control()
     target_thread->as->utcb_page = utcb_area;
 
     if (!L4_is_nil_fpage(kip_area) && !L4_is_nil_fpage(utcb_area) &&
-        fpage_contains_object(utcb_area, target_thread->utcb, 160) &&
+        fpage_contains_object(utcb_area, target_thread->utcb, L4_UTCB_SIZE) &&
         !L4_is_nil_thread(target_thread->pager))
     {
         write_utcb(target_thread);
