@@ -156,6 +156,15 @@ fi
 
 MKDIST="$REPO_ROOT/tools/mkdist.py"
 
+# Use ccache when available: transparently speeds up rebuilds both
+# locally and in CI. CCACHE_DIR can be set by the caller (CI sets it to
+# a cached directory); otherwise ccache uses its default (~/.ccache).
+CCACHE_FLAGS=""
+if command -v ccache >/dev/null 2>&1; then
+  CCACHE_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_ASM_COMPILER_LAUNCHER=ccache"
+  ccache --zero-stats >/dev/null 2>&1 || true
+fi
+
 if [ "$DO_BUILD" -eq 1 ]; then
   echo "== Configuring (BUILD_DIR=$BUILD_DIR, all suites compiled) =="
   # shellcheck disable=SC2086
@@ -163,9 +172,14 @@ if [ "$DO_BUILD" -eq 1 ]; then
     $CMAKE_GENERATOR \
     -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-    -DBRADYPOS_KERN_SEMIHOSTING=OFF
+    -DBRADYPOS_KERN_SEMIHOSTING=OFF \
+    $CCACHE_FLAGS
   echo "== Building =="
   cmake --build "$BUILD_DIR" -j "$(nproc 2>/dev/null || echo 2)"
+  if command -v ccache >/dev/null 2>&1; then
+    echo "== ccache stats =="
+    ccache --show-stats
+  fi
 fi
 
 if [ ! -f "$BUILD_DIR/dist/manifest.json" ]; then
