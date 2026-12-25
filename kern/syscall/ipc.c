@@ -32,16 +32,34 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
     {
         struct L4_map_item map_item;
         memcpy(&map_item, &from->utcb->mr[from_mr_offset], sizeof map_item);
+        /* Determine whether this is the last typed item in the message.
+         * Each item occupies two MRs; the loop runs while
+         * from_mr_offset < msg_tag.u + msg_tag.t + 1, so the last item
+         * starts at msg_tag.u + msg_tag.t - 1. */
+        const bool is_last_item =
+            (from_mr_offset + 2 >= msg_tag.u + msg_tag.t + 1);
         switch (map_item.type)
         {
         case L4_data_type_map_item:
-            // TODO: Validate mapping and add to address space
-            memcpy(&to->utcb->mr[to_mr_offset], &from->utcb->mr[from_mr_offset],
-                   sizeof(unsigned) * 2);
-            break;
         case L4_data_type_grant_item:
-            // TOOD: Implement
+        {
+            /* Map and grant items are delivered as two MR words.  On this
+             * platform (single address space, no MMU) the address-space
+             * side effects of mapping/granting are not observable, so
+             * delivery of the item words — with the receiver-side C bit
+             * regenerated per L4 X.2 p.51 — is the entire implementable
+             * semantics.  C=1 means "more items follow", C=0 on the last
+             * item. */
+            unsigned words[2];
+            memcpy(words, &from->utcb->mr[from_mr_offset],
+                   sizeof(unsigned) * 2);
+            if (is_last_item)
+                words[0] &= ~1u; /* clear C bit on last item */
+            else
+                words[0] |= 1u; /* set C bit when more items follow */
+            memcpy(&to->utcb->mr[to_mr_offset], words, sizeof(unsigned) * 2);
             break;
+        }
         case L4_data_type_string_item:
         {
             struct L4_simple_string_item item;
