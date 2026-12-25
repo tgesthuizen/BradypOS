@@ -61,7 +61,18 @@ static struct itest_slot slots[ITEST_MAX_THREADS];
 static unsigned char child_stacks[ITEST_MAX_THREADS - 1][ITEST_CHILD_STACK_SIZE]
     __attribute__((aligned(32)));
 
-static char line_buf[192];
+/* Maximum content bytes of one protocol line. Each line is emitted as a
+ * single TERM_WRITE message framed with a leading and a trailing newline,
+ * and pl011's acceptor (usr/pl011/pl011.c, IPC_BUFFER_SIZE) rejects string
+ * items larger than the posted acceptor length, so content + 2 framing
+ * bytes must fit the acceptor: 126 + 2 = 128. Longer logical lines are
+ * wrapped into multiple physical lines by the emitters below; every
+ * physical line is complete and self-describing, so concurrent printers
+ * can only interleave at line boundaries, which the host runner parses
+ * line by line. */
+#define ITEST_LINE_MAX 126u
+
+static char line_buf[ITEST_LINE_MAX + 1];
 
 static bool current_failed;
 static const char *current_detail;
@@ -70,15 +81,13 @@ static const char *current_detail;
 /* Term service output                                                       */
 /* ------------------------------------------------------------------------- */
 
-/* Maximum bytes per TERM_WRITE message: pl011's IPC acceptor buffer size
- * (usr/pl011/pl011.c, IPC_BUFFER_SIZE). Longer writes are chunked; lines
- * that fit in one chunk are emitted as a single IPC and therefore cannot
- * interleave with output from other threads or binaries (pl011 processes
- * one message at a time). Must stay <= pl011's IPC_BUFFER_SIZE -- the
- * kernel rejects larger string items with message_overflow. Sized to the
- * largest line this framework emits (frame buffer below: 199 bytes with
- * newline framing). */
-#define ITEST_TERM_CHUNK 200u
+/* Maximum bytes per TERM_WRITE message: one framed line (ITEST_LINE_MAX
+ * content + 2 newline framing bytes). Must stay <= pl011's IPC_BUFFER_SIZE
+ * -- the kernel rejects larger string items with message_overflow. Longer
+ * writes are chunked; lines that fit in one chunk are emitted as a single
+ * IPC and therefore cannot interleave with output from other threads or
+ * binaries (pl011 processes one message at a time). */
+#define ITEST_TERM_CHUNK (ITEST_LINE_MAX + 2u)
 
 /* Root's well-known thread id -- the same constant usr/pl011 uses for
  * SERV_REGISTER. Using it instead of __utcb.t_pager keeps service
@@ -166,54 +175,64 @@ void itest_print_line(const char *line)
 {
     /* Frame the line with newlines (leading one keeps the line on a line
      * boundary even if a previous writer left a partial line) and emit it
-     * through the term service. The frame buffer is static, like
-     * line_buf: printing happens from one thread at a time per binary --
-     * child threads report to their parent via IPC instead of printing.
-     * The byte stream is identical to the old direct-UART output. */
-    static char frame[200];
+     * through the term service as a single message. Callers bound their
+     * lines to ITEST_LINE_MAX; cap defensively here as well. Printing
+     * happens from one thread at a time per binary -- child threads report
+     * to their parent via IPC instead of printing. The byte stream is
+     * identical to the old direct-UART output. */
+    static char frame[ITEST_LINE_MAX + 2];
     size_t n = strlen(line);
-    if (n > sizeof(frame) - 3)
-        n = sizeof(frame) - 3; /* defensive: callers use line_buf[192] */
+    if (n > ITEST_LINE_MAX)
+        n = ITEST_LINE_MAX;
     frame[0] = '\n';
     memcpy(frame + 1, line, n);
     frame[n + 1] = '\n';
     term_write(frame, n + 2);
 }
 
-static char *append_str(char *p, const char *s)
+/* Bounds-checked line building: all append helpers take the end of the
+ * line buffer and never write past it. Callers write the terminating NUL
+ * at the returned pointer, which is <= end; line_buf has one spare byte
+ * beyond ITEST_LINE_MAX for that NUL. */
+static char *append_str(char *p, const char *end, const char *s)
 {
-    while (*s != '\0')
+    while (*s != '\0' && p < end)
         *p++ = *s++;
     return p;
 }
 
-static char *append_uint(char *p, unsigned v)
+static char *append_char(char *p, const char *end, char c)
+{
+    if (p < end)
+        *p++ = c;
+    return p;
+}
+
+static char *append_uint(char *p, const char *end, unsigned v)
 {
     char tmp[10];
     unsigned n = 0;
     if (v == 0)
-    {
-        *p++ = '0';
-        return p;
-    }
+        return append_char(p, end, '0');
     while (v != 0)
     {
         tmp[n++] = (char)('0' + (v % 10));
         v /= 10;
     }
     while (n != 0)
-        *p++ = tmp[--n];
+        p = append_char(p, end, tmp[--n]);
     return p;
 }
 
-static char *append_hex(char *p, unsigned v)
+static char *append_hex(char *p, const char *end, unsigned v)
 {
-    *p++ = '0';
-    *p++ = 'x';
+    p = append_char(p, end, '0');
+    p = append_char(p, end, 'x');
     for (int shift = 28; shift >= 0; shift -= 4)
     {
         const unsigned digit = (v >> shift) & 0xf;
-        *p++ = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+        p = append_char(p, end,
+                        (char)(digit < 10 ? '0' + digit : 'a' + digit - 10));
     }
     return p;
 }
@@ -222,8 +241,9 @@ static char *append_hex(char *p, unsigned v)
 void itest_print_hex_line(const char *prefix, unsigned value)
 {
     char *p = line_buf;
-    p = append_str(p, prefix);
-    p = append_hex(p, value);
+    const char *const end = line_buf + ITEST_LINE_MAX;
+    p = append_str(p, end, prefix);
+    p = append_hex(p, end, value);
     *p = '\0';
     itest_print_line(line_buf);
 }
@@ -479,22 +499,42 @@ void itest_check(bool condition, const char *detail)
 static void report_case_result(const char *suite, const char *case_name)
 {
     char *p = line_buf;
-    p = append_str(p, "TEST ");
-    p = append_str(p, suite);
-    *p++ = '.';
-    p = append_str(p, case_name);
+    const char *const end = line_buf + ITEST_LINE_MAX;
+    p = append_str(p, end, "TEST ");
+    p = append_str(p, end, suite);
+    p = append_char(p, end, '.');
+    p = append_str(p, end, case_name);
     if (current_failed)
     {
-        p = append_str(p, " FAIL ");
-        p = append_str(p, current_detail != NULL ? current_detail
-                                                 : "check-failed");
+        const char *detail =
+            current_detail != NULL ? current_detail : "check-failed";
+        p = append_str(p, end, " FAIL ");
+        /* Append as much of the detail as fits on the TEST line (the
+         * runner only logs the detail text), then emit the rest as plain
+         * wrapped lines right after. Those match no protocol pattern and
+         * are ignored by the runner, but stay visible in the raw UART
+         * log; the indentation keeps them from being mistaken for
+         * protocol lines. */
+        while (*detail != '\0' && p < end)
+            *p++ = *detail++;
+        *p = '\0';
+        itest_print_line(line_buf);
+        while (*detail != '\0')
+        {
+            char *q = line_buf;
+            q = append_str(q, end, "  ");
+            while (*detail != '\0' && q < end)
+                *q++ = *detail++;
+            *q = '\0';
+            itest_print_line(line_buf);
+        }
     }
     else
     {
-        p = append_str(p, " PASS");
+        p = append_str(p, end, " PASS");
+        *p = '\0';
+        itest_print_line(line_buf);
     }
-    *p = '\0';
-    itest_print_line(line_buf);
 }
 
 void itest_run(const char *suite, const struct itest_case *cases,
@@ -504,32 +544,49 @@ void itest_run(const char *suite, const struct itest_case *cases,
     {
         /* The kernel/root never initialized our UTCB; nothing can work. */
         char *p = line_buf;
-        p = append_str(p, "TEST ");
-        p = append_str(p, suite);
-        p = append_str(p, ".init FAIL utcb-not-initialized");
+        const char *const end = line_buf + ITEST_LINE_MAX;
+        p = append_str(p, end, "TEST ");
+        p = append_str(p, end, suite);
+        p = append_str(p, end, ".init FAIL utcb-not-initialized");
         *p = '\0';
         itest_print_line(line_buf);
         p = line_buf;
-        p = append_str(p, "ITEST-DONE ");
-        p = append_str(p, suite);
-        p = append_str(p, " 0 ");
-        p = append_uint(p, count + 1);
+        p = append_str(p, end, "ITEST-DONE ");
+        p = append_str(p, end, suite);
+        p = append_str(p, end, " 0 ");
+        p = append_uint(p, end, count + 1);
         *p = '\0';
         itest_print_line(line_buf);
         park_forever();
     }
 
-    /* Announce the case list so the host runner knows what to expect. */
-    char *p = line_buf;
-    p = append_str(p, "ITEST-CASES ");
-    p = append_str(p, suite);
-    for (unsigned i = 0; i < count; ++i)
+    /* Announce the case list so the host runner knows what to expect.
+     * Long lists are wrapped into multiple self-describing ITEST-CASES
+     * lines (the runner accumulates repeated announcements for a suite);
+     * case names are never split across lines. */
     {
-        *p++ = ' ';
-        p = append_str(p, cases[i].name);
+        char *p = line_buf;
+        const char *const end = line_buf + ITEST_LINE_MAX;
+        p = append_str(p, end, "ITEST-CASES ");
+        p = append_str(p, end, suite);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            const char *name = cases[i].name;
+            /* Wrap before a name that would no longer fit (space+name). */
+            if ((unsigned)(end - p) < 1 + strlen(name))
+            {
+                *p = '\0';
+                itest_print_line(line_buf);
+                p = line_buf;
+                p = append_str(p, end, "ITEST-CASES ");
+                p = append_str(p, end, suite);
+            }
+            p = append_char(p, end, ' ');
+            p = append_str(p, end, name);
+        }
+        *p = '\0';
+        itest_print_line(line_buf);
     }
-    *p = '\0';
-    itest_print_line(line_buf);
 
     unsigned passed = 0;
     unsigned failed = 0;
@@ -553,9 +610,10 @@ void itest_run(const char *suite, const struct itest_case *cases,
         if (slots[slot].state == SLOT_RUNNING || slots[slot].state == SLOT_DONE)
         {
             char *q = line_buf;
-            q = append_str(q, "TEST ");
-            q = append_str(q, suite);
-            q = append_str(q, ".cleanup FAIL child-thread-leaked");
+            const char *const end = line_buf + ITEST_LINE_MAX;
+            q = append_str(q, end, "TEST ");
+            q = append_str(q, end, suite);
+            q = append_str(q, end, ".cleanup FAIL child-thread-leaked");
             *q = '\0';
             itest_print_line(line_buf);
             ++failed;
@@ -563,13 +621,14 @@ void itest_run(const char *suite, const struct itest_case *cases,
         }
     }
 
-    p = line_buf;
-    p = append_str(p, "ITEST-DONE ");
-    p = append_str(p, suite);
-    *p++ = ' ';
-    p = append_uint(p, passed);
-    *p++ = ' ';
-    p = append_uint(p, failed);
+    char *p = line_buf;
+    const char *const end = line_buf + ITEST_LINE_MAX;
+    p = append_str(p, end, "ITEST-DONE ");
+    p = append_str(p, end, suite);
+    p = append_char(p, end, ' ');
+    p = append_uint(p, end, passed);
+    p = append_char(p, end, ' ');
+    p = append_uint(p, end, failed);
     *p = '\0';
     itest_print_line(line_buf);
 
