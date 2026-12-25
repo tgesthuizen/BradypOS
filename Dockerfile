@@ -1,7 +1,7 @@
 FROM debian:stable
 RUN apt-get update \
     && apt-get -y upgrade \
-    && apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi cmake ninja-build genromfs nodejs npm wget ccache \
+    && apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi cmake ninja-build genromfs nodejs npm wget ccache python3 python3-yaml \
     && apt-get clean
 
 # ccache configuration: compressed cache, 2G max size. The CI workflows
