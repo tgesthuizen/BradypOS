@@ -1,10 +1,11 @@
 /*
- * Host-side test for Bug #3: L4_fpage_remove_rights() is inverted.
+ * Host-side test for L4_fpage_remove_rights().
  *
- * The bug: remove_rights() uses &= rights which KEEPS only those rights
- * and strips everything else — the exact inverse of the intended behavior.
+ * The defect: remove_rights() used &= rights which KEEPS only those
+ * rights and strips everything else — the exact inverse of the
+ * intended behavior.
  *
- * Build: gcc -o /tmp/test_bug3 tests/host/test_bug3_remove_rights.c
+ * Build: gcc -o /tmp/test_remove_rights tests/host/test_remove_rights.c
  * Exit:  0 = bug NOT present (fixed), 1 = bug present (broken)
  */
 
@@ -57,7 +58,7 @@ int main(void)
     int bug_present = 0;
     int fixed_ok = 1;
 
-    printf("Bug #3: L4_fpage_remove_rights() test\n");
+    printf("L4_fpage_remove_rights() test\n");
     printf("=====================================\n\n");
 
     L4_fpage_t rwx = make_fpage(L4_readable | L4_writable | L4_executable);

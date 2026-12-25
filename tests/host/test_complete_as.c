@@ -1,10 +1,10 @@
 /*
- * Host-side test for Bug #4: L4_complete_address_space decodes to 1KB at 0.
+ * Host-side test for L4_complete_address_space.
  *
- * The bug: {.perm=0, .s=1, .b=0} decodes to base=0, size=1<<(1+9)=1024
+ * The defect: {.perm=0, .s=1, .b=0} decodes to base=0, size=1<<(1+9)=1024
  * bytes — a 1KB fpage at address 0, NOT the complete address space.
  *
- * Build: gcc -o /tmp/test_bug4 tests/host/test_bug4_complete_as.c
+ * Build: gcc -o /tmp/test_complete_as tests/host/test_complete_as.c
  * Exit:  0 = bug NOT present (fixed), 1 = bug present (broken)
  */
 
@@ -34,7 +34,7 @@ int main(void)
 {
     int bug_present = 0;
 
-    printf("Bug #4: L4_complete_address_space test\n");
+    printf("L4_complete_address_space test\n");
     printf("=======================================\n\n");
 
     printf("BROKEN definition: {.perm=0, .s=1, .b=0}\n");

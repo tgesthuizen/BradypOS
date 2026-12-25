@@ -1,7 +1,7 @@
 /*
- * Host-side test for Bug #1: Root heap overlaps kernel stack.
+ * Host-side test: root heap must not overlap the kernel stack.
  *
- * The bug: RPI_PICO_SRAM_SIZE was 0x42000 (264 KiB), which includes
+ * The defect: RPI_PICO_SRAM_SIZE was 0x42000 (264 KiB), which includes
  * SCRATCH_X (0x20040000) and SCRATCH_Y (0x20041000). The kernel stack
  * lives at 0x20040000 (kern/start.s kern_stack_base), so root could
  * hand the kernel stack to a userspace program via ROOT_ALLOC_MEM.
@@ -11,8 +11,8 @@
  *
  * This test verifies the constants and the heap bounds logic.
  *
- * Build: gcc -o /tmp/test_bug1 tests/host/test_bug1_heap_overlap.c
- * Exit:  0 = bug NOT present (fixed), 1 = bug present (broken)
+ * Build: gcc -o /tmp/test_heap_overlap tests/host/test_heap_overlap.c
+ * Exit:  0 = overlap NOT present (fixed), 1 = overlap present (broken)
  */
 
 #include <stdio.h>
@@ -35,7 +35,7 @@ int main(void)
 {
     int bug_present = 0;
 
-    printf("Bug #1: Root heap overlaps kernel stack\n");
+    printf("Root heap vs kernel stack overlap\n");
     printf("=========================================\n\n");
 
     printf("Memory map:\n");

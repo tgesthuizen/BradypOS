@@ -1,10 +1,11 @@
 /*
- * Host-side test for Bug #10: UTCB size hardcoded as 160, actual size is 140.
+ * Host-side test: UTCB size consistency.
  *
  * Verifies that:
  * 1. sizeof(L4_utcb_t) == 140 (11 words + mr[16] + br[8])
  * 2. L4_UTCB_SIZE macro correctly computes the size
  * 3. The KIP advertisement in kern/kip.s uses the correct value
+ *    (the kernel previously hardcoded 160 instead of the actual 140)
  *
  * This is a self-contained test (does not include BradypOS headers)
  * because the real headers contain ARM-specific inline asm.

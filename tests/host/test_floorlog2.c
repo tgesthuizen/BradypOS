@@ -1,14 +1,14 @@
 /*
- * Host-side test for Bug #2: floorlog2() returns garbage.
+ * Host-side test for floorlog2().
  *
- * The bug: floorlog2() uses sizeof(value) (4 bytes) instead of the bit
- * width (32), producing floorlog2(512) = 0xFFFFFFEE instead of 9.
+ * The defect: floorlog2() used sizeof(value) (4 bytes) instead of the
+ * bit width (32), producing floorlog2(512) = 0xFFFFFFEE instead of 9.
  *
  * This test is self-contained (copies the function) because the real
  * header has ARM-specific register asm that doesn't compile on x86.
  *
- * Build: gcc -o /tmp/test_bug2 tests/host/test_bug2_floorlog2.c
- * Run:   /tmp/test_bug2
+ * Build: gcc -o /tmp/test_floorlog2 tests/host/test_floorlog2.c
+ * Run:   /tmp/test_floorlog2
  * Exit:  0 = bug NOT present (fixed), 1 = bug present (broken)
  */
 
@@ -30,7 +30,7 @@ int main(void)
 {
     int bug_present = 0;
 
-    printf("Bug #2: floorlog2() test\n");
+    printf("floorlog2() test\n");
     printf("=========================\n\n");
 
     struct
