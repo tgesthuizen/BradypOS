@@ -62,7 +62,7 @@ void nvic_set_pending(unsigned interrupt, bool pends);
             ".cfi_def_cfa_offset 8\n\t"                                        \
             ".cfi_offset 9, -8\n\t"                                            \
             ".cfi_offset 14, -4\n\t"                                           \
-            "ldr r0, =" STR(KERN_STACK_REGION_BASE) "\n\t"                     \
+            "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t"                      \
             "ldr r0, [r0]\n\t"                                                 \
             "mov r9, r0\n\t"                                                   \
             "bl " #func "\n\t"                                                 \
@@ -77,7 +77,7 @@ void nvic_set_pending(unsigned interrupt, bool pends);
     {                                                                          \
         asm("movs r0, r9\n\t"                                                  \
             "push {r0, lr}\n\t"                                                \
-            "ldr r0, =" STR(KERN_STACK_REGION_BASE) "\n\t"                     \
+            "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t"                      \
             "ldr r0, [r0]\n\t"                                                 \
             "mov r9, r0\n\t"                                                   \
             "bl " #func "\n\t"                                                 \

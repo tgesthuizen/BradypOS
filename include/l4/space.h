@@ -12,10 +12,7 @@ inline bool L4_is_nil_fpage(L4_fpage_t fpage) { return fpage.raw == 0; }
  * FIX (bug #2): The original used sizeof(value) which is 4 (bytes) instead
  * of the bit width (32), producing garbage like floorlog2(512)=0xFFFFFFEE
  * instead of 9. Use 31 - __builtin_clz(value) for 32-bit unsigned. */
-inline unsigned floorlog2(unsigned value)
-{
-    return 31 - __builtin_clz(value);
-}
+inline unsigned floorlog2(unsigned value) { return 31 - __builtin_clz(value); }
 
 /* The s field encodes log2(size) - 9 (minimum fpage size is 512 = 2^9).
  * FIX (latent bug): The original missed the - 9, producing fpages 512x

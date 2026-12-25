@@ -46,4 +46,11 @@
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
 
+/* KERN_STACK_REGION_BASE as a string literal, for use inside inline asm
+ * string concatenations (e.g. "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t").
+ * Must be a single identifier at the use site: calling STR() directly
+ * inside an asm() string makes clang-format re-align the whole block
+ * around the macro call's parentheses. */
+#define KERN_STACK_REGION_BASE_STR STR(KERN_STACK_REGION_BASE)
+
 #endif

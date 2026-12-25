@@ -41,7 +41,8 @@ int main(void)
 
     /* Test 1: Struct size is 140 bytes */
     size_t actual_size = sizeof(L4_utcb_t);
-    size_t expected_size = 11 * 4 + 16 * 4 + 8 * 4; /* 11 scalars + mr[16] + br[8] */
+    size_t expected_size =
+        11 * 4 + 16 * 4 + 8 * 4; /* 11 scalars + mr[16] + br[8] */
 
     printf("sizeof(L4_utcb_t) = %zu bytes\n", actual_size);
     printf("Expected: %zu bytes (11*4 + 16*4 + 8*4)\n", expected_size);
@@ -60,7 +61,8 @@ int main(void)
     /* Test 2: L4_UTCB_SIZE macro gives the right value */
     if (L4_UTCB_SIZE != 140)
     {
-        printf("FAIL: L4_UTCB_SIZE = %zu, expected 140\n", (size_t)L4_UTCB_SIZE);
+        printf("FAIL: L4_UTCB_SIZE = %zu, expected 140\n",
+               (size_t)L4_UTCB_SIZE);
         failures++;
     }
     else
@@ -77,14 +79,15 @@ int main(void)
     }
     else
     {
-        printf("PASS: Confirmed bug - hardcoded 160 != actual %zu (off by %zu bytes)\n",
+        printf("PASS: Confirmed bug - hardcoded 160 != actual %zu (off by %zu "
+               "bytes)\n",
                actual_size, old_hardcoded - actual_size);
     }
 
     /* Test 4: KIP advertisement check */
     /* KIP advertises UTCB size in words: (size / 4) */
-    unsigned kip_words_correct = 140 / 4;  /* What it should be */
-    unsigned kip_words_old = 160 / 4;       /* What it was */
+    unsigned kip_words_correct = 140 / 4; /* What it should be */
+    unsigned kip_words_old = 160 / 4;     /* What it was */
 
     printf("\nKIP advertisement:\n");
     printf("  Correct: %u words (140/4)\n", kip_words_correct);
@@ -97,8 +100,10 @@ int main(void)
     }
     else
     {
-        printf("PASS: KIP was advertising %u words instead of %u (off by %u words)\n",
-               kip_words_old, kip_words_correct, kip_words_old - kip_words_correct);
+        printf("PASS: KIP was advertising %u words instead of %u (off by %u "
+               "words)\n",
+               kip_words_old, kip_words_correct,
+               kip_words_old - kip_words_correct);
     }
 
     printf("\n%s\n", failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED");

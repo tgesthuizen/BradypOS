@@ -69,7 +69,7 @@ void __attribute__((weak, alias("unhandled_irq"))) isr_irq31();
  */
 const uintptr_t __vector[] __attribute__((aligned(1 << 8),
                                           section(".data.vector"))) = {
-    (uintptr_t)KERN_STACK_REGION_BASE, (uintptr_t)_start,      (uintptr_t)isr_nmi,
+    KERN_STACK_REGION_BASE,   (uintptr_t)_start,      (uintptr_t)isr_nmi,
     (uintptr_t)isr_hardfault, (uintptr_t)isr_invalid, (uintptr_t)isr_invalid,
     (uintptr_t)isr_invalid,   (uintptr_t)isr_invalid, (uintptr_t)isr_invalid,
     (uintptr_t)isr_invalid,   (uintptr_t)isr_invalid, (uintptr_t)isr_svcall,

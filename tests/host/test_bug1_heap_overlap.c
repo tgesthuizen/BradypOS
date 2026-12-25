@@ -18,14 +18,14 @@
 #include <stdio.h>
 
 /* RP2040 memory map */
-#define SRAM_BASE       0x20000000
-#define MAIN_SRAM_SIZE  0x00040000  /* 256 KiB */
-#define SCRATCH_X_BASE  0x20040000
-#define SCRATCH_X_SIZE  0x00001000  /* 4 KiB */
-#define SCRATCH_Y_BASE  0x20041000
-#define SCRATCH_Y_SIZE  0x00001000  /* 4 KiB */
-#define SRAM_END_BROKEN (SRAM_BASE + 0x00042000)  /* includes scratch */
-#define SRAM_END_FIXED  (SRAM_BASE + MAIN_SRAM_SIZE)
+#define SRAM_BASE 0x20000000
+#define MAIN_SRAM_SIZE 0x00040000 /* 256 KiB */
+#define SCRATCH_X_BASE 0x20040000
+#define SCRATCH_X_SIZE 0x00001000 /* 4 KiB */
+#define SCRATCH_Y_BASE 0x20041000
+#define SCRATCH_Y_SIZE 0x00001000                /* 4 KiB */
+#define SRAM_END_BROKEN (SRAM_BASE + 0x00042000) /* includes scratch */
+#define SRAM_END_FIXED (SRAM_BASE + MAIN_SRAM_SIZE)
 
 /* Kernel stack location (from kern/start.s) */
 #define KERN_STACK_BASE 0x20040000
@@ -39,37 +39,49 @@ int main(void)
     printf("=========================================\n\n");
 
     printf("Memory map:\n");
-    printf("  Main SRAM:  0x%08x - 0x%08x (%u KiB)\n",
-           SRAM_BASE, SRAM_BASE + MAIN_SRAM_SIZE, MAIN_SRAM_SIZE / 1024);
-    printf("  SCRATCH_X:  0x%08x - 0x%08x (%u KiB)\n",
-           SCRATCH_X_BASE, SCRATCH_X_BASE + SCRATCH_X_SIZE, SCRATCH_X_SIZE / 1024);
-    printf("  SCRATCH_Y:  0x%08x - 0x%08x (%u KiB)\n",
-           SCRATCH_Y_BASE, SCRATCH_Y_BASE + SCRATCH_Y_SIZE, SCRATCH_Y_SIZE / 1024);
-    printf("  Kernel stack: 0x%08x - 0x%08x (in SCRATCH_X!)\n",
-           KERN_STACK_BASE, KERN_STACK_BASE + KERN_STACK_SIZE);
+    printf("  Main SRAM:  0x%08x - 0x%08x (%u KiB)\n", SRAM_BASE,
+           SRAM_BASE + MAIN_SRAM_SIZE, MAIN_SRAM_SIZE / 1024);
+    printf("  SCRATCH_X:  0x%08x - 0x%08x (%u KiB)\n", SCRATCH_X_BASE,
+           SCRATCH_X_BASE + SCRATCH_X_SIZE, SCRATCH_X_SIZE / 1024);
+    printf("  SCRATCH_Y:  0x%08x - 0x%08x (%u KiB)\n", SCRATCH_Y_BASE,
+           SCRATCH_Y_BASE + SCRATCH_Y_SIZE, SCRATCH_Y_SIZE / 1024);
+    printf("  Kernel stack: 0x%08x - 0x%08x (in SCRATCH_X!)\n", KERN_STACK_BASE,
+           KERN_STACK_BASE + KERN_STACK_SIZE);
 
-    printf("\nBROKEN: heap extends to 0x%08x (includes scratch banks)\n", SRAM_END_BROKEN);
-    if (KERN_STACK_BASE < SRAM_END_BROKEN && KERN_STACK_BASE >= SRAM_BASE) {
-        printf("  [FAIL] Kernel stack (0x%08x) is INSIDE the heap range [0x%08x, 0x%08x)\n",
+    printf("\nBROKEN: heap extends to 0x%08x (includes scratch banks)\n",
+           SRAM_END_BROKEN);
+    if (KERN_STACK_BASE < SRAM_END_BROKEN && KERN_STACK_BASE >= SRAM_BASE)
+    {
+        printf("  [FAIL] Kernel stack (0x%08x) is INSIDE the heap range "
+               "[0x%08x, 0x%08x)\n",
                KERN_STACK_BASE, SRAM_BASE, SRAM_END_BROKEN);
-        printf("  Root could hand the kernel stack to userspace via ROOT_ALLOC_MEM!\n");
+        printf("  Root could hand the kernel stack to userspace via "
+               "ROOT_ALLOC_MEM!\n");
         bug_present = 1;
     }
 
-    printf("\nFIXED: heap extends to 0x%08x (main SRAM only)\n", SRAM_END_FIXED);
-    if (KERN_STACK_BASE >= SRAM_END_FIXED) {
-        printf("  [PASS] Kernel stack (0x%08x) is OUTSIDE the heap range [0x%08x, 0x%08x)\n",
+    printf("\nFIXED: heap extends to 0x%08x (main SRAM only)\n",
+           SRAM_END_FIXED);
+    if (KERN_STACK_BASE >= SRAM_END_FIXED)
+    {
+        printf("  [PASS] Kernel stack (0x%08x) is OUTSIDE the heap range "
+               "[0x%08x, 0x%08x)\n",
                KERN_STACK_BASE, SRAM_BASE, SRAM_END_FIXED);
-    } else {
+    }
+    else
+    {
         printf("  [FAIL] Kernel stack is still inside the heap!\n");
         bug_present = 1;
     }
 
     printf("\n=========================================\n");
-    if (bug_present) {
+    if (bug_present)
+    {
         printf("BUG PRESENT: kernel stack is within root's heap range\n");
         printf("Fix: RPI_PICO_SRAM_SIZE changed from 0x42000 to 0x40000\n");
-    } else {
+    }
+    else
+    {
         printf("BUG NOT PRESENT: kernel stack is outside the heap\n");
     }
 

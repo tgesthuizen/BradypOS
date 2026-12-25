@@ -17,8 +17,9 @@
 static void nvic_set_priority(unsigned interrupt, unsigned prio)
 {
     const unsigned register_idx = interrupt / 4;
-    const unsigned byte_lane = (interrupt & 3) << 3; /* byte offset in register */
-    const unsigned prio_shift = byte_lane + 6;       /* top 2 bits of the byte */
+    const unsigned byte_lane = (interrupt & 3)
+                               << 3;           /* byte offset in register */
+    const unsigned prio_shift = byte_lane + 6; /* top 2 bits of the byte */
     const unsigned register_mask = ~(0xFFu << byte_lane);
     volatile unsigned *const target_register =
         &((volatile unsigned *)NVIC_IPRn)[register_idx];

@@ -33,37 +33,48 @@ int main(void)
     printf("Bug #2: floorlog2() test\n");
     printf("=========================\n\n");
 
-    struct { unsigned input; unsigned expected; } cases[] = {
-        {1, 0}, {2, 1}, {4, 2}, {512, 9}, {1024, 10}, {4096, 12},
-        {65536, 16}, {1u << 31, 31},
+    struct
+    {
+        unsigned input;
+        unsigned expected;
+    } cases[] = {
+        {1, 0},     {2, 1},     {4, 2},      {512, 9},
+        {1024, 10}, {4096, 12}, {65536, 16}, {1u << 31, 31},
     };
 
     printf("Testing BROKEN implementation (current code):\n");
-    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
         unsigned result = floorlog2_broken(cases[i].input);
         unsigned expected = cases[i].expected;
         const char *status = (result == expected) ? "PASS" : "FAIL";
-        if (result != expected) bug_present = 1;
-        printf("  [%s] floorlog2(%u) = %u (0x%x), expected %u\n",
-               status, cases[i].input, result, result, expected);
+        if (result != expected)
+            bug_present = 1;
+        printf("  [%s] floorlog2(%u) = %u (0x%x), expected %u\n", status,
+               cases[i].input, result, result, expected);
     }
 
     printf("\nTesting FIXED implementation:\n");
     int fixed_ok = 1;
-    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
         unsigned result = floorlog2_fixed(cases[i].input);
         unsigned expected = cases[i].expected;
         const char *status = (result == expected) ? "PASS" : "FAIL";
-        if (result != expected) fixed_ok = 0;
-        printf("  [%s] floorlog2(%u) = %u, expected %u\n",
-               status, cases[i].input, result, expected);
+        if (result != expected)
+            fixed_ok = 0;
+        printf("  [%s] floorlog2(%u) = %u, expected %u\n", status,
+               cases[i].input, result, expected);
     }
 
     printf("\n=========================\n");
-    if (bug_present) {
+    if (bug_present)
+    {
         printf("BUG PRESENT: floorlog2() returns garbage values\n");
         printf("Root cause: sizeof(value) is 4 (bytes), not 32 (bits)\n");
-    } else {
+    }
+    else
+    {
         printf("BUG NOT PRESENT: floorlog2() works correctly\n");
     }
     printf("Fixed implementation: %s\n", fixed_ok ? "OK" : "ALSO BROKEN");
