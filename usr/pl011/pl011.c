@@ -517,6 +517,11 @@ static void pl011_handle_read(L4_msg_tag_t tag, L4_thread_id from)
         return;
     }
 
+    /* Clamp the client-requested length to the buffer size: req_len comes
+     * from the client's message and must not overflow ipc_buffer. */
+    if (req_len > IPC_BUFFER_SIZE)
+        req_len = IPC_BUFFER_SIZE;
+
     /* Perform the non-blocking read (copies into ipc_buffer) */
     const unsigned copied = pl011_handle_read_impl(&ipc_buffer, req_len);
 
