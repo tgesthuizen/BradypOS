@@ -116,7 +116,7 @@ __attribute__((naked)) void isr_hardfault()
         ".cfi_offset 9, -8\n\t"
         ".cfi_offset 14, -4\n\t"
 #endif
-        "ldr r0, =0x20040000\n\t"
+        "ldr r0, =" STR(KERN_STACK_REGION_BASE) "\n\t"
         "ldr r0, [r0]\n\t"
         "movs r9, r0\n\t"
         "movs r0, r1\n\t"

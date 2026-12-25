@@ -1,6 +1,7 @@
 #ifndef BRADYPOS_KERN_NVIC_H
 #define BRADYPOS_KERN_NVIC_H
 
+#include <kern/hardware.h>
 #include <stdbool.h>
 
 enum exception_nums
@@ -33,7 +34,9 @@ void nvic_set_enabled(unsigned interrupt, bool enabled);
 bool nvic_is_pending(unsigned interrupt);
 void nvic_set_pending(unsigned interrupt, bool pends);
 
-// TODO: Get GCC to accept referencing kern_stack_base here
+// Save/restore r9 (GOT base) via the slot at KERN_STACK_REGION_BASE.
+// _start stores the kernel GOT base at [KERN_STACK_REGION_BASE]; ISRs
+// restore it from there before calling C code and save it back after.
 #ifndef NDEBUG
 #define DECLARE_ISR(isr, func)                                                 \
     __attribute__((naked)) void isr()                                          \
@@ -43,7 +46,7 @@ void nvic_set_pending(unsigned interrupt, bool pends);
             ".cfi_def_cfa_offset 8\n\t"                                        \
             ".cfi_offset 9, -8\n\t"                                            \
             ".cfi_offset 14, -4\n\t"                                           \
-            "ldr r0, =0x20040000\n\t"                                          \
+            "ldr r0, =" STR(KERN_STACK_REGION_BASE) "\n\t"                     \
             "ldr r0, [r0]\n\t"                                                 \
             "mov r9, r0\n\t"                                                   \
             "bl " #func "\n\t"                                                 \
@@ -58,7 +61,7 @@ void nvic_set_pending(unsigned interrupt, bool pends);
     {                                                                          \
         asm("movs r0, r9\n\t"                                                  \
             "push {r0, lr}\n\t"                                                \
-            "ldr r0, =0x20040000\n\t"                                          \
+            "ldr r0, =" STR(KERN_STACK_REGION_BASE) "\n\t"                     \
             "ldr r0, [r0]\n\t"                                                 \
             "mov r9, r0\n\t"                                                   \
             "bl " #func "\n\t"                                                 \

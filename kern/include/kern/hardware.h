@@ -29,4 +29,21 @@
 #define SIO_GPIO_OUT_SET 0x014
 #define SIO_GPIO_OUT_XOR 0x01c
 
+/* Kernel stack region: SCRATCH_X RAM on RP2040 (0x20040000-0x20041000).
+ * KERN_STACK_REGION_BASE is used as:
+ * - The initial MSP value in the vector table
+ * - The r9 (GOT base) save slot: _start stores r9 at [KERN_STACK_REGION_BASE],
+ *   ISRs and context switches restore r9 from [KERN_STACK_REGION_BASE]
+ * - The bottom of the kernel stack region (MSP starts at
+ *   KERN_STACK_REGION_BASE + KERN_STACK_REGION_SIZE and grows down)
+ *
+ * This must match the SCRATCH_X ORIGIN in boot/bootloader.ld and the
+ * .set directives in kern/start.s. */
+#define KERN_STACK_REGION_BASE 0x20040000
+#define KERN_STACK_REGION_SIZE 0x200
+
+/* Stringification helpers for using C macros in inline asm */
+#define STR_HELPER(x) #x
+#define STR(x) STR_HELPER(x)
+
 #endif
