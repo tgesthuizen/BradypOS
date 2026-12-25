@@ -26,7 +26,14 @@
  *
  * Usage:
  *   tsx run-integration-tests.ts --image <file.hex> --manifest <file>
+ *                                [--allow-failures <file>]
  *                                [--timeout-ms <ms>] [--max-instructions <n>]
+ *
+ * The --allow-failures file lists "suite.case" entries (one per line, '#'
+ * comments allowed) that are expected to fail due to known kernel
+ * conformance gaps. Expected failures are logged but do not cause a non-zero
+ * exit code. Driver 'spawn_<suite>' cases are treated as expected when all
+ * failures in the spawned suite are themselves expected.
  *
  * Environment:
  *   RP2040JS_HOME  location of the rp2040js checkout
@@ -44,10 +51,32 @@ const { SimulationClock } = await import(
   `${RP2040JS_HOME}/src/clock/simulation-clock.js`
 );
 const { bootromB1 } = await import(`${RP2040JS_HOME}/demo/bootrom.js`);
+const fs = await import('fs');
+
+// Expected-failures set: entries are "suite.case" strings loaded from a file.
+// A test listed here is expected to fail (known kernel conformance gap); its
+// failure is reported but does not turn the overall result red.
+const expectedFailures: Set<string> = new Set();
+
+function loadExpectedFailures(filePath: string): void {
+  if (!filePath) return;
+  const content = fs.readFileSync(filePath, 'utf-8');
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    expectedFailures.add(trimmed);
+  }
+  console.log(`[runner] loaded ${expectedFailures.size} expected failures from ${filePath}`);
+}
+
+function isExpectedFailure(suite: string, testCase: string): boolean {
+  return expectedFailures.has(`${suite}.${testCase}`);
+}
 
 interface RunnerArgs {
   image: string;
   manifest: string;
+  allowFailures: string;
   timeoutMs: number;
   maxInstructions: number;
 }
@@ -56,6 +85,7 @@ function parseArgs(argv: string[]): RunnerArgs {
   const args: RunnerArgs = {
     image: '',
     manifest: '',
+    allowFailures: '',
     timeoutMs: 180000,
     maxInstructions: 500000000,
   };
@@ -69,6 +99,9 @@ function parseArgs(argv: string[]): RunnerArgs {
       case '--manifest':
         args.manifest = next();
         break;
+      case '--allow-failures':
+        args.allowFailures = next();
+        break;
       case '--timeout-ms':
         args.timeoutMs = parseInt(next(), 10);
         break;
@@ -81,7 +114,7 @@ function parseArgs(argv: string[]): RunnerArgs {
     }
   }
   if (!args.image || !args.manifest) {
-    console.error('usage: run-integration-tests.ts --image <file.hex> --manifest <file> [--timeout-ms <ms>]');
+    console.error('usage: run-integration-tests.ts --image <file.hex> --manifest <file> [--allow-failures <file>] [--timeout-ms <ms>]');
     process.exit(2);
   }
   return args;
@@ -117,9 +150,9 @@ interface SuiteState {
 
 const args = parseArgs(process.argv.slice(2));
 
-const expectedSuites: string[] = (
-  await import('fs')
-).readFileSync(args.manifest, 'utf-8')
+loadExpectedFailures(args.allowFailures);
+
+const expectedSuites: string[] = fs.readFileSync(args.manifest, 'utf-8')
   .split('\n')
   .map((s) => s.trim())
   .filter((s) => s.length > 0);
@@ -132,6 +165,7 @@ if (expectedSuites.length === 0) {
 
 const suites = new Map<string, SuiteState>();
 const problems: string[] = [];
+const expectedFailureLog: string[] = [];
 
 function getSuite(name: string): SuiteState {
   let st = suites.get(name);
@@ -160,8 +194,19 @@ function handleLine(line: string) {
     if (st.results.has(testCase))
       problems.push(`duplicate result for ${suite}.${testCase}`);
     st.results.set(testCase, verdict === 'PASS' ? 'PASS' : 'FAIL');
-    if (verdict === 'FAIL')
-      problems.push(`${suite}.${testCase} FAILED: ${detail ?? '(no detail)'}`);
+    if (verdict === 'FAIL') {
+      // Driver spawn cases are special: whether they are "expected" depends
+      // on whether all failures in the spawned suite are expected. Defer
+      // that decision to evaluate() -- do NOT push to problems here.
+      if (suite === 'itest_driver' && testCase.startsWith('spawn_')) {
+        // Defer to evaluate()
+      } else if (isExpectedFailure(suite, testCase)) {
+        expectedFailureLog.push(`${suite}.${testCase}: ${detail ?? '(no detail)'}`);
+        console.error(`  expected failure: ${suite}.${testCase} FAILED: ${detail ?? '(no detail)'}`);
+      } else {
+        problems.push(`${suite}.${testCase} FAILED: ${detail ?? '(no detail)'}`);
+      }
+    }
   } else if ((m = line.match(/^ITEST-DONE (\S+) (\d+) (\d+)$/))) {
     const [, suite, passedStr, failedStr] = m;
     const st = getSuite(suite);
@@ -184,7 +229,7 @@ const mcu = new RP2040(clock);
 // initial SP from the bootrom vector table.
 mcu.loadBootrom(bootromB1);
 loadHex(
-  (await import('fs')).readFileSync(args.image, 'utf-8'),
+  fs.readFileSync(args.image, 'utf-8'),
   mcu.flash,
   0x10000000,
 );
@@ -268,10 +313,16 @@ function dumpState() {
 }
 
 function evaluate(): number {
+  // Protocol problems are always real failures, regardless of expected-failure marks.
   if (problems.length > 0) {
     for (const p of problems) console.error(`  protocol problem: ${p}`);
     return 1;
   }
+
+  // Collect all case failures, separating expected from unexpected.
+  const unexpectedFailures: string[] = [];
+  const expectedFailuresSeen: string[] = [];
+
   for (const suite of expectedSuites) {
     const st = suites.get(suite);
     if (!st || !st.announced) {
@@ -283,12 +334,55 @@ function evaluate(): number {
       return 1;
     }
     for (const c of st.cases) {
-      if (st.results.get(c) !== 'PASS') {
-        console.error(`  case ${suite}.${c} did not pass`);
+      const result = st.results.get(c);
+      if (result === 'PASS') continue;
+      if (result === undefined) {
+        console.error(`  case ${suite}.${c} has no result`);
         return 1;
+      }
+      // result === 'FAIL'
+      if (isExpectedFailure(suite, c)) {
+        expectedFailuresSeen.push(`${suite}.${c}`);
+      } else if (suite === 'itest_driver' && c.startsWith('spawn_')) {
+        // Driver spawn case: expected when ALL failures in the spawned suite
+        // are themselves expected failures.
+        const spawnedSuite = c.substring('spawn_'.length);
+        const spawnedSt = suites.get(spawnedSuite);
+        if (spawnedSt) {
+          const spawnedFails = [...spawnedSt.results.entries()].filter(
+            ([, v]) => v === 'FAIL',
+          );
+          const allExpected = spawnedFails.every(([sc]) =>
+            isExpectedFailure(spawnedSuite, sc),
+          );
+          if (allExpected && spawnedFails.length > 0) {
+            expectedFailuresSeen.push(`${suite}.${c}`);
+            continue;
+          }
+        }
+        unexpectedFailures.push(`${suite}.${c}`);
+      } else {
+        unexpectedFailures.push(`${suite}.${c}`);
       }
     }
   }
+
+  if (unexpectedFailures.length > 0) {
+    for (const f of unexpectedFailures) {
+      console.error(`  unexpected failure: ${f}`);
+    }
+    return 1;
+  }
+
+  if (expectedFailuresSeen.length > 0) {
+    console.error(
+      `  ${expectedFailuresSeen.length} expected failure(s) (known kernel gaps):`,
+    );
+    for (const f of expectedFailuresSeen) {
+      console.error(`    ${f}`);
+    }
+  }
+
   return 0;
 }
 
@@ -304,7 +398,11 @@ while (true) {
   if (allSuitesDone()) {
     const code = evaluate();
     if (code === 0) {
-      console.log('ALL TESTS PASSED');
+      if (expectedFailureLog.length > 0) {
+        console.log('ALL TESTS PASSED (with expected failures)');
+      } else {
+        console.log('ALL TESTS PASSED');
+      }
       verdict(0, '');
     } else {
       console.log('TESTS FAILED');

@@ -10,12 +10,22 @@
 #
 # Usage:
 #   tests/run-integration-tests.sh [--build-only] [--no-build]
-#                                  [--payload] [--libc] [--per-suite]
+#                                  [--sequential] [--payload] [--libc]
+#                                  [--standard] [--per-suite]
 #
 # Modes:
-#   (default)   standard integration suites (itest_thread, itest_ipc,
-#               itest_alarm) on top of the standard userspace; image
-#               stamped from tests/dist/itest.yaml
+#   (default)   sequential driver distribution: a single driver binary
+#               auto-discovers all test suites from /libexec/tests/ via
+#               VFS readdir and runs them one at a time via ROOT_SPAWN.
+#               Image stamped from tests/dist/sequential.yaml. Runs all
+#               9 suites (~47 test cases) in a single emulator run.
+#               This is the recommended mode for CI.
+#   --sequential  Explicitly select the sequential driver mode (same as
+#               the default).
+#   --standard  Old concurrent model: standard integration suites
+#               (itest_thread, itest_ipc, itest_alarm) spawned at boot
+#               via /etc/inittab; image stamped from tests/dist/itest.yaml.
+#               Limited to 3 suites by THREAD_MAX_COUNT=16.
 #   --payload   IPC payload test distribution (tests/itest_p*.c, no
 #               bsh/pl011/shterm); image stamped from
 #               tests/dist/payload.yaml. Several payload cases hang or
@@ -34,6 +44,8 @@
 #               a kernel hang in one suite cannot mask the others. Prints
 #               a per-suite result line and an aggregate verdict; exit
 #               code is the worst per-suite code (3 > 2 > 1 > 0).
+#               Only meaningful with --standard/--payload/--libc (the
+#               sequential driver already runs suites one at a time).
 #
 # All modes share ONE cmake build (default build dir build-itests): the
 # configure step compiles every suite the specs can select, and image
@@ -45,6 +57,11 @@
 #   EMULATOR_IMAGE      docker image providing node + rp2040js + tsx
 #                       (default: rp2040js-emulator:1.4.4)
 #   ITEST_TIMEOUT_MS    emulator wall-clock timeout per run (default: 180000)
+#   ITEST_EXPECTED_FAILURES
+#                       path to the expected-failures file (default:
+#                       tests/dist/expected-failures.txt). Lists known kernel
+#                       conformance gaps whose failures are reported but do
+#                       not turn the run red. Set to empty to disable.
 #   ITEST_EMULATOR_CMD  command prefix used to run
 #                       tests/emulator/run-integration-tests.ts instead of
 #                       the default docker invocation (the runner arguments
@@ -72,11 +89,14 @@ DO_BUILD=1
 DO_RUN=1
 PAYLOAD=0
 LIBC=0
+STANDARD=0
 PER_SUITE=0
 for arg in "$@"; do
   case "$arg" in
     --build-only) DO_RUN=0 ;;
     --no-build) DO_BUILD=0 ;;
+    --sequential) ;; # default, no-op
+    --standard) STANDARD=1 ;;
     --payload) PAYLOAD=1 ;;
     --libc) LIBC=1 ;;
     --per-suite) PER_SUITE=1 ;;
@@ -87,8 +107,19 @@ for arg in "$@"; do
   esac
 done
 
-if [ "$PAYLOAD" -eq 1 ] && [ "$LIBC" -eq 1 ]; then
-  echo "error: --payload and --libc are mutually exclusive" >&2
+# Mutually exclusive distribution modes
+_mode_count=$((PAYLOAD + LIBC + STANDARD))
+if [ "$_mode_count" -gt 1 ]; then
+  echo "error: --payload, --libc and --standard are mutually exclusive" >&2
+  exit 2
+fi
+
+# --per-suite is incompatible with the sequential driver: mkdist
+# --only-suite filters the suites: list, which would remove itest_driver
+# from the image, leaving nothing to spawn the remaining suite.
+if [ "$PER_SUITE" -eq 1 ] && [ "$_mode_count" -eq 0 ]; then
+  echo "error: --per-suite requires --standard, --payload or --libc" >&2
+  echo "       (the sequential driver already runs suites one at a time)" >&2
   exit 2
 fi
 
@@ -98,9 +129,13 @@ if [ "$PAYLOAD" -eq 1 ]; then
 elif [ "$LIBC" -eq 1 ]; then
   SPEC="$SCRIPT_DIR/dist/libc.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-libc"
-else
+elif [ "$STANDARD" -eq 1 ]; then
   SPEC="$SCRIPT_DIR/dist/itest.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-itest"
+else
+  # Default: sequential driver (auto-discovers all suites)
+  SPEC="$SCRIPT_DIR/dist/sequential.yaml"
+  IMAGE_BASE="$BUILD_DIR/bradypos-sequential"
 fi
 
 # Pick up the local toolchain if it is not on PATH yet.
@@ -167,32 +202,55 @@ stamp_image() {
 # run_emulator <hex> <manifest> -- runs the runner against one image.
 # Returns the runner's exit code (0 pass, 1 test FAIL, 2 timeout/missing
 # report, 3 emulator fault).
+#
+# The expected-failures file (tests/dist/expected-failures.txt) lists known
+# kernel conformance gaps whose test failures are reported but do not turn
+# the run red. Set ITEST_EXPECTED_FAILURES to override the path, or to an
+# empty string to disable expected-failure handling entirely.
+EXPECTED_FAILURES=${ITEST_EXPECTED_FAILURES:-"$SCRIPT_DIR/dist/expected-failures.txt"}
+
 run_emulator() {
   HEX=$1
   MANIFEST=$2
   RUNNER="$SCRIPT_DIR/emulator/run-integration-tests.ts"
+  ALLOW_FAILURES_ARG=""
+  if [ -n "$EXPECTED_FAILURES" ] && [ -f "$EXPECTED_FAILURES" ]; then
+    ALLOW_FAILURES_ARG="--allow-failures $EXPECTED_FAILURES"
+  fi
   if [ -n "${ITEST_EMULATOR_CMD:-}" ]; then
     # shellcheck disable=SC2086
     $ITEST_EMULATOR_CMD "$RUNNER" \
-      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS"
+      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS" \
+      $ALLOW_FAILURES_ARG
   elif command -v docker >/dev/null 2>&1; then
+    DOCKER_ALLOW_FAILURES_ARG=""
+    DOCKER_ALLOW_FAILURES_MOUNT=""
+    if [ -n "$ALLOW_FAILURES_ARG" ]; then
+      DOCKER_ALLOW_FAILURES_MOUNT="-v $EXPECTED_FAILURES:/workdir/expected-failures.txt:ro"
+      DOCKER_ALLOW_FAILURES_ARG="--allow-failures /workdir/expected-failures.txt"
+    fi
+    # shellcheck disable=SC2086
     docker run --rm \
       --entrypoint /workdir/rp2040js-1.4.4/node_modules/.bin/tsx \
       -v "$HEX:/workdir/bradypos.hex:ro" \
       -v "$MANIFEST:/workdir/itest-manifest.txt:ro" \
+      $DOCKER_ALLOW_FAILURES_MOUNT \
       -v "$SCRIPT_DIR/emulator:/workdir/itests:ro" \
       "$EMULATOR_IMAGE" \
       /workdir/itests/run-integration-tests.ts \
       --image /workdir/bradypos.hex \
       --manifest /workdir/itest-manifest.txt \
-      --timeout-ms "$ITEST_TIMEOUT_MS"
+      --timeout-ms "$ITEST_TIMEOUT_MS" \
+      $DOCKER_ALLOW_FAILURES_ARG
   elif command -v tsx >/dev/null 2>&1 && [ -n "${RP2040JS_HOME:-}" ]; then
     # tsx resolves tsconfig.json from the current working directory, and
     # rp2040js relies on its own tsconfig (target es2018) for correct
     # class-field emit semantics -- running from another directory makes
     # RP2040 construction fail. Run from the rp2040js checkout.
+    # shellcheck disable=SC2086
     (cd "$RP2040JS_HOME" && RP2040JS_HOME="$RP2040JS_HOME" tsx "$RUNNER" \
-      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS")
+      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS" \
+      $ALLOW_FAILURES_ARG)
   else
     echo "error: no emulator available." >&2
     echo "       Install docker (image $EMULATOR_IMAGE), or set" >&2

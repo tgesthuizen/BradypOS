@@ -11,9 +11,13 @@
 # are always compiled (tests/CMakeLists.txt);
 # tests/run-integration-tests.sh --payload stamps this image from the
 # same single build as the standard suites.
+#
+# Test suites live in /libexec/tests/ (not /bin). The inittab entries
+# reference them as /libexec/tests/<name>, which root's ROOT_SPAWN
+# resolves via arbitrary-depth path traversal.
 base: ../../dist/default.yaml
 components:
-  bin:
+  libexec/tests:
     - itest_payctl
     - itest_pshint
     - itest_pgrant

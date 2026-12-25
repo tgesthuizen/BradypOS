@@ -628,21 +628,24 @@ static const char *case_dirent_list_etc(void)
 
 static const char *case_dirent_list_root_types(void)
 {
-    /* Root of the libc.yaml image: . .. etc sbin bin. */
+    /* Root directory entries vary by distribution image (libc.yaml has
+     * etc/sbin/bin; the sequential image adds libexec/).  Verify that
+     * the entries every image must have are present, and that the
+     * d_type mapping is correct for ALL entries actually found. */
     static const char *const expected[] = {".", "..", "etc", "sbin", "bin"};
     DIR *const d = opendir("/");
     if (d == NULL)
         return "opendir(/) failed";
-    static char names[8][MAXNAMLEN + 1];
-    static unsigned char types[8];
+    static char names[16][MAXNAMLEN + 1];
+    static unsigned char types[16];
     unsigned n = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL)
     {
-        if (n >= 8)
+        if (n >= 16)
         {
             closedir(d);
-            return "more than 8 entries in /";
+            return "more than 16 entries in /";
         }
         if (de->d_reclen !=
             offsetof(struct dirent, d_name) + strlen(de->d_name) + 1)
@@ -655,12 +658,7 @@ static const char *case_dirent_list_root_types(void)
         types[n] = de->d_type;
         ++n;
     }
-    if (n != 5)
-    {
-        closedir(d);
-        return "wrong entry count in /";
-    }
-    for (unsigned i = 0; i < 5; ++i)
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
     {
         if (!name_in(names, n, expected[i]))
         {
@@ -1042,7 +1040,10 @@ int main(void)
     }
     printf("ITEST-DONE " SUITE " %u %u\n", passed, failed);
 
-    /* Returning from main runs the crt0 exit path (_exit deletes our
-     * thread), the same clean-shutdown pattern romfs_server uses. */
-    return 0;
+    /* Returning from main runs the crt0 exit path: exit(ret) -> _exit()
+     * sends ROOT_EXIT_NOTIFY with this code to the pager (root), which
+     * forwards it to the spawn requester (the sequential test driver).
+     * The exit code MUST reflect test failures -- a sequential driver
+     * relies on it to detect red suites. */
+    return failed > 0 ? 1 : 0;
 }

@@ -10,6 +10,10 @@
 # bin and init lists REPLACE the inherited lists (see the inheritance
 # semantics in tools/mkdist.py).
 #
+# Test suites live in /libexec/tests/ (not /bin). The inittab entry
+# references the suite as /libexec/tests/itest_libc, which root's
+# ROOT_SPAWN resolves via arbitrary-depth path traversal.
+#
 # NOTE: the memory-allocation cases currently FAIL by design: malloc maps
 # memory with root's ROOT_ALLOC_MEM grant-item reply, which the kernel's
 # copy_payload does not deliver yet (known kernel conformance gap, see
@@ -20,6 +24,7 @@ base: ../../dist/default.yaml
 components:
   bin:
     - pl011
+  libexec/tests:
     - itest_libc
 init:
   - pl011
