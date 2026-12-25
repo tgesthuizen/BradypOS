@@ -7,16 +7,24 @@
 #define NVIC_ICPR 0xE000E280
 #define NVIC_IPRn 0xE000E400
 
+/* Set the priority for an external interrupt.
+ * FIX (bug #6): The original used (interrupt & 3) << 4 for the byte lane
+ * (16-bit lanes instead of 8-bit bytes) and a 9-bit mask. Callers also
+ * pre-shifted the priority (<< 30) which was then shifted AGAIN inside
+ * this function — double shifting. Now callers pass unshifted priorities
+ * (0-3) and this function computes the correct bit position:
+ * byte_lane = (interrupt & 3) * 8, priority in top 2 bits of the byte. */
 static void nvic_set_priority(unsigned interrupt, unsigned prio)
 {
     const unsigned register_idx = interrupt / 4;
-    const unsigned register_slot = (interrupt & 3) << 4;
-    const unsigned register_mask = ~(((1 << 9) - 1) << register_slot);
+    const unsigned byte_lane = (interrupt & 3) << 3; /* byte offset in register */
+    const unsigned prio_shift = byte_lane + 6;       /* top 2 bits of the byte */
+    const unsigned register_mask = ~(0xFFu << byte_lane);
     volatile unsigned *const target_register =
         &((volatile unsigned *)NVIC_IPRn)[register_idx];
     unsigned value = *target_register;
     value &= register_mask;
-    value |= prio << register_slot;
+    value |= (prio & 0x3u) << prio_shift;
     *target_register = value;
 }
 
@@ -30,10 +38,11 @@ enum
 
 void interrupts_init()
 {
-    // BUG: Setting NVIC priorities makes the system hardfault when interrupts
-    // are enabled.
+    // FIX (bug #6): Pass unshifted priority — nvic_set_priority now handles
+    // the bit positioning internally. The original pre-shifted (<< 30) which
+    // was then shifted again inside nvic_set_priority, causing hardfaults.
     for (int i = 0; i < 32; ++i)
-        nvic_set_priority(i, DEFAULT_IRQ_PRIORITY << 30);
+        nvic_set_priority(i, DEFAULT_IRQ_PRIORITY);
     // Disable all IRQs
     *(volatile unsigned *)NVIC_ICER = ~0;
     *(volatile unsigned *)(PPB_BASE + SHPR2_OFFSET) = (SVCALL_PRIORITY << 30);

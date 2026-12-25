@@ -3,6 +3,9 @@
 
 	.global kern_stack_base, kern_stack_size
 	.hidden kern_stack_base, kern_stack_size
+	/* These values must match KERN_STACK_REGION_BASE and
+	 * KERN_STACK_REGION_SIZE in kern/include/kern/hardware.h
+	 * and the SCRATCH_X ORIGIN in boot/bootloader.ld */
 	.set kern_stack_base, 0x20040000
 	.set kern_stack_size, 0x200
 

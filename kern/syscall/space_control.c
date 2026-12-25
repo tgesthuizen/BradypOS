@@ -52,14 +52,17 @@ void syscall_space_control()
     {
         // The error here really is that the address space was already
         // initialized
+        // FIX (bug #5): Added missing return — the original fell through,
+        // overwrote utcb_page, and returned success (r0=1) despite the error.
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;
+        return;
     }
 
     target_thread->as->utcb_page = utcb_area;
 
     if (!L4_is_nil_fpage(kip_area) && !L4_is_nil_fpage(utcb_area) &&
-        fpage_contains_object(utcb_area, target_thread->utcb, 160) &&
+        fpage_contains_object(utcb_area, target_thread->utcb, L4_UTCB_SIZE) &&
         !L4_is_nil_thread(target_thread->pager))
     {
         write_utcb(target_thread);
