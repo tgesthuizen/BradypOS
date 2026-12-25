@@ -40,12 +40,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          # Same cache key as the main build workflow: all CI jobs share
-          # one ccache directory. ccache internally differentiates build
-          # types via its hash of preprocessor output + compiler flags,
-          # so Debug/Release/LTO/itest variants coexist in one cache.
-          key: ccache-${{ runner.os }}-${{ hashFiles('**.c', '**.h', '**/CMakeLists.txt', '**.cmake', 'arm-gcc.tc') }}
+          # Same strategy as the main build workflow: the key does not
+          # hash source files (ccache hashes contents + flags internally,
+          # so unchanged files hit across commits), the save key is unique
+          # per run, and restore-keys use stable prefixes — first this
+          # job's own history, then any recent cache from the pool.
+          key: ccache-${{ runner.os }}-itest-${{ github.run_id }}
           restore-keys: |
+            ccache-${{ runner.os }}-itest-
             ccache-${{ runner.os }}-
 
       - name: Build BradypOS with integration tests
