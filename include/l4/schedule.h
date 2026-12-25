@@ -55,7 +55,7 @@ inline L4_clock_t L4_system_clock()
                  "svc #0\n\t"
                  : "=r"(clock_low), "=r"(clock_high)
                  : [SYS_CLOCK] "i"(SYS_SYSTEM_CLOCK)
-                 : "r7");
+                 : "r7", "memory");
     return (L4_clock_t){.raw = clock_low | ((uint64_t)clock_high << 32)};
 }
 
@@ -103,7 +103,7 @@ inline unsigned L4_schedule(L4_thread_id dest, unsigned time_control,
                  : "=l"(result), "=l"(rold_time_control)
                  : [SYS_SCHEDULE] "i"(SYS_SCHEDULE), "0"(rdest), "1"(rtc),
                    "l"(pc), "l"(rprio), "l"(rprec)
-                 : "r7");
+                 : "r7", "memory");
     *old_time_control = rold_time_control;
     return result;
 }
@@ -150,7 +150,7 @@ inline void L4_thread_switch(L4_thread_id dest)
     asm volatile("movs r7, %1\n\t"
                  "svc #0\n\t" ::"r"(rdest),
                  "i"(SYS_THREAD_SWITCH)
-                 : "r7");
+                 : "r7", "memory");
 }
 
 inline void L4_yield() { L4_thread_switch(L4_NILTHREAD); }
