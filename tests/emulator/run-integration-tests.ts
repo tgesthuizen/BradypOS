@@ -181,11 +181,22 @@ function handleLine(line: string) {
   if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
     const suite = m[1];
     const st = getSuite(suite);
-    if (st.announced) problems.push(`suite ${suite} announced its cases twice`);
     if (!expectedSuites.includes(suite))
       problems.push(`unexpected suite ${suite} (not in manifest)`);
+    // A suite may announce its case list across several lines: the
+    // framework wraps long lists to fit the term service's message size
+    // limit. Each line is self-describing, so output interleaved from
+    // other suites cannot corrupt the list -- accumulate instead of
+    // replacing, and only flag a case that is announced twice.
+    const newCases = m[2].trim().length > 0 ? m[2].trim().split(' ') : [];
+    for (const c of newCases) {
+      if (st.cases.includes(c)) {
+        problems.push(`case ${suite}.${c} announced twice`);
+      } else {
+        st.cases.push(c);
+      }
+    }
     st.announced = true;
-    st.cases = m[2].trim().length > 0 ? m[2].trim().split(' ') : [];
   } else if ((m = line.match(/^TEST (\S+)\.(\S+) (PASS|FAIL)(?: (.*))?$/))) {
     const [, suite, testCase, verdict, detail] = m;
     const st = getSuite(suite);
