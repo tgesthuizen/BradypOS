@@ -16,6 +16,12 @@
  * as the itest framework, so the host runner
  * (tests/emulator/run-integration-tests.ts) can parse the output.
  *
+ * The driver uses a two-pass directory listing: pass 1 collects all suite
+ * names from /libexec/tests/, then emits ITEST-CASES with spawn_<name> for
+ * each discovered suite. Pass 2 spawns each suite and reports results.
+ * This ensures the announced cases match the reported TEST lines, which
+ * the host runner cross-checks.
+ *
  * Output goes through the term service (pl011 driver) via IPC, not by
  * poking UART registers directly -- the UART driver owns that hardware.
  *
@@ -123,6 +129,28 @@ static bool term_write(const char *buf, size_t size)
 
 static void term_puts(const char *s) { term_write(s, strlen(s)); }
 
+/* Print an unsigned integer via the term service. */
+static void term_put_uint(unsigned v)
+{
+    char buf[10];
+    int i = 0;
+    if (v == 0)
+    {
+        term_puts("0");
+        return;
+    }
+    while (v > 0 && i < 10)
+    {
+        buf[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i > 0)
+    {
+        char c[2] = {buf[--i], '\0'};
+        term_puts(c);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Driver logic                                                         */
 /* ------------------------------------------------------------------ */
@@ -193,43 +221,80 @@ enum
     DRIVER_TESTS_FD = 5,
 };
 
+/* Maximum number of test suites the driver can handle. Suite names are
+ * stored in a static buffer (no malloc) for the two-pass directory
+ * listing: pass 1 collects names, pass 2 spawns each suite. */
+#define MAX_SUITES 16
+/* romfs filename limit is 15 chars + NUL */
+#define MAX_SUITE_NAME_LEN 16
+
+static char suite_names[MAX_SUITES][MAX_SUITE_NAME_LEN];
+
+/* Emit "ITEST-CASES itest_driver <case1> <case2> ..." for the given
+ * case names. Must be called exactly once per driver run, before any
+ * TEST lines -- the host runner cross-checks announced cases against
+ * reported results. */
+static void announce_cases(const char *const *cases, int count)
+{
+    term_puts("\nITEST-CASES itest_driver");
+    for (int i = 0; i < count; ++i)
+    {
+        term_puts(" ");
+        term_puts(cases[i]);
+    }
+    term_puts("\n");
+}
+
+/* Emit a single-case ITEST-CASES + FAIL result for an error path.
+ * Used when directory navigation fails before any suites are discovered. */
+static void report_error(const char *case_name)
+{
+    const char *cases[] = {case_name};
+    announce_cases(cases, 1);
+    term_puts("TEST itest_driver.");
+    term_puts(case_name);
+    term_puts(" FAIL\n");
+}
+
 static void driver_main(void)
 {
     int total_failed = 0;
+    int total_passed = 0;
     int total_run = 0;
 
     term_service = wait_for_service("term");
     romfs_service = wait_for_service("rom\0");
 
-    term_puts("\nITEST-CASES itest_driver sequential_run\n");
-
-    /* Navigate to /libexec/tests/ */
+    /* Navigate to /libexec/tests/. Each error path announces its own
+     * case name so the host runner can match ITEST-CASES against TEST
+     * results. */
     if (!open_root_fd(romfs_service, DRIVER_ROOT_FD))
     {
-        term_puts("TEST itest_driver.open_root FAIL\n");
-        ++total_failed;
+        report_error("open_root");
+        total_failed = 1;
         goto done;
     }
     static const char libexec[] = "libexec";
     if (!open_at(romfs_service, DRIVER_ROOT_FD, DRIVER_LIBEXEC_FD, libexec,
                  sizeof(libexec) - 1))
     {
-        term_puts("TEST itest_driver.open_libexec FAIL\n");
-        ++total_failed;
+        report_error("open_libexec");
+        total_failed = 1;
         goto done;
     }
     static const char tests[] = "tests";
     if (!open_at(romfs_service, DRIVER_LIBEXEC_FD, DRIVER_TESTS_FD, tests,
                  sizeof(tests) - 1))
     {
-        term_puts("TEST itest_driver.open_tests FAIL\n");
-        ++total_failed;
+        report_error("open_tests");
+        total_failed = 1;
         goto done;
     }
     close(romfs_service, DRIVER_LIBEXEC_FD);
     close(romfs_service, DRIVER_ROOT_FD);
 
-    /* List all regular files in /libexec/tests/ and run each one */
+    /* Pass 1: collect all regular file names in /libexec/tests/ */
+    int suite_count = 0;
     static char filename_buf[VFS_PATH_MAX];
     size_t offset = 0;
     while (1)
@@ -242,36 +307,78 @@ static void driver_main(void)
         }
         if (dirent.type != VFS_FT_REGULAR)
         {
-            /* Skip directories, hardlinks, etc. */
             if (dirent.next_offset == 0)
                 break;
             offset = dirent.next_offset;
             continue;
         }
+        const size_t name_len = strlen(dirent.file_name);
+        if (name_len >= MAX_SUITE_NAME_LEN || suite_count >= MAX_SUITES)
+        {
+            /* Name too long or too many suites: skip */
+            if (dirent.next_offset == 0)
+                break;
+            offset = dirent.next_offset;
+            continue;
+        }
+        memcpy(suite_names[suite_count], dirent.file_name, name_len + 1);
+        ++suite_count;
 
-        /* Build the full path: "libexec/tests/<name>" */
+        if (dirent.next_offset == 0)
+            break;
+        offset = dirent.next_offset;
+    }
+
+    if (suite_count == 0)
+    {
+        report_error("empty");
+        total_failed = 1;
+        goto done_close;
+    }
+
+    /* Announce all spawn_<name> cases before reporting any results.
+     * The host runner requires announced cases to match TEST lines. */
+    {
+        /* Build "spawn_<name>" strings in a static buffer */
+        static char case_names[MAX_SUITES][MAX_SUITE_NAME_LEN + 7];
+        const char *case_ptrs[MAX_SUITES];
+        for (int i = 0; i < suite_count; ++i)
+        {
+            memcpy(case_names[i], "spawn_", 6);
+            memcpy(case_names[i] + 6, suite_names[i],
+                   strlen(suite_names[i]) + 1);
+            case_ptrs[i] = case_names[i];
+        }
+        announce_cases(case_ptrs, suite_count);
+    }
+
+    /* Pass 2: spawn each suite and report the result.
+     *
+     * The TEST line is emitted AFTER run_suite() returns, not before.
+     * Emitting a prefix before spawning would interleave with the
+     * suite's own UART output, producing broken lines that the host
+     * runner cannot parse (e.g. "TEST itest_driver.spawn_foo ITEST-CASES
+     * bar ..." on one line). Emitting the complete line atomically
+     * after the suite finishes keeps the protocol parseable. */
+    for (int i = 0; i < suite_count; ++i)
+    {
         char path[VFS_PATH_MAX];
         static const char prefix[] = "libexec/tests/";
         const size_t prefix_len = sizeof(prefix) - 1;
-        const size_t name_len = strlen(dirent.file_name);
-        if (prefix_len + name_len >= VFS_PATH_MAX)
-        {
-            /* Name too long, skip */
-            if (dirent.next_offset == 0)
-                break;
-            offset = dirent.next_offset;
-            continue;
-        }
+        const size_t name_len = strlen(suite_names[i]);
         memcpy(path, prefix, prefix_len);
-        memcpy(path + prefix_len, dirent.file_name, name_len + 1);
+        memcpy(path + prefix_len, suite_names[i], name_len + 1);
         const size_t path_len = prefix_len + name_len;
-
-        term_puts("TEST itest_driver.spawn_");
-        term_puts(dirent.file_name);
-        term_puts(" ");
 
         const int code = run_suite(path, path_len);
         ++total_run;
+
+        /* Emit the complete TEST line atomically. Leading \n ensures
+         * the line starts at a line boundary even if the suite's last
+         * output lacked a trailing newline. */
+        term_puts("\nTEST itest_driver.spawn_");
+        term_puts(suite_names[i]);
+        term_puts(" ");
         if (code < 0)
         {
             term_puts("FAIL spawn-error\n");
@@ -285,27 +392,23 @@ static void driver_main(void)
         else
         {
             term_puts("PASS\n");
+            ++total_passed;
         }
-
-        if (dirent.next_offset == 0)
-            break;
-        offset = dirent.next_offset;
     }
+
+done_close:
     close(romfs_service, DRIVER_TESTS_FD);
 
 done:
-    /* A run with zero suites executed is a failure: an empty or
-     * missing test directory must never report success. */
-    if (total_run == 0 && total_failed == 0)
-        total_failed = 1;
-
-    /* The ITEST-DONE line and the exit code MUST agree: the host runner
-     * parses the former, root forwards the latter. */
+    /* The ITEST-DONE counts MUST match the observed TEST results: the
+     * host runner cross-checks passed/failed counts against the TEST
+     * lines it saw. Error paths report a single FAIL (0 1); the success
+     * path reports the actual per-suite pass/fail counts. */
     term_puts("ITEST-DONE itest_driver ");
-    if (total_failed == 0)
-        term_puts("1 0\n");
-    else
-        term_puts("0 1\n");
+    term_put_uint((unsigned)total_passed);
+    term_puts(" ");
+    term_put_uint((unsigned)total_failed);
+    term_puts("\n");
 
     /* Notify root and delete our thread.  Blocking send: the exit code
      * must not be silently dropped. */
