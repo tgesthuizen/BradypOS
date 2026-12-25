@@ -23,7 +23,7 @@ static inline unsigned floorlog2_broken(unsigned value)
 /* Fixed implementation */
 static inline unsigned floorlog2_fixed(unsigned value)
 {
-    return 31 - __builtin_clz(value);
+    return sizeof(value) * 8 - 1 - __builtin_clz(value);
 }
 
 int main(void)

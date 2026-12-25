@@ -8,7 +8,10 @@
 
 inline bool L4_is_nil_fpage(L4_fpage_t fpage) { return fpage.raw == 0; }
 
-inline unsigned floorlog2(unsigned value) { return 31 - __builtin_clz(value); }
+inline unsigned floorlog2(unsigned value)
+{
+    return sizeof(value) * 8 - 1 - __builtin_clz(value);
+}
 
 inline L4_fpage_t L4_fpage(unsigned base_address, int fpage_size)
 {
