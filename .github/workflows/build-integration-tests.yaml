@@ -24,15 +24,31 @@ jobs:
       # builder image ships node + rp2040js (+ tsx). The emulator step
       # below then starts executing the integration tests automatically.
       RP2040JS_HOME: ${{ vars.RP2040JS_HOME || '/opt/rp2040js' }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_MAXSIZE: "2G"
     steps:
       - name: checkout
         uses: actions/checkout@v4
 
-      - name: install python3 + PyYAML
-        # tests/run-integration-tests.sh stamps images with
-        # tools/mkdist.py, which needs python3 with PyYAML; the builder
-        # image ships neither.
-        run: apt-get update && apt-get install -y python3 python3-yaml
+      # python3, python3-yaml and ccache are pre-installed in the
+      # builder-arm-none-eabi image (ci-container branch). No apt step
+      # needed here.
+
+      - name: restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          # Same strategy as the main build workflow: the key does not
+          # hash source files (ccache hashes contents + flags internally,
+          # so unchanged files hit across commits), the save key is unique
+          # per run, and restore-keys use stable prefixes — first this
+          # job's own history, then any recent cache from the pool.
+          key: ccache-${{ runner.os }}-itest-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-itest-
+            ccache-${{ runner.os }}-
 
       - name: Build BradypOS with integration tests
         run: tests/run-integration-tests.sh --build-only

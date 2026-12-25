@@ -22,9 +22,10 @@ Spec format (YAML), all keys optional except where noted:
     components:               # romfs binaries, by manifest component name
       sbin: [kern, root]      #   (required: at least one list)
       bin: [shterm, bsh, pl011]
+      libexec/tests: [itest_thread, ...]  # auto-discovered test suites
     init:                     # /etc/inittab entries, in order; written as
-      - bsh                   #   "<mode>:/bin/<output_name>". A plain string
-      - pl011                 #   takes the mode from the component's
+      - bsh                   #   "<mode>:/<dir>/<output_name>". A plain
+      - pl011                 #   string takes the mode from the component's
       # - {prog: bsh, mode: spawn, children: 1}   # INIT_TASK property in the
                               #   manifest; the map form overrides it.
                               #   `children` is the estimated peak number of
@@ -54,8 +55,8 @@ Validations (all errors are fatal with a clear message):
     char name[16]; longer names are silently skipped at boot)
   * unknown components (not compiled into this build), duplicate
     components, spec directory contradicting the manifest directory
-  * init entries referencing components outside the spec's bin list or
-    without an init mode
+  * init entries referencing components outside the spec's component lists
+    or without an init mode
   * inittab thread-budget estimate vs THREAD_MAX_COUNT from the manifest:
     system_threads + sum(1 + children per init entry) must not exceed it
   * missing input files (component ELFs, version file, motd, extra files,
@@ -191,11 +192,12 @@ def resolve_components(spec, manifest):
     selects, after validation."""
     components = spec.get("components")
     if not isinstance(components, dict):
-        fail("spec has no 'components' mapping (with 'sbin'/'bin' lists)")
+        fail("spec has no 'components' mapping (with 'sbin'/'bin'/"
+             "'libexec/tests' lists)")
     manifest_components = manifest.get("components") or {}
     selected = []
     seen = set()
-    for directory in ("sbin", "bin"):
+    for directory in ("sbin", "bin", "libexec/tests"):
         names = components.get(directory)
         if names is None:
             continue
@@ -222,9 +224,11 @@ def resolve_components(spec, manifest):
     return selected
 
 
-def resolve_init(spec, manifest, bin_names):
+def resolve_init(spec, manifest, component_dirs):
     """Return the ordered list of init entries as dicts
-    {prog, mode, output_name, children}."""
+    {prog, mode, output_name, children, dir}.
+
+    component_dirs maps component name -> romfs directory."""
     entries = spec.get("init")
     if entries is None:
         return []
@@ -251,9 +255,9 @@ def resolve_init(spec, manifest, bin_names):
             fail(f"init entries must be strings or mappings, got "
                  f"{entry!r}")
         check_logical_name(prog, "init entry prog")
-        if prog not in bin_names:
-            fail(f"init entry '{prog}' is not in the spec's bin components "
-                 f"(inittab lines are '<mode>:/bin/<output_name>')")
+        if prog not in component_dirs:
+            fail(f"init entry '{prog}' is not in the spec's components "
+                 f"(inittab lines are '<mode>:/<dir>/<output_name>')")
         if mode is None:
             mode = manifest_components[prog].get("init")
             if mode is None:
@@ -266,6 +270,7 @@ def resolve_init(spec, manifest, bin_names):
             "mode": mode,
             "output_name": manifest_components[prog]["output_name"],
             "children": children,
+            "dir": component_dirs[prog],
         })
     return resolved
 
@@ -290,21 +295,32 @@ def check_thread_budget(spec, manifest, init_entries):
     return estimate
 
 
+def _suite_component_names(spec):
+    """Return all component names that can be suites (bin + libexec/tests).
+    """
+    components = spec.get("components") or {}
+    names = []
+    for directory in ("bin", "libexec/tests"):
+        names.extend(components.get(directory) or [])
+    return names
+
+
 def check_suites(spec):
-    """Every declared suite must be a bin component of the (unfiltered)
-    spec."""
+    """Every declared suite must be a component of the (unfiltered) spec,
+    in either bin or libexec/tests."""
     suites = spec.get("suites") or []
     if not isinstance(suites, list):
         fail("spec 'suites' must be a list")
-    bin_list = (spec.get("components") or {}).get("bin") or []
+    available = _suite_component_names(spec)
     for suite in suites:
-        if suite not in bin_list:
-            fail(f"spec suite '{suite}' is not in components.bin")
+        if suite not in available:
+            fail(f"spec suite '{suite}' is not in components.bin or "
+                 f"components.libexec/tests")
 
 
 def apply_only_suite(spec, only_suite):
-    """Filter the spec's bin/init lists down to a single suite (plus all
-    non-suite entries). Returns the modified spec (a copy)."""
+    """Filter the spec's component/init lists down to a single suite
+    (plus all non-suite entries). Returns the modified spec (a copy)."""
     suites = spec.get("suites")
     if not suites:
         fail("--only-suite requires the spec to declare a 'suites:' list")
@@ -315,9 +331,10 @@ def apply_only_suite(spec, only_suite):
              f"{', '.join(str(s) for s in suites)}")
     spec = dict(spec)
     components = dict(spec.get("components") or {})
-    bin_list = components.get("bin") or []
-    components["bin"] = [n for n in bin_list
-                         if n not in suites or n == only_suite]
+    for directory in ("bin", "libexec/tests"):
+        lst = components.get(directory) or []
+        components[directory] = [n for n in lst
+                                 if n not in suites or n == only_suite]
     spec["components"] = components
     init = spec.get("init") or []
     kept = []
@@ -329,11 +346,11 @@ def apply_only_suite(spec, only_suite):
     return spec
 
 
-def included_suites(spec, bin_names):
-    """Suites of the spec present in the (possibly filtered) bin list, in
-    bin order."""
+def included_suites(spec, component_names):
+    """Suites of the spec present in the (possibly filtered) component
+    lists, in order."""
     suites = spec.get("suites") or []
-    return [n for n in bin_names if n in suites]
+    return [n for n in component_names if n in suites]
 
 
 # --- image assembly -----------------------------------------------------------
@@ -413,9 +430,9 @@ def run_mkdist(args):
                                   tools["genromfs"])
 
     selected = resolve_components(spec, manifest)
-    bin_names = [name for name, directory, _ in selected
-                 if directory == "bin"]
-    init_entries = resolve_init(spec, manifest, bin_names)
+    component_dirs = {name: directory for name, directory, _ in selected}
+    all_component_names = [name for name, _, _ in selected]
+    init_entries = resolve_init(spec, manifest, component_dirs)
     estimate = check_thread_budget(spec, manifest, init_entries)
 
     out_path = (os.path.abspath(args.output) if args.output
@@ -466,9 +483,10 @@ def run_mkdist(args):
         rootfs = os.path.join(stage, "rootfs")
         os.makedirs(rootfs)
         # Legacy creation order: etc (version first), sbin, bin, then
-        # inittab and motd.
+        # inittab and motd. libexec/tests is created on demand below.
         for directory in ("etc", "sbin", "bin"):
             os.makedirs(os.path.join(rootfs, directory), exist_ok=True)
+        os.makedirs(os.path.join(rootfs, "libexec", "tests"), exist_ok=True)
 
         def place(src, dest):
             shutil.copy(src, dest)
@@ -480,7 +498,7 @@ def run_mkdist(args):
             dest = os.path.join(rootfs, directory, info["output_name"])
             place(info["elf"], dest)
         if "init" in spec:
-            inittab = "".join(f"{e['mode']}:/bin/{e['output_name']}\n"
+            inittab = "".join(f"{e['mode']}:/{e['dir']}/{e['output_name']}\n"
                               for e in init_entries)
             with open(os.path.join(rootfs, "etc", "inittab"), "w") as f:
                 f.write(inittab)
@@ -531,7 +549,7 @@ def run_mkdist(args):
             shutil.rmtree(stage, ignore_errors=True)
 
     if args.emit_suite_manifest:
-        suites = included_suites(spec, bin_names)
+        suites = included_suites(spec, all_component_names)
         with open(args.emit_suite_manifest, "w") as f:
             for suite in suites:
                 f.write(suite + "\n")

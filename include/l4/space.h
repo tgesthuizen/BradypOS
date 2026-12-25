@@ -70,7 +70,8 @@ inline void L4_unmap(unsigned control)
     register unsigned rcontrol asm("r0") = control;
     asm volatile("movs r7, %[SYS_UNMAP]\n\t"
                  "svc #0\n\t" ::[SYS_UNMAP] "i"(SYS_UNMAP),
-                 "r"(rcontrol));
+                 "r"(rcontrol)
+                 : "r7", "memory");
 }
 
 L4_fpage_t L4_unmap_fpage(L4_fpage_t f);
@@ -112,7 +113,7 @@ inline unsigned L4_space_control(L4_thread_id space_specifier, unsigned control,
                  : [SYS_SPACE_CONTROL] "i"(SYS_SPACE_CONTROL),
                    "0"(rspace_specifier), "1"(rcontrol), "r"(rkip_area),
                    "r"(rutcb_area), "r"(rredirector)
-                 : "r7");
+                 : "r7", "memory");
     *old_control = control;
     return result;
 }

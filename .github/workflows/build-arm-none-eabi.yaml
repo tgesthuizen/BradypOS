@@ -39,17 +39,43 @@ jobs:
       contents: read
       packages: write
     timeout-minutes: 10
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_MAXSIZE: "2G"
     steps:
       - name: checkout
         uses: actions/checkout@v4
-      - name: install python3 + PyYAML
-        # tools/mkdist.py (invoked by the image target) needs python3 with
-        # PyYAML; the builder image ships neither.
-        run: apt-get update && apt-get install -y python3 python3-yaml
+
+      # python3, python3-yaml and ccache are pre-installed in the
+      # builder-arm-none-eabi image (ci-container branch). No apt step
+      # needed here.
+
+      - name: restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          # The key deliberately does NOT hash source files: ccache
+          # already hashes file contents + compiler flags internally, so
+          # a stable key lets unchanged files hit across commits (a
+          # source-hash key invalidated the whole cache on every commit,
+          # giving a 0.16% hit rate). Each matrix job saves under its own
+          # unique key — cache entries are immutable, so jobs sharing one
+          # key would race on save and discard each other's entries.
+          # restore-keys fall back from the same build type to any recent
+          # cache, so all jobs still share one cache pool.
+          key: ccache-${{ runner.os }}-${{ matrix.build-flags.name }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.build-flags.name }}-
+            ccache-${{ runner.os }}-
+
       - name: configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc -DCMAKE_BUILD_TYPE=${{ matrix.build-flags.build-type }} ${{ matrix.build-flags.extra-flags}} -DCMAKE_INSTALL_PREFIX=$PWD/install
+        run: cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc -DCMAKE_BUILD_TYPE=${{ matrix.build-flags.build-type }} ${{ matrix.build-flags.extra-flags}} -DCMAKE_INSTALL_PREFIX=$PWD/install -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_ASM_COMPILER_LAUNCHER=ccache
       - name: build
         run: cmake --build build
+      - name: ccache stats
+        run: ccache --show-stats
       - name: install
         run: cmake --build build --target install
       - name: upload

@@ -212,8 +212,10 @@ static void itest_main_exit(int code)
             .u = 1, .t = 0, .flags = 0, .label = ITEST_ROOT_EXIT_NOTIFY});
         L4_load_mr(1, (unsigned)code);
         L4_thread_id from;
-        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
-               &from);
+        /* Blocking send: the exit code MUST be delivered.  A non-blocking
+         * send could silently fail if root is momentarily busy, losing
+         * the exit code and hanging the sequential driver forever. */
+        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     }
     /* Delete own thread to free the TCB slot for the next suite. */
     L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,

@@ -133,6 +133,7 @@ int main()
 
         L4_thread_id reply_to = from;
         bool send_reply = true;
+        bool reply_blocking = false;
 
         switch (msg_tag.label)
         {
@@ -155,6 +156,11 @@ int main()
                 /* Forward exit code to the original spawn requester
                  * instead of replying to the (now dead) child. */
                 reply_to = requester;
+                /* The forward MUST be delivered: a non-blocking send
+                 * could silently fail if the requester is momentarily
+                 * not receiving, losing the exit code and hanging the
+                 * requester (e.g. the sequential test driver) forever. */
+                reply_blocking = true;
                 L4_msg_tag_t fwd = {
                     .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY};
                 L4_load_mr(0, fwd.raw);
@@ -179,9 +185,11 @@ int main()
         }
         if (send_reply)
         {
+            const unsigned timeouts =
+                reply_blocking ? L4_timeouts(L4_never, L4_zero_time)
+                               : L4_timeouts(L4_zero_time, L4_zero_time);
             const L4_msg_tag_t answer_tag =
-                L4_ipc(reply_to, L4_NILTHREAD,
-                       L4_timeouts(L4_zero_time, L4_zero_time), &from);
+                L4_ipc(reply_to, L4_NILTHREAD, timeouts, &from);
             if (L4_ipc_failed(answer_tag))
             {
                 // TODO: Properly log error
