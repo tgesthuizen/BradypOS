@@ -23,14 +23,14 @@ enum
     KERN_STACK_SIZE = 512,
 };
 
-static unsigned char idle_stack[IDLE_STACK_SIZE];
+static unsigned char idle_stack[IDLE_STACK_SIZE] __attribute__((aligned(8)));
 static void idle_task()
 {
     while (1)
         asm volatile("wfi\n\t");
 }
 
-static unsigned char kern_stack[KERN_STACK_SIZE];
+static unsigned char kern_stack[KERN_STACK_SIZE] __attribute__((aligned(8)));
 static void kern_task()
 {
     while (1)
