@@ -57,6 +57,11 @@
 #   EMULATOR_IMAGE      docker image providing node + rp2040js + tsx
 #                       (default: rp2040js-emulator:1.4.4)
 #   ITEST_TIMEOUT_MS    emulator wall-clock timeout per run (default: 180000)
+#   ITEST_EXPECTED_FAILURES
+#                       path to the expected-failures file (default:
+#                       tests/dist/expected-failures.txt). Lists known kernel
+#                       conformance gaps whose failures are reported but do
+#                       not turn the run red. Set to empty to disable.
 #   ITEST_EMULATOR_CMD  command prefix used to run
 #                       tests/emulator/run-integration-tests.ts instead of
 #                       the default docker invocation (the runner arguments
@@ -183,32 +188,55 @@ stamp_image() {
 # run_emulator <hex> <manifest> -- runs the runner against one image.
 # Returns the runner's exit code (0 pass, 1 test FAIL, 2 timeout/missing
 # report, 3 emulator fault).
+#
+# The expected-failures file (tests/dist/expected-failures.txt) lists known
+# kernel conformance gaps whose test failures are reported but do not turn
+# the run red. Set ITEST_EXPECTED_FAILURES to override the path, or to an
+# empty string to disable expected-failure handling entirely.
+EXPECTED_FAILURES=${ITEST_EXPECTED_FAILURES:-"$SCRIPT_DIR/dist/expected-failures.txt"}
+
 run_emulator() {
   HEX=$1
   MANIFEST=$2
   RUNNER="$SCRIPT_DIR/emulator/run-integration-tests.ts"
+  ALLOW_FAILURES_ARG=""
+  if [ -n "$EXPECTED_FAILURES" ] && [ -f "$EXPECTED_FAILURES" ]; then
+    ALLOW_FAILURES_ARG="--allow-failures $EXPECTED_FAILURES"
+  fi
   if [ -n "${ITEST_EMULATOR_CMD:-}" ]; then
     # shellcheck disable=SC2086
     $ITEST_EMULATOR_CMD "$RUNNER" \
-      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS"
+      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS" \
+      $ALLOW_FAILURES_ARG
   elif command -v docker >/dev/null 2>&1; then
+    DOCKER_ALLOW_FAILURES_ARG=""
+    DOCKER_ALLOW_FAILURES_MOUNT=""
+    if [ -n "$ALLOW_FAILURES_ARG" ]; then
+      DOCKER_ALLOW_FAILURES_MOUNT="-v $EXPECTED_FAILURES:/workdir/expected-failures.txt:ro"
+      DOCKER_ALLOW_FAILURES_ARG="--allow-failures /workdir/expected-failures.txt"
+    fi
+    # shellcheck disable=SC2086
     docker run --rm \
       --entrypoint /workdir/rp2040js-1.4.4/node_modules/.bin/tsx \
       -v "$HEX:/workdir/bradypos.hex:ro" \
       -v "$MANIFEST:/workdir/itest-manifest.txt:ro" \
+      $DOCKER_ALLOW_FAILURES_MOUNT \
       -v "$SCRIPT_DIR/emulator:/workdir/itests:ro" \
       "$EMULATOR_IMAGE" \
       /workdir/itests/run-integration-tests.ts \
       --image /workdir/bradypos.hex \
       --manifest /workdir/itest-manifest.txt \
-      --timeout-ms "$ITEST_TIMEOUT_MS"
+      --timeout-ms "$ITEST_TIMEOUT_MS" \
+      $DOCKER_ALLOW_FAILURES_ARG
   elif command -v tsx >/dev/null 2>&1 && [ -n "${RP2040JS_HOME:-}" ]; then
     # tsx resolves tsconfig.json from the current working directory, and
     # rp2040js relies on its own tsconfig (target es2018) for correct
     # class-field emit semantics -- running from another directory makes
     # RP2040 construction fail. Run from the rp2040js checkout.
+    # shellcheck disable=SC2086
     (cd "$RP2040JS_HOME" && RP2040JS_HOME="$RP2040JS_HOME" tsx "$RUNNER" \
-      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS")
+      --image "$HEX" --manifest "$MANIFEST" --timeout-ms "$ITEST_TIMEOUT_MS" \
+      $ALLOW_FAILURES_ARG)
   else
     echo "error: no emulator available." >&2
     echo "       Install docker (image $EMULATOR_IMAGE), or set" >&2
