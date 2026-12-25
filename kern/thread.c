@@ -59,39 +59,34 @@ void init_thread_system()
     reschedule_event.when = 0;
 }
 
+/* Lower-bound search over the thread numbers in thread_list: returns the
+ * index of the first entry whose thread number is >= the searched one, or
+ * thread_count if all entries are smaller. An exact match returns the index
+ * of the matching entry. The list must be sorted ascending by thread number.
+ */
 static unsigned thread_list_find(L4_thread_id global_id)
 {
-    unsigned high = thread_count;
+    const unsigned thread_no = L4_thread_no(global_id);
     unsigned low = 0;
-    unsigned thread_no = L4_thread_no(global_id);
-    do
+    unsigned high = thread_count; // Search space is [low, high)
+    while (low < high)
     {
         const unsigned mid = (low + high) / 2;
         const unsigned current_no =
             L4_thread_no(tcb_store[thread_list[mid]].global_id);
-        if (current_no == thread_no)
-            return mid;
-        else if (current_no < thread_no)
-        {
-            if (mid == thread_count)
-                return mid;
+        if (current_no < thread_no)
             low = mid + 1;
-        }
         else
-        {
-            if (mid == 0)
-                return 0;
-            high = mid - 1;
-        }
-    } while (low < high);
-
+            high = mid;
+    }
     return low;
 }
 
 static unsigned thread_map_find(L4_thread_id global_id)
 {
     unsigned idx = thread_list_find(global_id);
-    if (!L4_same_threads(tcb_store[thread_list[idx]].global_id, global_id))
+    if (idx >= thread_count ||
+        !L4_same_threads(tcb_store[thread_list[idx]].global_id, global_id))
         return THREAD_IDX_INVALID;
     return thread_list[idx];
 }
