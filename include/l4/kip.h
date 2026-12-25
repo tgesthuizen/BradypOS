@@ -204,7 +204,7 @@ static inline void *L4_kernel_interface(unsigned *api_version,
                  : "=r"(kip), "=r"(rapi_version), "=r"(rapi_flags),
                    "=r"(rkernel_id)
                  : [SYS_KERNEL_INTERFACE] "i"(SYS_KERNEL_INTERFACE)
-                 : "r7");
+                 : "r7", "memory");
     if (api_version)
         *api_version = rapi_version;
     if (api_flags)
