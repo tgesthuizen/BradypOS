@@ -39,17 +39,39 @@ jobs:
       contents: read
       packages: write
     timeout-minutes: 10
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_MAXSIZE: "2G"
     steps:
       - name: checkout
         uses: actions/checkout@v4
-      - name: install python3 + PyYAML
+
+      - name: install python3 + PyYAML + ccache
         # tools/mkdist.py (invoked by the image target) needs python3 with
-        # PyYAML; the builder image ships neither.
-        run: apt-get update && apt-get install -y python3 python3-yaml
+        # PyYAML; the builder image ships neither. ccache dramatically
+        # speeds up rebuilds by caching compilation results across runs.
+        run: apt-get update && apt-get install -y python3 python3-yaml ccache
+
+      - name: restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          # Single cache shared across ALL CI jobs (all matrix build types
+          # + integration tests). ccache internally differentiates build
+          # variants via its hash of preprocessor output + compiler flags,
+          # so Debug/Release/LTO/itest objects coexist in one directory.
+          key: ccache-${{ runner.os }}-${{ hashFiles('**.c', '**.h', '**/CMakeLists.txt', '**.cmake', 'arm-gcc.tc') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
       - name: configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc -DCMAKE_BUILD_TYPE=${{ matrix.build-flags.build-type }} ${{ matrix.build-flags.extra-flags}} -DCMAKE_INSTALL_PREFIX=$PWD/install
+        run: cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc -DCMAKE_BUILD_TYPE=${{ matrix.build-flags.build-type }} ${{ matrix.build-flags.extra-flags}} -DCMAKE_INSTALL_PREFIX=$PWD/install -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_ASM_COMPILER_LAUNCHER=ccache
       - name: build
         run: cmake --build build
+      - name: ccache stats
+        run: ccache --show-stats
       - name: install
         run: cmake --build build --target install
       - name: upload
