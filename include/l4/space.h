@@ -43,14 +43,18 @@ inline L4_fpage_t *L4_fpage_add_rights_to(L4_fpage_t *page, unsigned rights)
     page->perm |= rights;
     return page;
 }
+/* Remove the given rights from the fpage.
+ * FIX (bug #3): The original used &= rights which KEPT only those rights
+ * and stripped everything else — the exact inverse of the intended behavior.
+ * Must be &= ~rights to actually remove the specified rights. */
 inline L4_fpage_t L4_fpage_remove_rights(L4_fpage_t page, unsigned rights)
 {
-    page.perm &= rights;
+    page.perm &= ~rights;
     return page;
 }
 inline L4_fpage_t *L4_fpage_remove_right_from(L4_fpage_t *page, unsigned rights)
 {
-    page->perm &= rights;
+    page->perm &= ~rights;
     return page;
 }
 
