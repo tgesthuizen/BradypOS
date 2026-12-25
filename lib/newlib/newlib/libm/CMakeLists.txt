@@ -1,0 +1,193 @@
+# libm for BradypOS (cortex-m0plus), built from newlib's libm/common
+# sources. The long-double (*l.c) files compile against _LDBL_EQ_DBL
+# (long double == double). Archive lands directly in the sysroot.
+add_library(
+  newlib_libm
+  STATIC
+  common/s_finite.c
+  common/s_copysign.c
+  common/s_modf.c
+  common/s_scalbn.c
+  common/s_cbrt.c
+  common/s_exp10.c
+  common/s_expm1.c
+  common/s_ilogb.c
+  common/s_infinity.c
+  common/s_isinf.c
+  common/s_isinfd.c
+  common/s_isnan.c
+  common/s_isnand.c
+  common/s_log1p.c
+  common/s_nan.c
+  common/s_nextafter.c
+  common/s_pow10.c
+  common/s_rint.c
+  common/s_logb.c
+  common/s_log2.c
+  common/s_fdim.c
+  common/s_fma.c
+  common/s_fmax.c
+  common/s_fmin.c
+  common/s_fpclassify.c
+  common/s_lrint.c
+  common/s_llrint.c
+  common/s_lround.c
+  common/s_llround.c
+  common/s_nearbyint.c
+  common/s_remquo.c
+  common/s_round.c
+  common/s_scalbln.c
+  common/s_signbit.c
+  common/s_trunc.c
+  common/exp.c
+  common/exp2.c
+  common/exp_data.c
+  common/math_err.c
+  common/log.c
+  common/log_data.c
+  common/log2.c
+  common/log2_data.c
+  common/pow.c
+  common/pow_log_data.c
+
+  common/sf_finite.c
+  common/sf_copysign.c
+  common/sf_modf.c
+  common/sf_scalbn.c
+  common/sf_cbrt.c
+  common/sf_exp10.c
+  common/sf_expm1.c
+  common/sf_ilogb.c
+  common/sf_infinity.c
+  common/sf_isinf.c
+  common/sf_isinff.c
+  common/sf_isnan.c
+  common/sf_isnanf.c
+  common/sf_log1p.c
+  common/sf_nan.c
+  common/sf_nextafter.c
+  common/sf_pow10.c
+  common/sf_rint.c
+  common/sf_logb.c
+  common/sf_fdim.c
+  common/sf_fma.c
+  common/sf_fmax.c
+  common/sf_fmin.c
+  common/sf_fpclassify.c
+  common/sf_lrint.c
+  common/sf_llrint.c
+  common/sf_lround.c
+  common/sf_llround.c
+  common/sf_nearbyint.c
+  common/sf_remquo.c
+  common/sf_round.c
+  common/sf_scalbln.c
+  common/sf_trunc.c
+  common/sf_exp.c
+  common/sf_exp2.c
+  common/sf_exp2_data.c
+  common/sf_log.c
+  common/sf_log_data.c
+  common/sf_log2.c
+  common/sf_log2_data.c
+  common/sf_pow_log2_data.c
+  common/sf_pow.c
+  common/sinf.c
+  common/cosf.c
+  common/sincosf.c
+  common/sincosf_data.c
+  common/math_errf.c
+
+  common/atanl.c
+  common/cosl.c
+  common/sinl.c
+  common/tanl.c
+  common/tanhl.c
+  common/frexpl.c
+  common/modfl.c
+  common/ceill.c
+  common/fabsl.c
+  common/floorl.c
+  common/log1pl.c
+  common/expm1l.c
+  common/acosl.c
+  common/asinl.c
+  common/atan2l.c
+  common/coshl.c
+  common/sinhl.c
+  common/expl.c
+  common/ldexpl.c
+  common/logl.c
+  common/log10l.c
+  common/powl.c
+  common/sqrtl.c
+  common/fmodl.c
+  common/hypotl.c
+  common/copysignl.c
+  common/nanl.c
+  common/ilogbl.c
+  common/asinhl.c
+  common/cbrtl.c
+  common/nextafterl.c
+  common/rintl.c
+  common/scalbnl.c
+  common/exp2l.c
+  common/scalblnl.c
+  common/tgammal.c
+  common/nearbyintl.c
+  common/lrintl.c
+  common/llrintl.c
+  common/roundl.c
+  common/lroundl.c
+  common/llroundl.c
+  common/truncl.c
+  common/remquol.c
+  common/fdiml.c
+  common/fmaxl.c
+  common/fminl.c
+  common/fmal.c
+  common/acoshl.c
+  common/atanhl.c
+  common/remainderl.c
+  common/lgammal.c
+  common/erfl.c
+  common/erfcl.c
+  common/logbl.c
+  common/nexttowardf.c
+  common/nexttoward.c
+  common/nexttowardl.c
+  common/log2l.c
+  common/sl_finite.c
+
+  # A few fdlibm (libm/math) routines the common/ directory does not
+  # provide but newlib's stdio needs (vfprintf uses frexp for %f/%g):
+  math/s_frexp.c
+  math/sf_frexp.c
+  math/s_ldexp.c
+  math/sf_ldexp.c
+)
+
+target_compile_options(
+  newlib_libm
+  PRIVATE
+  -fbuiltin
+  -fno-math-errno
+)
+target_compile_definitions(
+  newlib_libm
+  PRIVATE
+  _LIBC
+)
+target_include_directories(
+  newlib_libm
+  PRIVATE
+  ${NEWLIB_SYSROOT}/include
+  ${NEWLIB_GENERATED_PRIVATE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+set_target_properties(
+  newlib_libm
+  PROPERTIES
+  OUTPUT_NAME m
+  ARCHIVE_OUTPUT_DIRECTORY ${NEWLIB_SYSROOT}/lib
+)

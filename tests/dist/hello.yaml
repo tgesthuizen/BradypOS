@@ -1,0 +1,22 @@
+# Standard-C (newlib) demo distribution: kernel + init + the pl011
+# terminal driver + the hello demo program, spawned via /etc/inittab.
+#
+# Thread budget: 4 system threads + pl011 + hello = 6 of
+# THREAD_MAX_COUNT=16.
+#
+# Inherits the default spec's sbin components (kern, root), genromfs
+# flags and /etc files (version, motd.txt -- hello reads /etc/motd.txt
+# via the VFS); the bin and init lists REPLACE the inherited lists (see
+# the inheritance semantics in tools/mkdist.py).
+#
+# Assemble with:
+#   python3 tools/mkdist.py --build build --spec tests/dist/hello.yaml \
+#       -o build/hello.bin --hex
+base: ../../dist/default.yaml
+components:
+  bin:
+    - pl011
+    - hello
+init:
+  - pl011
+  - hello

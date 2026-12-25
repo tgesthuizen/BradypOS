@@ -1,0 +1,17 @@
+target_sources(
+  newlib_libc
+  PRIVATE
+  ctype_.c
+  isalnum.c
+  isalpha.c
+  iscntrl.c
+  isdigit.c
+  islower.c
+  isupper.c
+  isprint.c
+  ispunct.c
+  isspace.c
+  isxdigit.c
+  tolower.c
+  toupper.c
+)

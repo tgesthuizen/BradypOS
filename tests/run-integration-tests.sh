@@ -10,7 +10,7 @@
 #
 # Usage:
 #   tests/run-integration-tests.sh [--build-only] [--no-build]
-#                                  [--payload] [--per-suite]
+#                                  [--payload] [--libc] [--per-suite]
 #
 # Modes:
 #   (default)   standard integration suites (itest_thread, itest_ipc,
@@ -21,6 +21,14 @@
 #               tests/dist/payload.yaml. Several payload cases hang or
 #               fail on kernels that deviate from the L4 X.2 spec -- that
 #               is the intended demonstration (see tests/README.md).
+#   --libc      libc-integration suite (tests/itest_libc.c, a standard C
+#               program built against newlib via
+#               bradypos_add_standard_program); image stamped from
+#               tests/dist/libc.yaml. The file-I/O cases pass today; the
+#               memory-allocation cases FAIL until the kernel delivers
+#               ROOT_ALLOC_MEM grant items (known kernel conformance gap,
+#               see lib/newlib-bradypos/memory.c), so this mode exits
+#               non-zero for now -- that is expected, not a hang.
 #   --per-suite stamp and run each suite of the selected distribution in
 #               a SEPARATE emulator run (mkdist --only-suite <suite>), so
 #               a kernel hang in one suite cannot mask the others. Prints
@@ -63,12 +71,14 @@ BUILD_DIR=${BUILD_DIR:-"$REPO_ROOT/build-itests"}
 DO_BUILD=1
 DO_RUN=1
 PAYLOAD=0
+LIBC=0
 PER_SUITE=0
 for arg in "$@"; do
   case "$arg" in
     --build-only) DO_RUN=0 ;;
     --no-build) DO_BUILD=0 ;;
     --payload) PAYLOAD=1 ;;
+    --libc) LIBC=1 ;;
     --per-suite) PER_SUITE=1 ;;
     *)
       echo "unknown argument: $arg" >&2
@@ -77,9 +87,17 @@ for arg in "$@"; do
   esac
 done
 
+if [ "$PAYLOAD" -eq 1 ] && [ "$LIBC" -eq 1 ]; then
+  echo "error: --payload and --libc are mutually exclusive" >&2
+  exit 2
+fi
+
 if [ "$PAYLOAD" -eq 1 ]; then
   SPEC="$SCRIPT_DIR/dist/payload.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-payload"
+elif [ "$LIBC" -eq 1 ]; then
+  SPEC="$SCRIPT_DIR/dist/libc.yaml"
+  IMAGE_BASE="$BUILD_DIR/bradypos-libc"
 else
   SPEC="$SCRIPT_DIR/dist/itest.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-itest"

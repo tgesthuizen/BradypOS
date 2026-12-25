@@ -105,6 +105,37 @@ UTCB from its stack pointer, like `usr/root` does.
 | `itest_ipc` | `ping_pong`, `nonexistent_partner` | IPC message transfer (tag + untyped words) in both directions, sender id reporting, blocking/rendezvous, error paths |
 | `itest_alarm` | `clock_advances`, `clock_monotonic` | SysTick-driven system clock and the `SYS_SYSTEM_CLOCK` syscall |
 
+### The libc-integration suite (`itest_libc`)
+
+`tests/itest_libc.c` is a **standard C program** (built through
+`bradypos_add_standard_program()` like `usr/hello`, not through the
+native `add_itest_binary`), so it exercises the real libc integration:
+newlib stdio/POSIX calls -> the `lib/newlib-bradypos` syscall layer ->
+the VFS/romfs server and the terminal driver. It reports through the
+same UART protocol, emitted via newlib `printf` (stdout line-buffered
+on a static buffer, so reporting itself needs no malloc).
+
+| case group | cases | status today |
+|------------|-------|--------------|
+| file I/O | `open_read_version`, `read_chunked_match`, `open_nonexistent`, `open_write_fails`, `open_bad_paths`, `open_root_dir`, `read_dir_eisdir`, `bad_fd_errors`, `lseek_behavior`, `close_semantics`, `fd_exhaustion`, `stat_path` | PASS -- POSIX open/read/write/close/lseek/stat through newlib -> VFS -> romfs all work |
+| directory listing (dirent) | `dirent_list_etc`, `dirent_list_root_types`, `dirent_notdir`, `dirent_nonexistent`, `dirent_rewind_seek_tell`, `dirent_fdopendir`, `dirent_pool_exhaustion`, `dirent_readdir_r`, `dirent_bad_args` | PASS -- opendir/readdir/rewinddir/seekdir/telldir/fdopendir/closedir through newlib -> the VFS readdir op -> romfs; implemented in `lib/newlib-bradypos/syscalls.c` with a static pool of 4 DIR streams, so no malloc is needed |
+| memory | `free_null_noop` | PASS (no-op, needs no allocation) |
+| memory | `malloc_free`, `calloc_zeroed`, `realloc_grows`, `stdio_fopen_fgets` | **FAIL by design for now**: malloc maps memory with root's `ROOT_ALLOC_MEM` grant-item reply, which the kernel's `copy_payload` does not deliver yet (known kernel conformance gap, see `lib/newlib-bradypos/memory.c`). The failures are clean (malloc returns NULL), so the suite reports red cases instead of hanging; they turn green once the kernel implements grant-item delivery |
+
+Run it with:
+
+```sh
+tests/run-integration-tests.sh --libc
+```
+
+The mode stamps `tests/dist/libc.yaml` (kernel + root + pl011 +
+`itest_libc`) from the shared build and runs it in the emulator. It
+exits non-zero while the memory cases fail -- expected, not a hang.
+`--libc --per-suite` works too (single-suite image via
+`mkdist --only-suite`). The suite is deliberately NOT part of the
+default `itest.yaml` distribution so the standard run stays green
+while the kernel gap exists.
+
 ## IPC payload test distribution
 
 A second test distribution (`tests/itest_p*.c`, shared helpers in

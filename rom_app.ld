@@ -38,6 +38,9 @@ SECTIONS
       *(.rel.ctors)
       *(.rel.dtors)
       *(.rel.got)
+      *(.rel.preinit_array)
+      *(.rel.init_array)
+      *(.rel.fini_array)
       *(.rel.bss .rel.bss.* .rel.gnu.linkonce.b.*)
       *(.rel.iplt)
     } :rox
@@ -81,6 +84,32 @@ SECTIONS
       *(.got)
       *(.got.*)
     } :rw
+    /* Constructor/destructor arrays. They must live in the writable
+       segment: root's ELF loader applies R_ARM_RELATIVE relocations by
+       writing to the loaded pages, and read-only segments are mapped
+       straight from the romfs image (see lib/elf/elf.c). KEEP so that
+       --gc-sections does not discard them. newlib's __libc_init_array /
+       __libc_fini_array (libc/misc/init.c, fini.c) iterate these via the
+       __*_array_start/end symbols; the BradypOS crt0 calls them. */
+    .preinit_array : {
+      PROVIDE_HIDDEN(__preinit_array_start = .);
+      KEEP(*(SORT_BY_INIT_PRIORITY(.preinit_array.*)))
+      KEEP(*(.preinit_array))
+      PROVIDE_HIDDEN(__preinit_array_end = .);
+    } :rw
+    .init_array : {
+      PROVIDE_HIDDEN(__init_array_start = .);
+      KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+      KEEP(*(.init_array))
+      PROVIDE_HIDDEN(__init_array_end = .);
+    } :rw
+    .fini_array : {
+      PROVIDE_HIDDEN(__fini_array_start = .);
+      KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+      KEEP(*(.fini_array))
+      PROVIDE_HIDDEN(__fini_array_end = .);
+    } :rw
+
     /* The kernel's KIP block (kern/kip.s) lives in .kipdata with its
        boot-info reservation in .kipbss. .kipdata must be the last .data
        input and .kipbss the first .bss input so the boot info region is

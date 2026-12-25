@@ -1,0 +1,28 @@
+# libc-integration test distribution: kernel + init + the pl011 terminal
+# driver + the standard C (newlib) libc test suite (tests/itest_libc.c),
+# spawned via /etc/inittab.
+#
+# Thread budget: 4 system threads + pl011 + itest_libc = 6 of
+# THREAD_MAX_COUNT=16.
+#
+# Inherits the default spec's sbin components (kern, root), genromfs
+# flags and /etc files (version, motd.txt -- the suite reads both); the
+# bin and init lists REPLACE the inherited lists (see the inheritance
+# semantics in tools/mkdist.py).
+#
+# NOTE: the memory-allocation cases currently FAIL by design: malloc maps
+# memory with root's ROOT_ALLOC_MEM grant-item reply, which the kernel's
+# copy_payload does not deliver yet (known kernel conformance gap, see
+# lib/newlib-bradypos/memory.c). The file-I/O and directory-listing
+# (dirent) cases pass today. Run with:
+#   tests/run-integration-tests.sh --libc
+base: ../../dist/default.yaml
+components:
+  bin:
+    - pl011
+    - itest_libc
+init:
+  - pl011
+  - itest_libc
+suites:
+  - itest_libc

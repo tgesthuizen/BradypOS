@@ -326,6 +326,30 @@ static void handle_vfs_close(L4_thread_id from, L4_msg_tag_t msg_tag)
         (L4_msg_tag_t){.flags = 0, .label = VFS_CLOSE_RET, .u = 0, .t = 0}.raw);
 }
 
+/* Maps a romfs header type (lib/romfs/include/romfs.h) to the VFS
+ * protocol's enum vfs_file_type (lib/vfs/include/vfs.h) -- the wire
+ * format of the TYPE word in both the stat and the readdir reply. */
+static enum vfs_file_type vfs_type_from_romfs(enum romfs_file_type type)
+{
+    switch (type)
+    {
+    case romfs_ft_regular_file:
+        return VFS_FT_REGULAR;
+    case romfs_ft_directory:
+        return VFS_FT_DIRECTORY;
+    case romfs_ft_symbolic_link:
+        return VFS_FT_SYMLINK;
+    case romfs_ft_hard_link:
+        return VFS_FT_HARDLINK;
+    case romfs_ft_block_device:
+    case romfs_ft_char_device:
+    case romfs_ft_fifo:
+    case romfs_ft_socket:
+        return VFS_FT_OTHER;
+    }
+    return VFS_FT_OTHER;
+}
+
 static void handle_vfs_stat(L4_thread_id from, L4_msg_tag_t msg_tag)
 {
     if (msg_tag.u != 1 || msg_tag.t != 0)
@@ -351,29 +375,8 @@ static void handle_vfs_stat(L4_thread_id from, L4_msg_tag_t msg_tag)
         VFS_STAT_RET_OP,
         (L4_msg_tag_t){.u = 2, .t = 2, .flags = 0, .label = VFS_STAT_RET}.raw);
     L4_load_mr(VFS_STAT_RET_SIZE, file_info.size);
-    enum vfs_file_type vfs_type = VFS_FT_OTHER;
-    switch (file_info.type)
-    {
-    case romfs_ft_regular_file:
-        vfs_type = VFS_FT_REGULAR;
-        break;
-    case romfs_ft_directory:
-        vfs_type = VFS_FT_DIRECTORY;
-        break;
-    case romfs_ft_symbolic_link:
-        vfs_type = VFS_FT_SYMLINK;
-        break;
-    case romfs_ft_hard_link:
-        vfs_type = VFS_FT_HARDLINK;
-        break;
-    case romfs_ft_block_device:
-    case romfs_ft_char_device:
-    case romfs_ft_fifo:
-    case romfs_ft_socket:
-        vfs_type = VFS_FT_OTHER;
-        break;
-    }
-    L4_load_mr(VFS_STAT_RET_TYPE, (unsigned)vfs_type);
+    L4_load_mr(VFS_STAT_RET_TYPE,
+               (unsigned)vfs_type_from_romfs(file_info.type));
     // Include the terminating NUL so the receiver gets a valid C string.
     const size_t name_len = strlen(file_info.name) + 1;
     memcpy(stat_reply_name, file_info.name, name_len);
@@ -464,7 +467,8 @@ static void handle_vfs_readdir(L4_thread_id from, L4_msg_tag_t msg_tag)
         VFS_READDIR_RET_OP,
         (L4_msg_tag_t){.u = 3, .t = 2, .flags = 0, .label = VFS_READDIR_RET}
             .raw);
-    L4_load_mr(VFS_READDIR_RET_TYPE, target_info.type);
+    L4_load_mr(VFS_READDIR_RET_TYPE,
+               (unsigned)vfs_type_from_romfs(target_info.type));
     L4_load_mr(VFS_READDIR_RET_SIZE, target_info.size);
     L4_load_mr(VFS_READDIR_RET_OFF_NEXT,
                romfs_next_file(&romfs_ops, offset, NULL));

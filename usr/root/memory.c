@@ -88,6 +88,21 @@ static void create_ipc_alloc_error(int errno)
  * memory region is free for it.
  * Update the protocol so that actual map objects are handed out and make sure
  * to also take access rights away when a process frees pages.
+ *
+ * The reply is spec-conformant (L4 X.2, "Messages and Message Registers",
+ * p. 51): the untyped words live in MR 1..u and the typed items in
+ * MR u+1..u+t. The two-word grant item sits at MR 1..2, so the tag must
+ * declare u = 0, t = 2 (cf. the spec's own example "struct (label,
+ * MapItem m)" with u = 0, t = 2 and the item at MR 1,2).
+ *
+ * KNOWN KERNEL CONFORMANCE GAP: the kernel's copy_payload (kern/syscall/
+ * ipc.c) does not implement the grant-item case (the item is skipped),
+ * so delivering this spec-correct reply terminates without handing the
+ * grant item to the receiver. Per L4 X.2 §5.3 (p. 57) a grant item hands the
+ * fpage over to the grantee (conflicting pages in the grantee are implicitly
+ * unmapped, the granter loses access until the page is returned). This is
+ * tracked as a kernel gap (see the IPC payload integration tests); userspace is
+ * written to the spec and does not work around it.
  */
 void handle_ipc_alloc(L4_msg_tag_t msg_tag)
 {
@@ -98,7 +113,18 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
     }
     L4_fpage_t requested_fpage;
     L4_store_mr(1, &requested_fpage.raw);
-    void *mem = alloc_pages(1 << (requested_fpage.s + 9));
+    /* Sanity-check the requested size before shifting by it: s encodes
+     * log2(size) - 9, and anything above 9 (>= 256 KiB, the whole SRAM)
+     * can never be satisfied anyway. This also keeps the shift below
+     * well-defined. */
+    if (requested_fpage.s > 9)
+    {
+        create_ipc_alloc_error(EINVAL);
+        return;
+    }
+    // The requested fpage encodes the size as 1 << (s + 9) bytes;
+    // alloc_pages takes a count of 512-byte pages.
+    void *mem = alloc_pages(1 << requested_fpage.s);
     if (mem == NULL)
     {
         create_ipc_alloc_error(ENOMEM);
@@ -111,7 +137,7 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
     L4_msg_tag_t answer_tag;
     answer_tag.flags = 0;
     answer_tag.label = ROOT_ALLOC_MEM_RET;
-    answer_tag.u = 1;
+    answer_tag.u = 0;
     answer_tag.t = 2;
     L4_load_mr(0, answer_tag.raw);
     L4_load_grant_item(1, &grant_item);

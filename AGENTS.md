@@ -102,17 +102,143 @@ Notes:
 - `bradypos.bin` in the build directory is a symlink; use `cp -L`
   when copying it into e.g. a Docker volume.
 
+## Writing standard C programs (newlib)
+
+BradypOS can build ordinary standard C programs against a **pure-CMake
+newlib** (no autoconf/automake/configure anywhere in the build; the
+owner rejected autoconf-in-cmake). The newlib subtree lives in
+`lib/newlib` (newlib main @ 2024-07-10, version 4.4.0); refreshing to a
+newer release is a follow-up.
+
+### How the build works
+
+- `lib/newlib/CMakeLists.txt` generates the two headers the autotools
+  build would produce, with plain CMake `file(READ)`/`string(REGEX)`/
+  `file(WRITE)` operations:
+  - `newlib.h` from `newlib/newlib.hin` (the autoheader feature-config
+    template) using a curated embedded profile (see
+    `NEWLIB_CURATED_DEFINES` in that file: `_WANT_IO_C99_FORMATS`,
+    `_WANT_IO_LONG_LONG`, `_HAVE_INITFINI_ARRAY`,
+    `_HAVE_CC_INHIBIT_LOOP_TO_LIBCALL`, `_LDBL_EQ_DBL`,
+    `_WANT_USE_LONG_TIME_T`; everything else stays undefined),
+  - `_newlib_version.h` from `newlib/_newlib_version.hin`, with the
+    version numbers parsed out of `newlib/acinclude.m4`,
+  - a stub `config.h` (only the excluded `libc/sys/*` ports include it).
+- The build assembles a build-tree sysroot at
+  `build/lib/newlib/sysroot/`: `include/` (libc/include plus the arm
+  machine overlay, mirroring the autotools `make install` header copy,
+  plus the generated headers) and `lib/libc.a` + `lib/libm.a`.
+- The libc subset is curated in `lib/newlib/newlib/libc/*/CMakeLists.txt`
+  (argz, ctype, errno, misc, posix, reent, search, signal, ssp, stdio,
+  stdlib, string, syscalls, time; libm from `libm/common` plus a few
+  `libm/math` routines). Notable exclusions, all documented in the
+  CMake files: newlib's own **malloc family** (BradypOS provides malloc
+  itself, see below), `libc/sys/*` OS ports (BradypOS has its own
+  syscall layer), `libc/machine/arm` armv7/thumb2 assembly (generic C
+  routines are used), dirent (BradypOS implements it itself in
+  `lib/newlib-bradypos`, see below), stdio64, locale, iconv, ndbm,
+  fnmatch, glob/ftw.
+- `NO_FLOATING_POINT` is defined for the libc build: float printf/scanf
+  (%f) is **not supported**. newlib's float printing pulls in libgcc's
+  `divdf3`/`divsf3`, which carry absolute function-pointer tables; in a
+  PIE those become dynamic relocations against read-only segments, and
+  the BradypOS loader cannot apply them (read-only segments are mapped
+  straight from the romfs image, `lib/elf/elf.c`). Programs using float
+  division fail at link time with "read-only segment has dynamic
+  relocations". Integer I/O and float add/mul/compare are unaffected.
+
+### Building a program
+
+Use the helper in `cmake/BradyposProgram.cmake` (included by the
+top-level CMakeLists.txt):
+
+```cmake
+bradypos_add_standard_program(myprog myprog.c other.c)
+```
+
+It links the shared crt0 (`lib/newlib-bradypos/crt0.c` + `data.S`), the
+syscall layer (`lib/newlib-bradypos`), newlib libc/libm from the
+sysroot, and libgcc; applies the standard userspace link recipe
+(`rom_app.ld`, `usr/version.ld`, `-pie`,
+`-Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512`); and
+registers the component in the dist manifest so YAML specs can ship it.
+See `usr/hello/` for a complete example and `tests/dist/hello.yaml`
+for a distribution spec shipping it (assemble with
+`python3 tools/mkdist.py --build build --spec tests/dist/hello.yaml -o
+hello.bin --hex`).
+
+Program properties:
+
+- **Entry ABI** (same as `usr/bsh/bsh.c`): root starts the thread with
+  SP = `&__sp - 2` words; `_start` does `pop {r0, r1}; movs r9, r1` --
+  **r9 is the GOT base**, required by `-msingle-pic-base` (all
+  userspace is compiled with it; `L4_my_utcb()` loads `&__utcb` from a
+  GOT slot at r9+offset). `__sp`/`__utcb` come from
+  `lib/newlib-bradypos/data.S`; the stack size is
+  `BRADYPOS_PROGRAM_STACK_SIZE` (default 4096, must be a multiple of
+  512; newlib's printf needs much more stack than the 512 bytes the
+  native programs use).
+- **ctors**: `_HAVE_INITFINI_ARRAY` is defined and `rom_app.ld` provides
+  `.preinit_array`/`.init_array`/`.fini_array` (in the writable segment,
+  because root applies `R_ARM_RELATIVE` relocations by writing to the
+  loaded pages) with the `__*_array_start/end` symbols; crt0 calls
+  `__libc_init_array()` before `main()` and `__libc_fini_array()`
+  after.
+- **stdio fds 0/1/2** go to the terminal service (`include/term.h`
+  protocol, pl011 driver); other fds go to the VFS (romfs server)
+  via the protocol in `lib/vfs/include/vfs.h`. The romfs is read-only:
+  `open` with write flags and `write` on file fds fail with `EROFS`.
+- **malloc** is provided by `lib/newlib-bradypos/memory.c` on top of
+  `bradypos_mmap()`/`bradypos_munmap()` (`lib/newlib-bradypos/
+  bradypos-mmap.h`), which use root's page-allocation protocol
+  (`ROOT_ALLOC_MEM`/`ROOT_FREE_MEM`, `usr/root/memory.c`). Regions are
+  sub-allocated with `lib/buddy/linked_list_alloc.c` (page-granular:
+  every allocation rounds up to whole 512-byte pages). newlib's own
+  malloc sources are excluded from the libc build to avoid duplicate
+  symbols. `_sbrk` always fails with `ENOMEM` -- sbrk's contiguous
+  growth cannot be provided; use malloc/mmap.
+- **Known kernel conformance gap (malloc/mmap)**: root's
+  `ROOT_ALLOC_MEM` reply is spec-correct (L4 X.2 p. 51: tag `u=0, t=2`,
+  two-word grant item at MR 1..2; §5.3 grant semantics), but the
+  kernel's `copy_payload` (`kern/syscall/ipc.c`) does not implement the
+  grant-item case (the item is skipped), so delivering the reply
+  terminates without handing the item over. This is tracked as a
+  kernel gap (see the IPC payload integration tests, PR #8); userspace
+  is written to the spec and does not work around it. Consequence:
+  anything that mallocs -- including `fopen` (newlib allocates a FILE)
+  and buffered printf (newlib allocates the stdio buffer) -- fails today
+  (the allocation comes back empty). Give stdout a user-provided buffer
+  with `setvbuf`
+  and use `open`/`read` instead of `fopen` to stay malloc-free (this is
+  what `usr/hello` does for its working phases).
+- Standard programs must **not** link `libstring` or the `l4` target
+  (newlib provides its own string/memory functions and the L4 wrapper
+  externals are compiled into `lib/newlib-bradypos` directly --
+  duplicate symbols otherwise). The helper handles this.
+- **dirent** (`opendir`/`fdopendir`/`readdir`/`readdir_r`/`rewinddir`/
+  `seekdir`/`telldir`/`closedir`/`dirfd`) is implemented in
+  `lib/newlib-bradypos/syscalls.c` on top of the VFS `readdir` op, with
+  the platform `<sys/dirent.h>` overlaid onto the sysroot
+  (`lib/newlib-bradypos/include/sys/dirent.h`). Directory streams come
+  from a **static pool of 4** (malloc-free, so listing works despite the
+  kernel grant-item gap); `opendir` fails with `EMFILE` when the pool is
+  exhausted. `MAXNAMLEN` is 64 (= `VFS_PATH_MAX`), `d_ino` carries the
+  romfs offset, hardlinks report `DT_UNKNOWN` (genromfs emits `.` as the
+  root header itself but as a hardlink in subdirectories, and `..`
+  always as a hardlink; hardlinks are not resolved at readdir time).
+  `scandir`/`alphasort`
+  are **not** provided (they need malloc).
+- Further limitations: no
+  wall clock (`_times`/`_gettimeofday` are `ENOSYS` stubs), single
+  "C" locale (`lib/newlib-bradypos/locale.c` answers `_localeconv_r`),
+  no float printf/scanf (see above).
+
 ## Running in the emulator
 
 BradypOS runs in [rp2040js](https://github.com/wokwi/rp2040js), wokwi's
-RP2040 emulator, packaged as a Docker image via
-`emulator/emulator/Dockerfile`. The Dockerfile takes the rp2040js
-version as the build argument `RPJS_VER` (default `0.1.0`); use a
-recent version such as `1.4.4`, whose demo supports `--image`:
-
-```sh
-docker build --build-arg RPJS_VER=1.4.4 -t rp2040js-emulator:1.4.4 emulator/emulator
-```
+RP2040 emulator, used through the `rp2040js-emulator:1.4.4` Docker
+image (see `tests/README.md` for how the integration tests drive it;
+`tests/run-integration-tests.sh` runs images in it automatically).
 
 ### Semihosting caveat
 
@@ -122,8 +248,7 @@ its debug output through semihosting (`bkpt 0xab` via `sh_write0` in
 `kern/debug.c`). With a default kernel build the emulator therefore
 stops at the kernel's first `dbg_puts` and nothing else happens.
 
-To boot in the emulator, build with semihosting disabled (branch
-`emulator-no-semihosting`):
+To boot in the emulator, build with semihosting disabled:
 
 ```sh
 cmake -S . -B build-no-sh -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
