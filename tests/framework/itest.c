@@ -127,23 +127,22 @@ static bool term_write(const char *buf, size_t size)
     ensure_term_service();
     while (size)
     {
-        const size_t chunk =
-            size > ITEST_TERM_CHUNK ? ITEST_TERM_CHUNK : size;
-        L4_load_mr(TERM_WRITE_OP,
-                   (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = TERM_WRITE}
-                       .raw);
+        const size_t chunk = size > ITEST_TERM_CHUNK ? ITEST_TERM_CHUNK : size;
+        L4_load_mr(
+            TERM_WRITE_OP,
+            (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = TERM_WRITE}
+                .raw);
         L4_load_mr(TERM_WRITE_FLAGS, 0);
-        const struct L4_simple_string_item item = {
-            .c = 0,
-            .type = L4_data_type_string_item,
-            .compound = 0,
-            .length = chunk,
-            .ptr = (unsigned)buf};
+        const struct L4_simple_string_item item = {.c = 0,
+                                                   .type =
+                                                       L4_data_type_string_item,
+                                                   .compound = 0,
+                                                   .length = chunk,
+                                                   .ptr = (unsigned)buf};
         L4_load_string_item(TERM_WRITE_BUF, &item);
         L4_thread_id from;
-        const L4_msg_tag_t answer =
-            L4_ipc(term_service, term_service, L4_timeouts(L4_never, L4_never),
-                   &from);
+        const L4_msg_tag_t answer = L4_ipc(
+            term_service, term_service, L4_timeouts(L4_never, L4_never), &from);
         if (L4_ipc_failed(answer) || answer.label != TERM_WRITE_RET)
         {
             return false;
