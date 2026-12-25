@@ -48,22 +48,26 @@ jobs:
       - name: checkout
         uses: actions/checkout@v4
 
-      - name: install python3 + PyYAML + ccache
-        # tools/mkdist.py (invoked by the image target) needs python3 with
-        # PyYAML; the builder image ships neither. ccache dramatically
-        # speeds up rebuilds by caching compilation results across runs.
-        run: apt-get update && apt-get install -y python3 python3-yaml ccache
+      # python3, python3-yaml and ccache are pre-installed in the
+      # builder-arm-none-eabi image (ci-container branch). No apt step
+      # needed here.
 
       - name: restore ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          # Single cache shared across ALL CI jobs (all matrix build types
-          # + integration tests). ccache internally differentiates build
-          # variants via its hash of preprocessor output + compiler flags,
-          # so Debug/Release/LTO/itest objects coexist in one directory.
-          key: ccache-${{ runner.os }}-${{ hashFiles('**.c', '**.h', '**/CMakeLists.txt', '**.cmake', 'arm-gcc.tc') }}
+          # The key deliberately does NOT hash source files: ccache
+          # already hashes file contents + compiler flags internally, so
+          # a stable key lets unchanged files hit across commits (a
+          # source-hash key invalidated the whole cache on every commit,
+          # giving a 0.16% hit rate). Each matrix job saves under its own
+          # unique key — cache entries are immutable, so jobs sharing one
+          # key would race on save and discard each other's entries.
+          # restore-keys fall back from the same build type to any recent
+          # cache, so all jobs still share one cache pool.
+          key: ccache-${{ runner.os }}-${{ matrix.build-flags.name }}-${{ github.run_id }}
           restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.build-flags.name }}-
             ccache-${{ runner.os }}-
 
       - name: configure
