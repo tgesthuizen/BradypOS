@@ -1,7 +1,7 @@
 # BradyposProgram.cmake -- helper for building standard C (newlib)
 # programs on BradypOS.
 #
-# bradypos_add_standard_program(target sources...)
+# bradypos_add_standard_program(target [DIST_DIR dir] sources...)
 #
 # Builds a standard C program against the pure-cmake newlib sysroot
 # (lib/newlib) with the BradypOS program ABI:
@@ -31,6 +31,12 @@
 # needed.
 
 function(bradypos_add_standard_program target)
+  cmake_parse_arguments(PROG "" "DIST_DIR" "" ${ARGN})
+  set(sources ${PROG_UNPARSED_ARGUMENTS})
+  if(NOT DEFINED PROG_DIST_DIR)
+    set(PROG_DIST_DIR "bin")
+  endif()
+
   if(NOT TARGET newlib_bradypos_crt0 OR NOT TARGET newlib_bradypos OR
      NOT TARGET newlib_sysroot)
     message(FATAL_ERROR
@@ -39,7 +45,7 @@ function(bradypos_add_standard_program target)
       "must be processed first")
   endif()
 
-  add_executable(${target} ${ARGN})
+  add_executable(${target} ${sources})
 
   # LINK_GROUP:BRADYPOS_RESCAN emits --start-group/--end-group around the
   # archives (feature defined in the top-level CMakeLists.txt): the
@@ -75,5 +81,5 @@ function(bradypos_add_standard_program target)
   # Register with the distribution manifest so YAML specs
   # (dist/*.yaml, tests/dist/*.yaml) can ship the program via
   # tools/mkdist.py.
-  bradypos_register_dist_component(${target} bin)
+  bradypos_register_dist_component(${target} ${PROG_DIST_DIR})
 endfunction()

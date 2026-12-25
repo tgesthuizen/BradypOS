@@ -62,10 +62,10 @@ function(add_itest_binary name)
     INIT_TASK spawn
   )
   # Register with the distribution manifest (dist/CMakeLists.txt emits
-  # build/dist/manifest.json for tools/mkdist.py). Which suites a
-  # distribution image contains is decided by the YAML specs in
-  # tests/dist/, not here.
-  bradypos_register_dist_component(${name} bin)
+  # build/dist/manifest.json for tools/mkdist.py). Test suites live in
+  # /libexec/tests/ so the sequential driver can auto-discover them via
+  # VFS readdir -- no hardcoded list needed.
+  bradypos_register_dist_component(${name} libexec/tests)
 endfunction()
 
 # All test suites are always compiled, exactly like the regular programs
@@ -101,4 +101,45 @@ endforeach()
 # which cases pass today and which fail at the known kernel grant-item
 # gap. Image content comes from tests/dist/libc.yaml;
 # tests/run-integration-tests.sh --libc stamps and runs it.
-bradypos_add_standard_program(itest_libc itest_libc.c)
+bradypos_add_standard_program(itest_libc DIST_DIR libexec/tests itest_libc.c)
+
+# Sequential test driver: auto-discovers test binaries by listing
+# /libexec/tests/ via the VFS (romfs) service, then spawns each one via
+# ROOT_SPAWN, waits for ROOT_EXIT_NOTIFY, then spawns the next. Output
+# goes through the term service (pl011) via IPC. This reduces the thread
+# budget from sum-of-all-suites to driver + max-suite, allowing more
+# tests per distribution image. The driver is a native program (like
+# bsh) with its own crt0 and data.s -- it does NOT link the itest
+# framework. Image content comes from tests/dist/sequential.yaml.
+add_executable(
+  itest_driver
+  itest_driver.c
+  data_driver.s
+)
+target_link_libraries(
+  itest_driver
+  PUBLIC
+  l4
+  libroot
+  libstring
+  libvfs
+)
+target_link_options(
+  itest_driver
+  PUBLIC
+  -Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512
+  -T ${BRADYPOS_USER_LINKER_SCRIPT}
+  -Wl,--version-script,${BRADYPOS_USER_VERSION_SCRIPT}
+  -pie
+)
+set_target_properties(
+  itest_driver
+  PROPERTIES
+  OUTPUT_NAME itest_driver
+  LINK_DEPENDS "${BRADYPOS_USER_LINKER_SCRIPT};${BRADYPOS_USER_VERSION_SCRIPT}"
+  INIT_TASK spawn
+)
+bradypos_register_dist_component(itest_driver bin)
+
+# Note: itest_driver stays in /bin (it is spawned from /etc/inittab).
+# Only the test suites it auto-discovers live in /libexec/tests/.
