@@ -61,7 +61,7 @@ inline unsigned L4_thread_control(L4_thread_id dest,
                  : "=r"(ret)
                  : [SYS_THREAD_CONTROL] "i"(SYS_THREAD_CONTROL), "0"(rdest),
                    "r"(rss), "r"(rs), "r"(rp), "r"(rul)
-                 : "r7");
+                 : "r7", "memory");
     return ret;
 }
 
