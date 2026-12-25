@@ -58,6 +58,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
+          # Single cache shared across ALL CI jobs (all matrix build types
+          # + integration tests). ccache internally differentiates build
+          # variants via its hash of preprocessor output + compiler flags,
+          # so Debug/Release/LTO/itest objects coexist in one directory.
           key: ccache-${{ runner.os }}-${{ hashFiles('**.c', '**.h', '**/CMakeLists.txt', '**.cmake', 'arm-gcc.tc') }}
           restore-keys: |
             ccache-${{ runner.os }}-
