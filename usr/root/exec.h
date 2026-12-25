@@ -1,8 +1,10 @@
 #ifndef BRADYPOS_ROOT_EXEC_H
 #define BRADYPOS_ROOT_EXEC_H
 
-#include <stdbool.h>
+#include <l4/thread.h>
 
-bool load_executable(unsigned char *elf_base);
+/* Load an ELF executable, create and start a new thread for it.
+ * Returns the new thread's global ID, or L4_NILTHREAD on failure. */
+L4_thread_id load_executable(unsigned char *elf_base);
 
 #endif
