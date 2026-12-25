@@ -76,7 +76,10 @@ void *bradypos_mmap(size_t size)
     const L4_fpage_t requested = L4_fpage_add_rights(
         L4_fpage_log2(0, size_log2), L4_readable | L4_writable);
 
-    L4_load_br(0, 0);
+    /* Accept map/grant items for the complete address space.  A nil
+     * acceptor (BR0 = 0) would deny the grant item in root's reply
+     * (L4 X.2 p. 66: "Nilpage denies any mapping or granting"). */
+    L4_load_br(0, L4_map_grant_items(L4_complete_address_space).raw);
     L4_load_mr(
         0, (L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = ROOT_ALLOC_MEM}
                .raw);
@@ -103,11 +106,15 @@ void *bradypos_mmap(size_t size)
         return NULL;
     }
     /* Spec-conformant reply: u=0, t=2, the two-word grant item at
-     * MR 1..2 (L4 X.2 p. 51). See the header note about the current
-     * kernel's missing grant-item delivery. */
+     * MR 1..2 (L4 X.2 p. 51). */
     struct L4_grant_item grant;
     L4_store_grant_item(1, &grant);
     const L4_fpage_t granted = L4_grant_item_snd_fpage(&grant);
+    if (granted.raw == L4_nilpage.raw)
+    {
+        errno = EIO;
+        return NULL;
+    }
     return (void *)L4_address(granted);
 }
 
