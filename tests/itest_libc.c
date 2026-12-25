@@ -1040,7 +1040,10 @@ int main(void)
     }
     printf("ITEST-DONE " SUITE " %u %u\n", passed, failed);
 
-    /* Returning from main runs the crt0 exit path (_exit deletes our
-     * thread), the same clean-shutdown pattern romfs_server uses. */
-    return 0;
+    /* Returning from main runs the crt0 exit path: exit(ret) -> _exit()
+     * sends ROOT_EXIT_NOTIFY with this code to the pager (root), which
+     * forwards it to the spawn requester (the sequential test driver).
+     * The exit code MUST reflect test failures -- a sequential driver
+     * relies on it to detect red suites. */
+    return failed > 0 ? 1 : 0;
 }
