@@ -1,8 +1,15 @@
 FROM debian:stable
 RUN apt-get update \
     && apt-get -y upgrade \
-    && apt-get install -y --no-install-recommends build-essential cmake ninja-build genromfs nodejs npm \
+    && apt-get install -y --no-install-recommends build-essential cmake ninja-build genromfs nodejs npm ccache \
     && apt-get clean
+
+# ccache configuration: compressed cache, 2G max size. Same defaults as
+# the ARM image; CI workflows override CCACHE_DIR with a persisted cache.
+RUN ccache --set-config=compression=true \
+    && ccache --set-config=compression_level=6 \
+    && ccache --set-config=max_size=2G \
+    && ccache --version
 # Native (host) toolchain image for the native library builds and tests
 # (libelf, libheap, libromfs, tinyprintf). Unlike builder-arm-none-eabi,
 # this image provides a HOST C compiler (build-essential), because the
