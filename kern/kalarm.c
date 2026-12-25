@@ -15,49 +15,46 @@ void kalarm_init()
     next_event = NULL;
 }
 
-static struct kalarm_event **find_insertion_point(unsigned long when)
-{
-    struct kalarm_event **cur_ptr = &next_event;
-    while (*cur_ptr != NULL && (*cur_ptr)->when < when)
-        cur_ptr = &(*cur_ptr)->next;
-    return cur_ptr;
-}
-
 void register_kalarm_event(struct kalarm_event *ev)
 {
-    struct kalarm_event **ins_ptr = find_insertion_point(ev->when);
-    struct kalarm_event *old_ev = *ins_ptr;
-    kassert(*ins_ptr != ev);
-    *ins_ptr = ev;
-    ev->prev = old_ev;
-    if (old_ev)
+    /* Find the link *ins_ptr whose current target is the first event with
+     * when >= ev->when (the successor); prev is its predecessor. */
+    struct kalarm_event **ins_ptr = &next_event;
+    struct kalarm_event *prev = NULL;
+    while (*ins_ptr != NULL && (*ins_ptr)->when < ev->when)
     {
-        if (old_ev->next != NULL)
-            old_ev->next->prev = ev;
-        old_ev->next = ev;
+        prev = *ins_ptr;
+        ins_ptr = &(*ins_ptr)->next;
     }
+    struct kalarm_event *const next = *ins_ptr;
+    kassert(next != ev);
+    kassert(ev->prev == NULL && ev->next == NULL);
+    ev->prev = prev;
+    ev->next = next;
+    if (next)
+        next->prev = ev;
+    *ins_ptr = ev;
 }
 
-static void unlink_event(struct kalarm_event *ev)
+void remove_kalarm_event(struct kalarm_event *ev)
 {
+    if (ev->prev == NULL && ev->next == NULL && next_event != ev)
+        return; // Event is not registered
     if (ev->next)
         ev->next->prev = ev->prev;
     if (ev->prev)
         ev->prev->next = ev->next;
-    if (next_event == ev)
+    else
         next_event = ev->next;
+    ev->prev = NULL;
+    ev->next = NULL;
 }
 
 void update_kalarm_event(struct kalarm_event *event, unsigned long when)
 {
-    struct kalarm_event **ins_ptr = find_insertion_point(when);
-    unlink_event(event);
+    remove_kalarm_event(event);
     event->when = when;
-    event->prev = *ins_ptr;
-    event->next = *ins_ptr != NULL ? (*ins_ptr)->next : NULL;
-    if (*ins_ptr != NULL)
-        (*ins_ptr)->prev = event;
-    *ins_ptr = event;
+    register_kalarm_event(event);
 }
 
 static inline bool has_pending_kalarm()
