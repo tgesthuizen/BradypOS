@@ -16,7 +16,11 @@ extern unsigned char __bss_end;
 enum
 {
     RPI_PICO_SRAM_BASE = 0x20000000,
-    RPI_PICO_SRAM_SIZE = 0x00042000,
+    /* Main SRAM is 256 KiB (0x20000000-0x20040000); SCRATCH_X and SCRATCH_Y
+     * are separate 4 KiB banks above it. The heap excludes the scratch banks
+     * because the kernel stack lives at 0x20040000 (see kern/start.s) and
+     * must never be handed out via ROOT_ALLOC_MEM. */
+    RPI_PICO_SRAM_SIZE = 0x00040000,
     RPI_PICO_SRAM_END = RPI_PICO_SRAM_BASE + RPI_PICO_SRAM_SIZE,
 };
 
@@ -114,9 +118,9 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
     L4_fpage_t requested_fpage;
     L4_store_mr(1, &requested_fpage.raw);
     /* Sanity-check the requested size before shifting by it: s encodes
-     * log2(size) - 9, and anything above 9 (>= 256 KiB, the whole SRAM)
-     * can never be satisfied anyway. This also keeps the shift below
-     * well-defined. */
+     * log2(size) - 9, and anything above 9 (> 256 KiB, larger than the
+     * entire main SRAM heap) can never be satisfied anyway. This also
+     * keeps the shift below well-defined. */
     if (requested_fpage.s > 9)
     {
         create_ipc_alloc_error(EINVAL);

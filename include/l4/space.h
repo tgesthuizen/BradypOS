@@ -7,15 +7,16 @@
 #include <stdbool.h>
 
 inline bool L4_is_nil_fpage(L4_fpage_t fpage) { return fpage.raw == 0; }
+
 inline unsigned floorlog2(unsigned value)
 {
-    return sizeof(value) - __builtin_clz(value);
+    return sizeof(value) * 8 - 1 - __builtin_clz(value);
 }
 
 inline L4_fpage_t L4_fpage(unsigned base_address, int fpage_size)
 {
     return (L4_fpage_t){
-        .s = floorlog2(fpage_size), .b = base_address >> 9, .perm = 0};
+        .s = floorlog2(fpage_size) - 9, .b = base_address >> 9, .perm = 0};
 }
 
 inline L4_fpage_t L4_fpage_log2(unsigned base_address, int fpage_size_log2)
@@ -45,12 +46,12 @@ inline L4_fpage_t *L4_fpage_add_rights_to(L4_fpage_t *page, unsigned rights)
 }
 inline L4_fpage_t L4_fpage_remove_rights(L4_fpage_t page, unsigned rights)
 {
-    page.perm &= rights;
+    page.perm &= ~rights;
     return page;
 }
 inline L4_fpage_t *L4_fpage_remove_right_from(L4_fpage_t *page, unsigned rights)
 {
-    page->perm &= rights;
+    page->perm &= ~rights;
     return page;
 }
 

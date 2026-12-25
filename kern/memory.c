@@ -9,6 +9,12 @@
 #include <l4/utcb.h>
 #include <stddef.h>
 
+/* EXC_RETURN bits on ARMv6-M (RP2040): bit 2 = SPSEL (0=MSP, 1=PSP),
+ * bit 3 = Mode (0=Handler, 1=Thread). ARMv8-M (RP2350) reassigns these
+ * (bit 2=Mode, bit 3=FType, bit 4=SPSEL) — update when porting. */
+#define EXC_RETURN_SPSEL_BIT 2
+#define EXC_RETURN_MODE_BIT 3
+
 extern L4_kip_t the_kip;
 L4_fpage_t kip_fpage;
 
@@ -59,8 +65,8 @@ static __attribute__((used)) void __isr_hardfault(unsigned lr)
 {
     dbg_log(DBG_INTERRUPT, "Executing HardFault\n");
 
-    const bool fault_in_thread_mode = (lr & (1 << 3)) != 0;
-    const bool uses_psp = (lr & (1 << 2)) != 0;
+    const bool fault_in_thread_mode = (lr & (1 << EXC_RETURN_MODE_BIT)) != 0;
+    const bool uses_psp = (lr & (1 << EXC_RETURN_SPSEL_BIT)) != 0;
 
     if (!fault_in_thread_mode)
     {
@@ -116,7 +122,7 @@ __attribute__((naked)) void isr_hardfault()
         ".cfi_offset 9, -8\n\t"
         ".cfi_offset 14, -4\n\t"
 #endif
-        "ldr r0, =0x20040000\n\t"
+        "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t"
         "ldr r0, [r0]\n\t"
         "movs r9, r0\n\t"
         "movs r0, r1\n\t"

@@ -26,7 +26,7 @@ enum L4_fpage_permissions
     L4_no_access = 0b0000,
 };
 
-#define L4_complete_address_space ((L4_fpage_t){.perm = 0, .s = 1, .b = 0})
+#define L4_complete_address_space ((L4_fpage_t){.perm = 0, .s = 0x3F, .b = 0})
 #define L4_nilpage ((L4_fpage_t){.raw = 0})
 
 #endif

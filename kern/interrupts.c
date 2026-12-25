@@ -10,13 +10,16 @@
 static void nvic_set_priority(unsigned interrupt, unsigned prio)
 {
     const unsigned register_idx = interrupt / 4;
-    const unsigned register_slot = (interrupt & 3) << 4;
-    const unsigned register_mask = ~(((1 << 9) - 1) << register_slot);
+    const unsigned byte_lane = (interrupt & 3) << 3;
+    /* Cortex-M0+ NVIC stores the 2-bit priority in the top bits of each
+     * byte of the IPR registers. */
+    const unsigned prio_shift = byte_lane + 6;
+    const unsigned register_mask = ~(0xFFu << byte_lane);
     volatile unsigned *const target_register =
         &((volatile unsigned *)NVIC_IPRn)[register_idx];
     unsigned value = *target_register;
     value &= register_mask;
-    value |= prio << register_slot;
+    value |= (prio & 0x3u) << prio_shift;
     *target_register = value;
 }
 
@@ -30,10 +33,8 @@ enum
 
 void interrupts_init()
 {
-    // BUG: Setting NVIC priorities makes the system hardfault when interrupts
-    // are enabled.
     for (int i = 0; i < 32; ++i)
-        nvic_set_priority(i, DEFAULT_IRQ_PRIORITY << 30);
+        nvic_set_priority(i, DEFAULT_IRQ_PRIORITY);
     // Disable all IRQs
     *(volatile unsigned *)NVIC_ICER = ~0;
     *(volatile unsigned *)(PPB_BASE + SHPR2_OFFSET) = (SVCALL_PRIORITY << 30);

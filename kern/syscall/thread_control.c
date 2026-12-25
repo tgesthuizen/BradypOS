@@ -62,7 +62,7 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     // Make sure to check whether the UTCB location is valid in the potentially
     // new address space, not in the current one
     L4_fpage_t utcb_fpage = space_specifier_tcb->as->utcb_page;
-    if (!fpage_contains_object(utcb_fpage, utcb_location, 160))
+    if (!fpage_contains_object(utcb_fpage, utcb_location, L4_UTCB_SIZE))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;
@@ -121,7 +121,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     }
     if (space_control_tcb &&
         !fpage_contains_object(space_control_tcb->as->utcb_page, utcb_location,
-                               160))
+                               L4_UTCB_SIZE))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_kip_area;
