@@ -18,10 +18,11 @@ function(bradypos_register_dist_component target dir)
     message(FATAL_ERROR
       "bradypos_register_dist_component: no such target: '${target}'")
   endif()
-  if(NOT "${dir}" STREQUAL "sbin" AND NOT "${dir}" STREQUAL "bin")
+  if(NOT "${dir}" STREQUAL "sbin" AND NOT "${dir}" STREQUAL "bin"
+     AND NOT "${dir}" STREQUAL "libexec/tests")
     message(FATAL_ERROR
-      "bradypos_register_dist_component(${target}): dir must be 'sbin' or "
-      "'bin', got '${dir}'")
+      "bradypos_register_dist_component(${target}): dir must be 'sbin', "
+      "'bin' or 'libexec/tests', got '${dir}'")
   endif()
   get_property(components GLOBAL PROPERTY BRADYPOS_DIST_COMPONENTS)
   foreach(entry ${components})
