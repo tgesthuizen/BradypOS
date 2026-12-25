@@ -28,8 +28,7 @@ the_kip:
 
 	.zero 0x50
 	// Minimal UTCB area size is 512 bytes, UTCBs are 2^3 byte
-	// aligned and are sizeof(struct L4_utcb_t) = 140 bytes large
-	// (11 words + mr[16] + br[8] = 11*4 + 64 + 32 = 140)
+	// aligned and are sizeof(L4_utcb_t) = 140 bytes large
 	.word (9 << 16) | (3 << 10) | (140 / 4)
 	.word 0xA0 /* KIP is 1024 bytes */
 	.zero 0x8

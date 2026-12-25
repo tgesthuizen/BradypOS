@@ -52,8 +52,6 @@ void syscall_space_control()
     {
         // The error here really is that the address space was already
         // initialized
-        // FIX (bug #5): Added missing return — the original fell through,
-        // overwrote utcb_page, and returned success (r0=1) despite the error.
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;
         return;

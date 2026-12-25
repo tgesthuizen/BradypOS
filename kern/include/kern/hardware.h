@@ -42,15 +42,13 @@
 #define KERN_STACK_REGION_BASE 0x20040000
 #define KERN_STACK_REGION_SIZE 0x200
 
-/* Stringification helpers for using C macros in inline asm */
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
 
-/* KERN_STACK_REGION_BASE as a string literal, for use inside inline asm
- * string concatenations (e.g. "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t").
- * Must be a single identifier at the use site: calling STR() directly
- * inside an asm() string makes clang-format re-align the whole block
- * around the macro call's parentheses. */
+/* String-literal form of KERN_STACK_REGION_BASE for inline asm string
+ * concatenation. Must stay a single identifier at the use site: spelling
+ * STR(KERN_STACK_REGION_BASE) inline makes clang-format re-align the
+ * surrounding asm block. */
 #define KERN_STACK_REGION_BASE_STR STR(KERN_STACK_REGION_BASE)
 
 #endif

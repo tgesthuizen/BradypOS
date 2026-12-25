@@ -9,20 +9,9 @@
 #include <l4/utcb.h>
 #include <stddef.h>
 
-/* EXC_RETURN bit definitions differ between ARMv6-M and ARMv8-M:
- *
- * ARMv6-M (Cortex-M0+, RP2040):
- *   bit 2: SPSEL   (0 = MSP, 1 = PSP)
- *   bit 3: Mode    (0 = Handler, 1 = Thread)
- *
- * ARMv8-M (Cortex-M33, RP2350):
- *   bit 2: Mode    (0 = Handler, 1 = Thread)
- *   bit 3: FType   (0 = integer, 1 = floating-point)
- *   bit 4: SPSEL   (0 = MSP, 1 = PSP)
- *   bit 5: DCRS    (0 = default, 1 = callee registers pushed)
- *
- * The macros below use ARMv6-M semantics. When porting to ARMv8-M,
- * these must be updated. */
+/* EXC_RETURN bits on ARMv6-M (RP2040): bit 2 = SPSEL (0=MSP, 1=PSP),
+ * bit 3 = Mode (0=Handler, 1=Thread). ARMv8-M (RP2350) reassigns these
+ * (bit 2=Mode, bit 3=FType, bit 4=SPSEL) — update when porting. */
 #define EXC_RETURN_SPSEL_BIT 2
 #define EXC_RETURN_MODE_BIT 3
 

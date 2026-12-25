@@ -29,14 +29,14 @@ enum
     L4_executable = 0b0001,
 };
 
-/* BROKEN: current implementation */
+/* Original (buggy) implementation */
 static inline L4_fpage_t remove_rights_broken(L4_fpage_t page, unsigned rights)
 {
     page.perm &= rights;
     return page;
 }
 
-/* FIXED */
+/* Fixed implementation */
 static inline L4_fpage_t remove_rights_fixed(L4_fpage_t page, unsigned rights)
 {
     page.perm &= ~rights;

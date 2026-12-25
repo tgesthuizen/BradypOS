@@ -16,13 +16,10 @@ extern unsigned char __bss_end;
 enum
 {
     RPI_PICO_SRAM_BASE = 0x20000000,
-    /* Main SRAM is 256 KiB (0x20000000–0x20040000). SCRATCH_X (0x20040000)
-     * and SCRATCH_Y (0x20041000) are separate 4 KiB banks.
-     * FIX (bug #1): The original used RPI_PICO_SRAM_SIZE = 0x42000 which
-     * included both scratch banks in the heap. The kernel stack lives at
-     * 0x20040000 (start of SCRATCH_X, see kern/start.s kern_stack_base),
-     * so root could hand the kernel stack to a userspace program via
-     * ROOT_ALLOC_MEM — a security issue. Limit the heap to main SRAM only. */
+    /* Main SRAM is 256 KiB (0x20000000-0x20040000); SCRATCH_X and SCRATCH_Y
+     * are separate 4 KiB banks above it. The heap excludes the scratch banks
+     * because the kernel stack lives at 0x20040000 (see kern/start.s) and
+     * must never be handed out via ROOT_ALLOC_MEM. */
     RPI_PICO_SRAM_SIZE = 0x00040000,
     RPI_PICO_SRAM_END = RPI_PICO_SRAM_BASE + RPI_PICO_SRAM_SIZE,
 };

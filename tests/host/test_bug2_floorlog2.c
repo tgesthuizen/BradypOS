@@ -14,7 +14,7 @@
 
 #include <stdio.h>
 
-/* Current implementation from include/l4/space.h (BROKEN) */
+/* Original (buggy) implementation from include/l4/space.h */
 static inline unsigned floorlog2_broken(unsigned value)
 {
     return sizeof(value) - __builtin_clz(value);
