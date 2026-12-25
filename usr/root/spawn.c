@@ -63,8 +63,8 @@ void init_spawn_tracking(void)
  * We resolve the path via the romfs server, load the executable, record
  * the requester for exit forwarding, and reply with the child TID.
  *
- * Path format: "bin/hello" or "/bin/hello" (absolute from romfs root).
- * Only single-level paths are supported for now (no nested directories).
+ * Path format: "bin/hello", "/bin/hello", or nested paths like
+ * "libexec/tests/itest_thread" (arbitrary depth supported).
  */
 void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from)
 {
@@ -93,65 +93,50 @@ void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from)
     if (*component == '/')
         ++component;
 
-    /* Find the first path component (up to next slash or end) */
-    const char *slash = component;
-    while (*slash != '\0' && *slash != '/')
-        ++slash;
-    const size_t first_len = (size_t)(slash - component);
-
-    /* For now, only support single-component paths (e.g. "bin/hello"
-     * becomes: open "bin", then open "hello" inside it).
-     * Two-level paths: dir/file */
-    int dir_fd = 3;  /* ROOT_FD */
-    int file_fd = 5; /* spare fd */
-    if (!open_root_fd(romfs_thread_id, dir_fd))
+    /* Walk path components iteratively, ping-ponging between two fds.
+     * fds 6 and 7 are used (OTHER_FD_START from config.c; fds 3-5 are
+     * ROOT_FD/ETC_FD/INITTAB_FD). */
+    int cur_fd = 6;
+    int next_fd = 7;
+    if (!open_root_fd(romfs_thread_id, cur_fd))
         goto error;
 
-    int result_fd = -1;
-
-    if (*slash == '/')
+    const char *ptr = component;
+    while (1)
     {
-        /* Two-level path: dir/file */
-        const char *file_component = slash + 1;
-        const char *end = file_component;
+        /* Find end of current component */
+        const char *end = ptr;
         while (*end != '\0' && *end != '/')
             ++end;
-        const size_t file_len = (size_t)(end - file_component);
-        if (file_len == 0)
+        const size_t comp_len = (size_t)(end - ptr);
+        if (comp_len == 0)
         {
-            close(romfs_thread_id, dir_fd);
+            close(romfs_thread_id, cur_fd);
             goto error;
         }
-        int subdir_fd = file_fd;
-        if (!open_at(romfs_thread_id, dir_fd, subdir_fd, component, first_len))
+
+        /* Open this component relative to cur_fd */
+        if (!open_at(romfs_thread_id, cur_fd, next_fd, ptr, comp_len))
         {
-            close(romfs_thread_id, dir_fd);
+            close(romfs_thread_id, cur_fd);
             goto error;
         }
-        int target_fd = file_fd + 1;
-        if (!open_at(romfs_thread_id, subdir_fd, target_fd, file_component,
-                     file_len))
-        {
-            close(romfs_thread_id, subdir_fd);
-            close(romfs_thread_id, dir_fd);
-            goto error;
-        }
-        close(romfs_thread_id, subdir_fd);
-        close(romfs_thread_id, dir_fd);
-        result_fd = target_fd;
-    }
-    else
-    {
-        /* Single-level path: file at root */
-        if (!open_at(romfs_thread_id, dir_fd, file_fd, component, first_len))
-        {
-            close(romfs_thread_id, dir_fd);
-            goto error;
-        }
-        close(romfs_thread_id, dir_fd);
-        result_fd = file_fd;
+
+        /* Move to the newly opened fd */
+        close(romfs_thread_id, cur_fd);
+        const int tmp = cur_fd;
+        cur_fd = next_fd;
+        next_fd = tmp;
+
+        /* Advance past any slashes */
+        ptr = end;
+        while (*ptr == '/')
+            ++ptr;
+        if (*ptr == '\0')
+            break; /* done: cur_fd is the target file */
     }
 
+    const int result_fd = cur_fd;
     static char filename_buf[VFS_PATH_MAX];
     struct vfs_stat_result file_stat =
         stat(romfs_thread_id, result_fd, filename_buf);
