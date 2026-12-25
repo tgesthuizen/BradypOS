@@ -47,6 +47,13 @@ specs; on Debian/Ubuntu: `apt-get install python3 python3-yaml`) and an
 export PATH="$HOME/bradypos/bin:$PATH"
 ```
 
+The toolchain at `~/bradypos` contains **binutils 2.47**, **GCC 16.2.0**,
+and **gdb 18.1** (built with Python support for the elf-sniffer plugin),
+plus **OpenOCD 0.12.0**. It was built with `toolchain/build-toolchain.sh`
+(see `toolchain/README.md` on the `ci-container` branch for details).
+The previous toolchain (binutils 2.45 + GCC 15.2.0) is backed up at
+`~/bradypos-old`.
+
 Configure and build in an out-of-tree build directory:
 
 ```sh
@@ -329,3 +336,209 @@ The directory `emulator/` also contains a separate, minimal test
 kernel (its own CMake project in `emulator/kern`) that was used for
 early emulator bring-up; it is not the BradypOS build described
 above.
+
+## Debugging on real hardware
+
+BradypOS can be flashed and debugged on real RP2040 hardware using a
+CMSIS-DAP debug probe (e.g. a Raspberry Pi Pico running the Debugprobe
+firmware) and OpenOCD.
+
+### Hardware setup
+
+- Target: RP2040 board (e.g. Raspberry Pi Pico)
+- Debug probe: CMSIS-DAP compatible probe connected via SWD
+  (SWDIO, SWCLK, GND)
+- The probe appears as `/dev/ttyACM0` (this is the *probe's* CDC-ACM,
+  not the target's UART -- target UART output goes to physical GPIO
+  pins and needs a separate USB-serial adapter to capture)
+
+### Starting OpenOCD
+
+```sh
+~/bradypos/bin/openocd -f interface/cmsis-dap.cfg -f target/rp2040.cfg \
+  -c "adapter speed 5000"
+```
+
+Or use the convenience script: `./launch_debug_server.sh`
+
+OpenOCD listens on:
+- **Port 3333**: GDB server
+- **Port 4444**: Telnet console (for direct `monitor` commands)
+
+### GDB
+
+The `arm-none-eabi-gdb` in `~/bradypos/bin` is gdb 18.1 built **with
+Python support** (linked against the system Python 3.14). This is
+required for the `elf-sniffer.py` plugin (`add-symbol-file-for-pie`)
+used by `debug.gdb` to load PIE binary symbols at runtime addresses.
+
+**Caveat:** Because gdb links against the system `libpython3.14`, it
+will break if the system Python is upgraded (the same issue that
+killed the previous toolchain's gdb). If gdb fails with a
+`libpython3.14.so.1.0: cannot open shared object file` error after a
+system upgrade, rebuild gdb from the `gdb-18.1.tar.xz` tarball with
+`--with-python` against the new system Python.
+
+```sh
+export PATH="$HOME/bradypos/bin:$PATH"
+arm-none-eabi-gdb -x debug.gdb
+# Then inside gdb:
+(gdb) target remote localhost:3333
+```
+
+The system `gdb` (Debian package) does **not** have ARM target support
+compiled in and cannot be used.
+
+### The debug.gdb script
+
+`debug.gdb` in the repository root defines helper commands for common
+debugging tasks. It must be sourced from the repository root (paths
+are relative). **Note:** the paths in `debug.gdb` are hardcoded to
+`build/` -- edit them to match your build directory (e.g.
+`build-release-os-lto/`).
+
+```sh
+cd /home/tibbe/src/BradypOS
+export PATH="$HOME/bradypos/bin:$PATH"
+arm-none-eabi-gdb -x debug.gdb
+# Then inside gdb:
+(gdb) target remote localhost:3333
+```
+
+#### `reflash` -- Flash and launch
+
+Programs `build/dist/bradypos.bin` to flash at `0x10000000`, verifies
+the write, then calls `launch_into_kernel`:
+
+```
+(gdb) reflash
+```
+
+#### `launch_into_kernel` -- Load kernel symbols and continue
+
+Sets a one-shot breakpoint at `gdb_intercept_elf_positions_here` in
+the bootloader (a label in `boot/boot.c` right before the bootloader
+jumps to the kernel). When hit, it uses `add-symbol-file-for-pie` to
+load kernel and root symbols at their runtime load addresses, then
+continues execution.
+
+```
+(gdb) launch_into_kernel
+```
+
+This is the key command for symbolic debugging of the kernel and init
+process. After it runs, `bt`, `info locals`, `print` etc. work against
+kernel and root code.
+
+#### `thread_cont <global_id>` -- Continue until a specific thread runs
+
+Finds the TCB for the given L4 global thread ID, extracts the thread's
+saved PC from its kernel stack, sets a one-shot breakpoint there, and
+continues. Useful for breaking into a specific userspace thread.
+
+```
+(gdb) thread_cont 0x100  # example: thread with global ID 0x100
+```
+
+Requires kernel symbols to be loaded (run `launch_into_kernel` first)
+and the kernel to be halted.
+
+### The elf-sniffer: `add-symbol-file-for-pie`
+
+`lib/elf/elf-sniffer.py` (sourced by `debug.gdb`) provides the
+`add-symbol-file-for-pie` command. BradypOS uses PIE executables
+loaded by `lib/elf` at runtime-chosen addresses, so gdb cannot
+automatically know where sections live. This command reads the
+`struct libelf_state` from the target's memory, parses the ELF file's
+program headers and section headers, and constructs the correct
+`add-symbol-file` command with runtime addresses.
+
+Usage:
+```
+(gdb) add-symbol-file-for-pie <elf-file> <libelf_state-variable>
+```
+
+For the kernel and root (loaded by the bootloader), the
+`libelf_state` variables are `kern_state` and `root_state` in
+`boot/boot.c`'s `main()`. For userspace programs (loaded by root's
+`load_executable` in `usr/root/exec.c`), the state variable is
+`state` (a `static` in that function).
+
+**Caveat:** In `-Os`/`-O2` builds, `static` local variables may be
+optimized out or renamed, making them inaccessible from gdb. Debug
+builds (`-DCMAKE_BUILD_TYPE=Debug`) keep them accessible.
+
+### Common workflows
+
+#### Flash a new image and verify boot
+
+```sh
+# Build (example: -Os with LTO, semihosting off for clean run)
+cmake -S . -B build-release-os-lto -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
+  -DCMAKE_BUILD_TYPE=MinSizeRel \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+  -DBRADYPOS_KERN_SEMIHOSTING=OFF
+cmake --build build-release-os-lto -j
+
+# Flash via gdb
+cat > /tmp/flash.gdb << 'EOF'
+target remote localhost:3333
+monitor reset halt
+monitor program build-release-os-lto/dist/bradypos.bin 0x10000000 verify
+monitor reset run
+detach
+quit
+EOF
+arm-none-eabi-gdb -batch -x /tmp/flash.gdb
+```
+
+#### Verify the system is booting
+
+Sample core0's execution state over time. Look for:
+- PC changing between samples (not stuck)
+- `Handler PendSV` mode (the L4 context switcher -- proves the
+  scheduler is running)
+- `Thread` mode with varying PSP values (different user threads
+  running)
+
+```
+# Via OpenOCD telnet (port 4444):
+{ echo "reset run"; sleep 2;
+  for i in 1 2 3 4 5; do
+    echo "rp2040.core0 arp_halt"; sleep 0.5
+    echo "resume"; sleep 1
+  done
+} | nc localhost 4444 | tr -d '\000-\037\177-\377' | grep -E "mode:|pc:"
+```
+
+Expected healthy output shows a mix of `Thread` and `Handler PendSV`
+modes with different PC and PSP values across samples.
+
+#### Set a breakpoint in the kernel
+
+```
+(gdb) target remote localhost:3333
+(gdb) launch_into_kernel   # loads symbols, continues into kernel
+# ... system is now running with symbols ...
+(gdb) monitor halt
+(gdb) break ipc_syscall    # or any kernel function
+(gdb) continue
+```
+
+#### Inspect kernel thread state
+
+With kernel symbols loaded and the kernel halted:
+
+```
+(gdb) print *find_thread_by_global_id(0x100)  # inspect a TCB
+(gdb) print threads                            # if a threads array exists
+```
+
+#### Semihosting caveat on real hardware
+
+The kernel emits debug output via ARM semihosting (`bkpt 0xab`) when
+`BRADYPOS_KERN_SEMIHOSTING=ON` (the default). OpenOCD can serve these
+calls with `monitor arm semihosting enable`, but the target halts on
+each `bkpt` until the semihosting request is serviced. For clean
+free-running operation, build with `BRADYPOS_KERN_SEMIHOSTING=OFF`.
+
