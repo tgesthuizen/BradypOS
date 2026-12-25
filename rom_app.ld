@@ -109,11 +109,27 @@ SECTIONS
       KEEP(*(.fini_array))
       PROVIDE_HIDDEN(__fini_array_end = .);
     } :rw
+
+    /* The kernel's KIP block (kern/kip.s) lives in .kipdata with its
+       boot-info reservation in .kipbss. .kipdata must be the last .data
+       input and .kipbss the first .bss input so the boot info region is
+       contiguous across the .data/.bss boundary inside the single rw
+       PT_LOAD: userspace addresses the KIP as the_kip + fixed offsets
+       through the 1 KiB fpage anchored at floor512(&the_kip)
+       (kern/memory.c), and the ELF loader relocates each PT_LOAD
+       independently (lib/elf/elf.c), so the the_kip-relative offset
+       words only stay valid within one segment. Placing .kipdata last
+       also removes the alignment padding that used to precede the_kip.
+       KEEP because --gc-sections applies to kern and .kipbss has no
+       referenced symbols. No other binary has .kipdata/.kipbss input
+       sections, so this only affects kern. */
     .data : {
       *(.data)
       *(.data.*)
+      *(.kipdata)
     } :rw
     .bss (NOLOAD) : {
+      KEEP(*(.kipbss))
       PROVIDE(__bss_start = .);
       *(.bss)
       *(.bss.*)
