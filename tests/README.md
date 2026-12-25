@@ -52,17 +52,23 @@ directly; the UART driver owns that device. The emulator
 forwards UART0 to stdout, where the host runner parses the protocol:
 
 ```
-ITEST-CASES <suite> <case> [<case> ...]   announced once at suite start
+ITEST-CASES <suite> <case> [<case> ...]   announced at suite start; long
+                                           lists wrap across several
+                                           ITEST-CASES lines (accumulated
+                                           by the runner)
 TEST <suite>.<case> PASS
 TEST <suite>.<case> FAIL <detail>
 ITEST-DONE <suite> <passed> <failed>
 ```
 
-Every protocol line is prefixed with a newline and emitted as a single
-`TERM_WRITE` message, so a line can never be interleaved with output
-from other threads (bsh's MOTD, other test suites): pl011 processes one
-message at a time. Test images must contain pl011 (all specs in
-`tests/dist/` do).
+Every protocol line is at most 126 content bytes, is prefixed with a
+newline and emitted as a single `TERM_WRITE` message (128 bytes with
+framing, fitting pl011's 128-byte acceptor), so a line can never be
+interleaved with output from other threads (bsh's MOTD, other test
+suites): pl011 processes one message at a time. Longer logical output
+wraps into multiple complete lines; indented continuation lines match no
+protocol pattern and are ignored by the runner. Test images must contain
+pl011 (all specs in `tests/dist/` do).
 
 The host runner (`tests/emulator/run-integration-tests.ts`) knows the
 expected suites from a manifest emitted by `tools/mkdist.py`

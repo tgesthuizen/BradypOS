@@ -13,15 +13,24 @@
  * Test images must therefore contain pl011 (all specs in tests/dist/ do).
  *
  * Reporting protocol (one line each, LF-terminated):
- *   ITEST-CASES <suite> <case> [<case> ...]   announced once at suite start
+ *   ITEST-CASES <suite> <case> [<case> ...]   announced at suite start;
+ *                                             long lists wrap across
+ *                                             several ITEST-CASES lines,
+ *                                             which the runner accumulates
  *   TEST <suite>.<case> PASS
  *   TEST <suite>.<case> FAIL <detail>
  *   ITEST-DONE <suite> <passed> <failed>
  *
- * Every protocol line is prefixed with a newline and emitted as a single
- * TERM_WRITE message, so a line can never be interleaved with output from
- * other threads (bsh, the pl011 driver, other test binaries): pl011
- * processes one message at a time.
+ * Every protocol line is at most 126 content bytes (ITEST_LINE_MAX in
+ * itest.c), is prefixed with a newline and emitted as a single
+ * TERM_WRITE message (128 bytes with framing, fitting pl011's 128-byte
+ * acceptor), so a line can never be interleaved with output from other
+ * threads (bsh, the pl011 driver, other test binaries): pl011 processes
+ * one message at a time. Longer logical output (case lists, FAIL
+ * details) is wrapped into multiple complete lines; continuation detail
+ * lines are indented and match no protocol pattern, so the runner
+ * ignores them. itest_libc reports via newlib printf instead and is not
+ * bound by this limit (it runs alone in its image).
  *
  * Thread model / limitations (derived from the kernel sources):
  * - All threads of a test binary share one address space (BradypOS is a
