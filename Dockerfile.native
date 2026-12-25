@@ -1,7 +1,7 @@
 FROM debian:stable
 RUN apt-get update \
     && apt-get -y upgrade \
-    && apt-get install -y --no-install-recommends build-essential cmake ninja-build genromfs nodejs npm ccache \
+    && apt-get install -y --no-install-recommends build-essential cmake ninja-build genromfs nodejs npm ccache python3 python3-yaml \
     && apt-get clean
 
 # ccache configuration: compressed cache, 2G max size. Same defaults as
