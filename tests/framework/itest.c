@@ -28,6 +28,12 @@
  * (itest_thread_join). Test-specific labels must not use this value. */
 #define ITEST_LABEL_THREAD_DONE 0xD0Eu
 
+/* Root protocol: exit notification sent to the pager (root) when the
+ * main thread finishes all cases. Root forwards it to the thread that
+ * spawned us via ROOT_SPAWN (e.g. the sequential test driver).
+ * Must match ROOT_EXIT_NOTIFY in usr/root/include/root.h. */
+#define ITEST_ROOT_EXIT_NOTIFY 0x50u
+
 extern L4_utcb_t __utcb;
 
 enum slot_state
@@ -187,6 +193,32 @@ static void park_forever(void)
     while (1)
         L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
                &from);
+}
+
+/* Send ROOT_EXIT_NOTIFY to the pager (root) and delete our own thread.
+ * Used by the main thread after all cases have run, so that a sequential
+ * test driver (which spawned us via ROOT_SPAWN) is notified and can
+ * proceed to the next suite. Deleting the thread frees the TCB slot.
+ *
+ * Child threads still use park_forever() — they are joined and deleted
+ * by the main thread before it exits. */
+static void itest_main_exit(int code) __attribute__((noreturn));
+static void itest_main_exit(int code)
+{
+    const L4_thread_id pager = L4_my_utcb()->t_pager;
+    if (pager != L4_NILTHREAD)
+    {
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 1, .t = 0, .flags = 0, .label = ITEST_ROOT_EXIT_NOTIFY});
+        L4_load_mr(1, (unsigned)code);
+        L4_thread_id from;
+        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
+               &from);
+    }
+    /* Delete own thread to free the TCB slot for the next suite. */
+    L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,
+                      (L4_thread_id)-1, (void *)-1);
+    park_forever(); /* in case the delete fails */
 }
 
 static void itest_thread_finish(struct itest_slot *slot, int code)
@@ -457,7 +489,9 @@ void itest_run(const char *suite, const struct itest_case *cases,
     *p = '\0';
     itest_print_line(line_buf);
 
-    park_forever();
+    /* Notify the pager (root) so a sequential driver can proceed to the
+     * next suite, then delete our thread to free the TCB slot. */
+    itest_main_exit(failed > 0 ? 1 : 0);
 }
 
 /* ------------------------------------------------------------------------- */

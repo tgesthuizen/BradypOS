@@ -102,3 +102,42 @@ endforeach()
 # gap. Image content comes from tests/dist/libc.yaml;
 # tests/run-integration-tests.sh --libc stamps and runs it.
 bradypos_add_standard_program(itest_libc itest_libc.c)
+
+# Sequential test driver: spawns each suite binary one at a time via
+# ROOT_SPAWN, waits for ROOT_EXIT_NOTIFY, then spawns the next. This
+# reduces the thread budget from sum-of-all-suites to driver + max-suite,
+# allowing more tests per distribution image. The driver is a native
+# program (like bsh) with its own crt0 and data.s -- it does NOT link
+# the itest framework. Image content comes from tests/dist/sequential.yaml.
+add_executable(
+  itest_driver
+  itest_driver.c
+  data_driver.s
+)
+target_include_directories(
+  itest_driver
+  PRIVATE
+  ${CMAKE_SOURCE_DIR}/usr/root/include
+)
+target_link_libraries(
+  itest_driver
+  PUBLIC
+  l4
+  libstring
+)
+target_link_options(
+  itest_driver
+  PUBLIC
+  -Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512
+  -T ${BRADYPOS_USER_LINKER_SCRIPT}
+  -Wl,--version-script,${BRADYPOS_USER_VERSION_SCRIPT}
+  -pie
+)
+set_target_properties(
+  itest_driver
+  PROPERTIES
+  OUTPUT_NAME itest_driver
+  LINK_DEPENDS "${BRADYPOS_USER_LINKER_SCRIPT};${BRADYPOS_USER_VERSION_SCRIPT}"
+  INIT_TASK spawn
+)
+bradypos_register_dist_component(itest_driver bin)

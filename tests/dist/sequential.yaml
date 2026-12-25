@@ -1,0 +1,39 @@
+# Sequential integration-test distribution: a single driver binary is
+# spawned at boot; it spawns each suite one at a time via ROOT_SPAWN,
+# waits for ROOT_EXIT_NOTIFY, then spawns the next.
+#
+# Thread budget: system threads + driver (1) + pl011 (1) + max suite
+# threads (2: main + 1 child), instead of the sum over all suites.
+# This allows many more suites per image than the concurrent model.
+#
+# All suite binaries are in the romfs (components.bin) so the driver can
+# spawn them by path, but only the driver and pl011 are in init.
+base: ../../dist/default.yaml
+components:
+  bin:
+    - pl011
+    - itest_driver
+    - itest_thread
+    - itest_ipc
+    - itest_alarm
+    - itest_payctl
+    - itest_pshint
+    - itest_pgrant
+    - itest_pctrl
+    - itest_presvd
+    - itest_pcomp
+    - itest_libc
+init:
+  - pl011
+  - itest_driver
+suites:
+  - itest_thread
+  - itest_ipc
+  - itest_alarm
+  - itest_payctl
+  - itest_pshint
+  - itest_pgrant
+  - itest_pctrl
+  - itest_presvd
+  - itest_pcomp
+  - itest_libc
