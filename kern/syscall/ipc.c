@@ -194,7 +194,6 @@ find_ipc_partner_local(struct tcb_t *target, L4_thread_id who, bool sending,
                 return ipc_partner_notready;
             }
         }
-        local_thread = local_thread->next_sibling;
     }
     return ipc_partner_nonexistent;
 }
