@@ -247,6 +247,13 @@ void set_thread_state(struct tcb_t *thread, enum thread_state_t state)
     if (state == TS_RUNNABLE && thread->state != TS_RUNNABLE)
     {
         thread_schedule_insert(idx);
+        /* Leaving a blocked or paused state: drop a still-registered kalarm
+         * event (IPC timeout or unpause). An IPC that completes before its
+         * timeout would otherwise leave the event behind, and registering
+         * the same event again later would corrupt the kalarm list. */
+        if (thread->state == TS_SEND_BLOCKED ||
+            thread->state == TS_RECV_BLOCKED || thread->state == TS_PAUSED)
+            remove_kalarm_event(&thread->kevent);
     }
     else if (state != TS_RUNNABLE && thread->state == TS_RUNNABLE)
     {
@@ -279,6 +286,8 @@ void pause_thread(struct tcb_t *thread, unsigned long until)
 
 void delete_thread(struct tcb_t *tcb)
 {
+    // Remove a pending kalarm event (unpause or IPC timeout), if any
+    remove_kalarm_event(&tcb->kevent);
     // Remove thread from scheduler heap, if present
     if (tcb->state == TS_RUNNABLE)
     {
@@ -292,6 +301,13 @@ void delete_thread(struct tcb_t *tcb)
         tcb->next_sibling->prev_sibling = tcb->prev_sibling;
     if (tcb->prev_sibling)
         tcb->prev_sibling->next_sibling = tcb->next_sibling;
+    /* If the current thread is deleted (e.g. it faulted and is killed by
+     * the HardFault handler), detach it from the scheduler so that the
+     * freed TCB is neither re-inserted into the scheduler heap nor written
+     * to on the next context switch. */
+    if (current_thread_idx == (unsigned)(tcb - tcb_store))
+        current_thread_idx = THREAD_IDX_INVALID;
+    tcb->global_id = L4_NILTHREAD;
     free_tcb(tcb);
 }
 

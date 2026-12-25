@@ -255,6 +255,9 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
     }
 
     disable_interrupts();
+    /* A previous IPC phase may still have a timeout event registered that
+     * has not fired yet; remove it before re-registering the event. */
+    remove_kalarm_event(&thread->kevent);
     thread->kevent.data = thread->global_id;
     thread->kevent.type = KALARM_TIMEOUT;
     thread->kevent.when = get_current_time() + (timeout.m << timeout.e) / 10;
