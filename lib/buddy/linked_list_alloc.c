@@ -1,3 +1,27 @@
+/*
+ * linked_list_alloc.c -- first-fit free-list page allocator with coalescing.
+ *
+ * Fixed version of the original allocator. The original had two critical
+ * bugs that corrupted live allocations:
+ *
+ * 1. split_node_at() set the remainder's prev pointer to the block being
+ *    allocated, and did not update the old next node's prev pointer.
+ *    delete_node_from_list() then dereferenced these stale pointers,
+ *    writing into live user memory.
+ *
+ * 2. linked_list_free_pages() prepended to the list without setting the
+ *    old head's prev pointer, breaking the doubly-linked list invariant.
+ *
+ * Additionally, the original never coalesced adjacent free blocks, leading
+ * to fragmentation. This version coalesces on free and uses address-ordered
+ * insertion.
+ *
+ * The allocator guarantees 512-byte alignment only (not power-of-2 natural
+ * alignment). This is sufficient for the current use since the RP2040 has
+ * no MMU and fpage encoding round-trips addresses correctly regardless of
+ * alignment.
+ */
+
 #include <linked_list_alloc.h>
 
 struct linked_list_node
@@ -6,6 +30,8 @@ struct linked_list_node
     struct linked_list_node *next;
     struct linked_list_node *prev;
 };
+
+#define PAGE_SIZE LINKED_LIST_ALLOC_PAGE_SIZE
 
 void init_linked_list_alloc_state(struct linked_list_alloc_state *state,
                                   void *base, size_t num_pages)
@@ -17,55 +43,130 @@ void init_linked_list_alloc_state(struct linked_list_alloc_state *state,
         .num_pages = num_pages, .prev = NULL, .next = NULL};
 }
 
-static void split_node_at(struct linked_list_node *node, size_t split_at)
+/* Remove a node from the doubly-linked free list.  `link` points to the
+ * link that references the node being removed (either
+ * &state->first_free_item or &prev->next). */
+static void remove_from_list(struct linked_list_alloc_state *state,
+                             struct linked_list_node **link)
 {
-    const size_t new_size = node->num_pages - split_at;
-    struct linked_list_node *new_node =
-        (struct linked_list_node *)((unsigned char *)node + 512 * split_at);
-    new_node->prev = node;
-    new_node->next = node->next;
-    new_node->num_pages = new_size;
-    node->next = new_node;
-}
-
-static void delete_node_from_list(struct linked_list_node **node)
-{
-    struct linked_list_node *const prev = (*node)->prev;
-    struct linked_list_node *const next = (*node)->next;
+    struct linked_list_node *const target = *link;
+    struct linked_list_node *const prev = target->prev;
+    struct linked_list_node *const next = target->next;
     if (prev)
         prev->next = next;
+    else
+        state->first_free_item = next;
     if (next)
         next->prev = prev;
-    // Required if we're editing the pointer into the list
-    *node = (*node)->next;
+    (void)link;
 }
 
 void *linked_list_alloc_pages(struct linked_list_alloc_state *state,
                               size_t num_pages)
 {
-    struct linked_list_node **current_node = &state->first_free_item;
-    while (*current_node && (*current_node)->num_pages < num_pages)
-        current_node = &(*current_node)->next;
-    if (*current_node == NULL)
-    {
-        // We did not find enough free memory to satisfy the alloc
+    if (num_pages == 0)
         return NULL;
-    }
-    if ((*current_node)->num_pages > num_pages)
+
+    /* Find the first free block large enough (first-fit) */
+    struct linked_list_node **link = &state->first_free_item;
+    while (*link != NULL && (*link)->num_pages < num_pages)
+        link = &(*link)->next;
+
+    if (*link == NULL)
+        return NULL;
+
+    struct linked_list_node *const block = *link;
+    const size_t block_pages = block->num_pages;
+    void *const result = block;
+
+    /* Remove the block from the free list */
+    remove_from_list(state, link);
+
+    /* If the block is larger than requested, free the remainder */
+    if (block_pages > num_pages)
     {
-        split_node_at(*current_node, num_pages);
+        void *const remainder = (unsigned char *)result + num_pages * PAGE_SIZE;
+        linked_list_free_pages(state, remainder, block_pages - num_pages);
     }
-    void *const base = *current_node;
-    delete_node_from_list(current_node);
-    return base;
+
+    return result;
 }
 
 void linked_list_free_pages(struct linked_list_alloc_state *state, void *base,
                             size_t num_pages)
 {
-    struct linked_list_node *node = base;
-    struct linked_list_node **first_node_ptr = &state->first_free_item;
-    *node = (struct linked_list_node){
-        .num_pages = num_pages, .prev = NULL, .next = *first_node_ptr};
-    *first_node_ptr = node;
+    if (base == NULL || num_pages == 0)
+        return;
+
+    const unsigned char *const pool_start = state->start;
+    const unsigned char *const pool_end =
+        pool_start + state->page_count * PAGE_SIZE;
+    const unsigned char *const addr = base;
+    const unsigned char *const addr_end = addr + num_pages * PAGE_SIZE;
+
+    /* Basic validation: reject frees outside the pool */
+    if (addr < pool_start || addr_end > pool_end)
+        return;
+
+    /* Find the insertion point (address-ordered list) */
+    struct linked_list_node **link = &state->first_free_item;
+    struct linked_list_node *prev = NULL;
+
+    while (*link != NULL && (unsigned char *)*link < addr)
+    {
+        prev = *link;
+        link = &(*link)->next;
+    }
+
+    struct linked_list_node *const next = *link;
+
+    /* Check if we can merge with the previous block */
+    if (prev != NULL &&
+        (unsigned char *)prev + prev->num_pages * PAGE_SIZE == addr)
+    {
+        /* Merge into previous block */
+        prev->num_pages += num_pages;
+
+        /* Now check if we can also merge with the next block */
+        if (next != NULL &&
+            (unsigned char *)prev + prev->num_pages * PAGE_SIZE ==
+                (unsigned char *)next)
+        {
+            prev->num_pages += next->num_pages;
+            prev->next = next->next;
+            if (next->next != NULL)
+                next->next->prev = prev;
+        }
+        return;
+    }
+
+    /* Check if we can merge with the next block */
+    if (next != NULL && addr_end == (unsigned char *)next)
+    {
+        /* Merge into next block: extend it backwards */
+        struct linked_list_node *const new_node =
+            (struct linked_list_node *)addr;
+        new_node->num_pages = num_pages + next->num_pages;
+        new_node->next = next->next;
+        new_node->prev = prev;
+        if (prev != NULL)
+            prev->next = new_node;
+        else
+            state->first_free_item = new_node;
+        if (next->next != NULL)
+            next->next->prev = new_node;
+        return;
+    }
+
+    /* No merge possible: insert a new node */
+    struct linked_list_node *const node = (struct linked_list_node *)addr;
+    node->num_pages = num_pages;
+    node->prev = prev;
+    node->next = next;
+    if (prev != NULL)
+        prev->next = node;
+    else
+        state->first_free_item = node;
+    if (next != NULL)
+        next->prev = node;
 }
