@@ -15,14 +15,10 @@ enum
 {
     /* Size of the IPC buffer and the string-item acceptor posted to
      * clients; the kernel rejects string items larger than the posted
-     * acceptor length. Must be at least as large as the biggest single
-     * TERM_WRITE message a client emits: the integration-test framework
-     * (tests/framework/itest.c) sends each protocol line as one message
-     * so concurrent printers cannot interleave partial lines, and its
-     * line frame buffer bounds those messages to 199 bytes including
-     * newline framing. Keep in sync with ITEST_TERM_CHUNK in
-     * tests/framework/itest.c. */
-    IPC_BUFFER_SIZE = 200,
+     * acceptor length. Clients must keep each TERM_WRITE message within
+     * this size -- the integration-test framework wraps its protocol
+     * lines to fit (tests/framework/itest.c, ITEST_LINE_MAX). */
+    IPC_BUFFER_SIZE = 128,
 };
 
 enum pl011_offsets
