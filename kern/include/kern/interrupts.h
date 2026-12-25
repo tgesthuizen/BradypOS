@@ -14,6 +14,22 @@ enum exception_nums
     EXC_EXTERNAL_BASE = 16,
 };
 
+/* EXC_RETURN values for ARMv6-M (Cortex-M0+, RP2040).
+ *
+ * WARNING: The EXC_RETURN bit layout differs on ARMv8-M (Cortex-M33,
+ * RP2350). On ARMv6-M:
+ *   bit 2: SPSEL (0=MSP, 1=PSP)
+ *   bit 3: Mode  (0=Handler, 1=Thread)
+ *
+ * On ARMv8-M:
+ *   bit 2: Mode  (0=Handler, 1=Thread)
+ *   bit 3: FType (0=integer, 1=FP)
+ *   bit 4: SPSEL (0=MSP, 1=PSP)
+ *   bit 5: DCRS
+ *
+ * The values below are correct for ARMv6-M but MUST be audited when
+ * porting to ARMv8-M. For example, 0xFFFFFFF9 means "Thread, MSP" on
+ * ARMv6-M but "Handler, PSP, FP" on ARMv8-M. */
 enum exception_return_codes
 {
     EXCEPTION_RETURN_TO_HANDLER_ON_MAIN_STACK = 0xFFFFFFF1,
