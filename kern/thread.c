@@ -141,14 +141,16 @@ static void thread_list_insert(unsigned tcb_idx, L4_thread_id global_id)
 
 static void thread_list_delete(L4_thread_id global_id)
 {
-    unsigned idx = thread_list_find(global_id);
-    if (thread_count <= 0)
+    const unsigned idx = thread_list_find(global_id);
+    if (idx >= thread_count ||
+        !L4_same_threads(tcb_store[thread_list[idx]].global_id, global_id))
     {
-        panic("Illegal value for thread count in %s", __FUNCTION__);
+        panic("Deleting non-existent thread %#08x from thread list\n",
+              global_id);
     }
+    for (unsigned i = idx; i + 1 < thread_count; ++i)
+        thread_list[i] = thread_list[i + 1];
     --thread_count;
-    for (unsigned i = idx; i < thread_count; ++i)
-        thread_list[i] = thread_list[i] + 1;
 }
 
 struct tcb_t *create_thread(L4_thread_id global_id)
