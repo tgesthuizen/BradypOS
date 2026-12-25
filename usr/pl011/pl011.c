@@ -13,7 +13,13 @@
 
 enum
 {
-    IPC_BUFFER_SIZE = 128,
+    /* Size of the IPC buffer and the string-item acceptor posted to
+     * clients. Must be large enough for a complete protocol line (the
+     * integration-test framework and the sequential driver emit lines of
+     * up to ~280 bytes) so each line travels in a single TERM_WRITE
+     * message: messages are processed one at a time, which keeps lines
+     * atomic against concurrent printers. */
+    IPC_BUFFER_SIZE = 512,
 };
 
 enum pl011_offsets

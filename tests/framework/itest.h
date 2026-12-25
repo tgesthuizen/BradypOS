@@ -7,8 +7,10 @@
  * Test binaries are ordinary userspace programs (like usr/bsh) that are
  * spawned by root via /etc/inittab when the image is built with
  * -DBRADYPOS_INTEGRATION_TESTS=ON. They report results by writing protocol
- * lines directly to UART0; the host-side runner
+ * lines through the term service (the pl011 driver) via IPC -- tests never
+ * touch UART hardware directly; the host-side runner
  * (tests/emulator/run-integration-tests.ts) parses the emulator output.
+ * Test images must therefore contain pl011 (all specs in tests/dist/ do).
  *
  * Reporting protocol (one line each, LF-terminated):
  *   ITEST-CASES <suite> <case> [<case> ...]   announced once at suite start
@@ -16,9 +18,10 @@
  *   TEST <suite>.<case> FAIL <detail>
  *   ITEST-DONE <suite> <passed> <failed>
  *
- * Every protocol line is prefixed with a newline and written with interrupts
- * disabled, so a line can never be interleaved with output from other
- * threads (bsh, the pl011 driver, other test binaries).
+ * Every protocol line is prefixed with a newline and emitted as a single
+ * TERM_WRITE message, so a line can never be interleaved with output from
+ * other threads (bsh, the pl011 driver, other test binaries): pl011
+ * processes one message at a time.
  *
  * Thread model / limitations (derived from the kernel sources):
  * - All threads of a test binary share one address space (BradypOS is a
@@ -83,9 +86,10 @@ void itest_check(bool condition, const char *detail);
 #define ITEST_CHECK(cond) itest_check((cond), #cond)
 #define ITEST_CHECK_MSG(cond, msg) itest_check((cond), (msg))
 
-/* Writes a single line to UART0 atomically (interrupts disabled while
- * writing). Mostly useful for debugging tests; prefer the protocol
- * helpers above for actual results. */
+/* Writes a single line through the term service, framed with newlines and
+ * sent as one IPC message (atomic against other printers). Mostly useful
+ * for debugging tests; prefer the protocol helpers above for actual
+ * results. */
 void itest_print_line(const char *line);
 
 /* Diagnostic helper: prints "<prefix><value as 8-digit hex>" as a line. */

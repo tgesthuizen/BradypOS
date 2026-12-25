@@ -2,23 +2,22 @@
 
 #include <l4/ipc.h>
 #include <l4/schedule.h>
+#include <service.h>
 #include <stddef.h>
+#include <string.h>
+#include <term.h>
 
 /*
  * See itest.h for the protocol description and the thread-model notes.
  *
  * Implementation notes:
- * - Output goes directly to the PL011 UART0 registers. The rp2040js
- *   emulator forwards every UARTDR write to stdout, and on real hardware
- *   the pl011 driver (usr/pl011) has already initialized UART0 at boot.
+ * - Output goes through the term service (the pl011 driver, usr/pl011)
+ *   via IPC -- tests never touch UART hardware directly; the UART driver
+ *   owns that device. The rp2040js emulator forwards every UARTDR write
+ *   to stdout, so the host runner sees the same byte stream as before.
  * - L4_my_utcb() is overridden (the libl4 default is weak) to resolve the
  *   calling thread's UTCB from its stack pointer, like usr/root does.
  */
-
-#define ITEST_UART0_BASE 0x40034000u
-#define ITEST_UART_DR 0x00u
-#define ITEST_UART_FR 0x18u
-#define ITEST_UART_FR_TXFF (1u << 5)
 
 /* UTCB stride inside the binary's 512-byte __utcb page. sizeof(L4_utcb_t)
  * is 140 bytes, so 160 leaves room for the kernel's 160-byte checks. */
@@ -68,34 +67,115 @@ static bool current_failed;
 static const char *current_detail;
 
 /* ------------------------------------------------------------------------- */
-/* UART output                                                               */
+/* Term service output                                                       */
 /* ------------------------------------------------------------------------- */
 
-static void uart_putc(char c)
+/* Maximum bytes per TERM_WRITE message: pl011's IPC acceptor buffer size
+ * (usr/pl011/pl011.c, IPC_BUFFER_SIZE). Longer writes are chunked; lines
+ * that fit in one chunk are emitted as a single IPC and therefore cannot
+ * interleave with output from other threads or binaries (pl011 processes
+ * one message at a time). */
+#define ITEST_TERM_CHUNK 512u
+
+/* Root's well-known thread id -- the same constant usr/pl011 uses for
+ * SERV_REGISTER. Using it instead of __utcb.t_pager keeps service
+ * discovery working even before this binary's UTCB is initialized. */
+#define ITEST_ROOT_THREAD L4_global_id(L4_USER_THREAD_START, 1)
+
+static L4_thread_id term_service;
+
+static L4_thread_id fetch_term_service(void)
 {
-    volatile unsigned *const uart_fr =
-        (volatile unsigned *)(ITEST_UART0_BASE + ITEST_UART_FR);
-    volatile unsigned *const uart_dr =
-        (volatile unsigned *)(ITEST_UART0_BASE + ITEST_UART_DR);
-    while ((*uart_fr & ITEST_UART_FR_TXFF) != 0)
+    union
     {
+        char c[4];
+        unsigned u;
+    } name;
+    memcpy(&name.c, "term", sizeof(name.c));
+    L4_load_mr(
+        SERV_GET_OP,
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = SERV_GET}.raw);
+    L4_load_mr(SERV_GET_NAME, name.u);
+    L4_thread_id from;
+    const L4_msg_tag_t tag = L4_ipc(ITEST_ROOT_THREAD, ITEST_ROOT_THREAD,
+                                    L4_timeouts(L4_never, L4_never), &from);
+    if (L4_ipc_failed(tag) || tag.label != SERV_GET_RET || tag.u != 1 ||
+        tag.t != 0)
+    {
+        return L4_NILTHREAD;
     }
-    *uart_dr = (unsigned)(unsigned char)c;
+    unsigned tid;
+    L4_store_mr(SERV_GET_RET_TID, &tid);
+    return (L4_thread_id)tid;
+}
+
+static void ensure_term_service(void)
+{
+    /* pl011 registers "term" with root during its startup; if we were
+     * spawned before it ran, retry until it shows up. Yielding is
+     * required so pl011 gets scheduled (the scheduler is cooperative). */
+    while (L4_is_nil_thread(term_service))
+    {
+        term_service = fetch_term_service();
+        if (L4_is_nil_thread(term_service))
+            L4_yield();
+    }
+}
+
+static bool term_write(const char *buf, size_t size)
+{
+    ensure_term_service();
+    while (size)
+    {
+        const size_t chunk =
+            size > ITEST_TERM_CHUNK ? ITEST_TERM_CHUNK : size;
+        L4_load_mr(TERM_WRITE_OP,
+                   (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = TERM_WRITE}
+                       .raw);
+        L4_load_mr(TERM_WRITE_FLAGS, 0);
+        const struct L4_simple_string_item item = {
+            .c = 0,
+            .type = L4_data_type_string_item,
+            .compound = 0,
+            .length = chunk,
+            .ptr = (unsigned)buf};
+        L4_load_string_item(TERM_WRITE_BUF, &item);
+        L4_thread_id from;
+        const L4_msg_tag_t answer =
+            L4_ipc(term_service, term_service, L4_timeouts(L4_never, L4_never),
+                   &from);
+        if (L4_ipc_failed(answer) || answer.label != TERM_WRITE_RET)
+        {
+            return false;
+        }
+        unsigned written;
+        L4_store_mr(TERM_WRITE_RET_SIZE, &written);
+        if (written == 0 || written > chunk)
+        {
+            return false;
+        }
+        buf += written;
+        size -= written;
+    }
+    return true;
 }
 
 void itest_print_line(const char *line)
 {
-    /* Userspace threads run privileged (the kernel never sets
-     * CONTROL.nPRIV), so masking interrupts here keeps the whole line
-     * atomic with respect to every other thread in the system. The leading
-     * newline makes sure the line starts at a line boundary even if another
-     * thread left a partial line on the UART. */
-    asm volatile("cpsid i" ::: "memory");
-    uart_putc('\n');
-    for (const char *p = line; *p != '\0'; ++p)
-        uart_putc(*p);
-    uart_putc('\n');
-    asm volatile("cpsie i" ::: "memory");
+    /* Frame the line with newlines (leading one keeps the line on a line
+     * boundary even if a previous writer left a partial line) and emit it
+     * through the term service. The frame buffer is static, like
+     * line_buf: printing happens from one thread at a time per binary --
+     * child threads report to their parent via IPC instead of printing.
+     * The byte stream is identical to the old direct-UART output. */
+    static char frame[200];
+    size_t n = strlen(line);
+    if (n > sizeof(frame) - 3)
+        n = sizeof(frame) - 3; /* defensive: callers use line_buf[192] */
+    frame[0] = '\n';
+    memcpy(frame + 1, line, n);
+    frame[n + 1] = '\n';
+    term_write(frame, n + 2);
 }
 
 static char *append_str(char *p, const char *s)
