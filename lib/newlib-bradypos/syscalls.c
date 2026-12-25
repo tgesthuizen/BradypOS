@@ -678,8 +678,10 @@ __attribute__((noreturn)) void _exit(int status)
             .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY});
         L4_load_mr(1, (unsigned)status);
         L4_thread_id from;
-        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
-               &from);
+        /* Blocking send: the exit code MUST reach root so it can forward
+         * it to the spawn requester.  A non-blocking send could silently
+         * fail, losing the exit code and hanging the requester. */
+        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     }
     /* Delete our own thread; same pattern as usr/root/romfs_server.c
      * delete_romfs_thread(). */
