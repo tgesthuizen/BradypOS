@@ -1,6 +1,7 @@
 #include "clocks.h"
 #include "config.h"
 #include "memory.h"
+#include "spawn.h"
 #include "variables.h"
 #include <errno.h>
 #include <l4/ipc.h>
@@ -12,6 +13,7 @@
 #include <root.h>
 #include <root/service.h>
 #include <service.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -114,6 +116,7 @@ int main()
 
     next_thread_no = L4_USER_THREAD_START + 2;
 
+    init_spawn_tracking();
     parse_init_config(romfs_thread_id);
 
     // Handle IPC requests
@@ -127,6 +130,10 @@ int main()
             // TODO: Properly log error
             continue;
         }
+
+        L4_thread_id reply_to = from;
+        bool send_reply = true;
+
         switch (msg_tag.label)
         {
         case ROOT_ALLOC_MEM:
@@ -135,6 +142,31 @@ int main()
         case ROOT_FREE_MEM:
             handle_ipc_free(msg_tag);
             break;
+        case ROOT_SPAWN:
+            handle_ipc_spawn(msg_tag, from);
+            break;
+        case ROOT_EXIT_NOTIFY:
+        {
+            unsigned exit_code;
+            L4_thread_id requester =
+                handle_ipc_exit_notify(msg_tag, from, &exit_code);
+            if (requester != L4_NILTHREAD)
+            {
+                /* Forward exit code to the original spawn requester
+                 * instead of replying to the (now dead) child. */
+                reply_to = requester;
+                L4_msg_tag_t fwd = {
+                    .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY};
+                L4_load_mr(0, fwd.raw);
+                L4_load_mr(1, exit_code);
+            }
+            else
+            {
+                /* No requester tracked; don't reply to the dead child. */
+                send_reply = false;
+            }
+            break;
+        }
         case SERV_GET:
             handle_service_get(msg_tag, from);
             break;
@@ -145,12 +177,16 @@ int main()
             make_service_ipc_error(EINVAL);
             break;
         }
-        const L4_msg_tag_t answer_tag = L4_ipc(
-            from, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time), &from);
-        if (L4_ipc_failed(answer_tag))
+        if (send_reply)
         {
-            // TODO: Properly log error
-            continue;
+            const L4_msg_tag_t answer_tag =
+                L4_ipc(reply_to, L4_NILTHREAD,
+                       L4_timeouts(L4_zero_time, L4_zero_time), &from);
+            if (L4_ipc_failed(answer_tag))
+            {
+                // TODO: Properly log error
+                continue;
+            }
         }
     }
 }

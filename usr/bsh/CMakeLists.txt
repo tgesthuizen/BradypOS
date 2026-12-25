@@ -18,6 +18,7 @@ target_link_libraries(
   bsh
   PUBLIC
   l4
+  libroot
   libstring
   libvfs
 )

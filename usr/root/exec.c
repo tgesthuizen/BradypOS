@@ -88,7 +88,11 @@ static const struct libelf_ops elf_ops = {
     .symbol = NULL,
 };
 
-bool load_executable(unsigned char *elf_base)
+/* Load an ELF executable from elf_base, create a new thread/address space
+ * for it, map its segments, and start it via the pager start protocol.
+ * Returns the new thread's global ID, or L4_NILTHREAD on failure.
+ * The new thread's pager and scheduler are set to the root thread. */
+L4_thread_id load_executable(unsigned char *elf_base)
 {
     // Load ELF file
     enum
@@ -105,7 +109,7 @@ bool load_executable(unsigned char *elf_base)
                                              .map_count = 0};
     if (load_elf_file(&elf_ops, &state, &root_state) != 0)
     {
-        return false;
+        return L4_NILTHREAD;
     }
     // Get required symbols
     unsigned utcb;
@@ -113,15 +117,15 @@ bool load_executable(unsigned char *elf_base)
     unsigned got;
     if (locate_elf_symbol(&state, "__utcb", &utcb) != 0)
     {
-        return false;
+        return L4_NILTHREAD;
     }
     if (locate_elf_symbol(&state, "__sp", &sp_value) != 0)
     {
-        return false;
+        return L4_NILTHREAD;
     }
     if (locate_elf_symbol(&state, "__global_offset_table", &got) != 0)
     {
-        return false;
+        return L4_NILTHREAD;
     }
 
     // Create thread
@@ -129,7 +133,7 @@ bool load_executable(unsigned char *elf_base)
     if (L4_thread_control(program_id, program_id, my_thread_id, my_thread_id,
                           (void *)utcb) == 0)
     {
-        return false;
+        return L4_NILTHREAD;
     }
     unsigned old_ctrl;
     if (L4_space_control(program_id, 0,
@@ -139,7 +143,7 @@ bool load_executable(unsigned char *elf_base)
                                              L4_readable | L4_writable),
                          L4_NILTHREAD, &old_ctrl) == 0)
     {
-        return false;
+        return L4_NILTHREAD;
     }
 
     // Map segments of loaded ELF files into created thread.
@@ -161,7 +165,7 @@ bool load_executable(unsigned char *elf_base)
                L4_timeouts(L4_zero_time, L4_zero_time), &from);
     if (L4_ipc_failed(answer_tag))
     {
-        return false;
+        return L4_NILTHREAD;
     }
     // Pager start protocol, start the thread
     unsigned *sp = (unsigned *)sp_value;
@@ -174,7 +178,7 @@ bool load_executable(unsigned char *elf_base)
                         L4_timeouts(L4_zero_time, L4_zero_time), &from);
     if (L4_ipc_failed(answer_tag))
     {
-        return false;
+        return L4_NILTHREAD;
     }
-    return true;
+    return program_id;
 }

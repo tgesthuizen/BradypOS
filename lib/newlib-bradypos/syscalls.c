@@ -668,7 +668,19 @@ int _stat(const char *path, struct stat *st)
 
 __attribute__((noreturn)) void _exit(int status)
 {
-    (void)status;
+    /* Notify the pager (root) of our exit so it can forward the exit code
+     * to the thread that spawned us (e.g. bsh via ROOT_SPAWN).  The pager
+     * TID is stored in our UTCB by the kernel at thread creation time. */
+    const L4_thread_id pager = L4_my_utcb()->t_pager;
+    if (pager != L4_NILTHREAD)
+    {
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY});
+        L4_load_mr(1, (unsigned)status);
+        L4_thread_id from;
+        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
+               &from);
+    }
     /* Delete our own thread; same pattern as usr/root/romfs_server.c
      * delete_romfs_thread(). */
     L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,

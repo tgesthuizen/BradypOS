@@ -26,6 +26,7 @@ add_executable(
   romfs_server.c
   root.c
   service.c
+  spawn.c
 )
 target_compile_options(
   root
