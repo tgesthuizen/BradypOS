@@ -9,7 +9,7 @@
 
 static void print_assert(const char *file, int line, const char *cond)
 {
-    printf("%s: %d: Assertion failed: %d\n", file, line, cond);
+    printf("%s: %d: Assertion failed: %s\n", file, line, cond);
 }
 static void print_cmp_int(const char *file, int line, const char *clhs,
                           const char *crhs, int lhs, int rhs)
@@ -126,6 +126,66 @@ static int heap_delete_test()
     return 0;
 }
 
+/* Checks the heap property over the whole array: no child may compare
+ * higher than its parent. */
+static int heap_property_holds()
+{
+    for (unsigned i = 0; i < test_heap_state.size; ++i)
+    {
+        const unsigned left = i * 2 + 1;
+        const unsigned right = i * 2 + 2;
+        if (left < test_heap_state.size)
+            TEST_ASSERT(!(HEAP_COMPARE(test_heap_state.data[left],
+                                       test_heap_state.data[i])));
+        if (right < test_heap_state.size)
+            TEST_ASSERT(!(HEAP_COMPARE(test_heap_state.data[right],
+                                       test_heap_state.data[i])));
+    }
+    return 0;
+}
+
+/* Drains the heap and asserts that the elements come out in non-decreasing
+ * order. Sift-down must always swap with the higher-priority *child*;
+ * comparing only the right child against the sifted element (and swapping
+ * with it whenever it compares higher) can leave a higher-priority left
+ * child below a lower-priority parent, which corrupts the drain order. */
+static int drain_order_test(const int *values, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        TEST_ASSERT(test_heap_insert(values[i]) != test_heap_fail);
+    TEST_ASSERT(heap_property_holds() == 0);
+    int previous = test_heap_state.data[0];
+    test_heap_pop();
+    for (unsigned i = 1; i < count; ++i)
+    {
+        TEST_ASSERT(heap_property_holds() == 0);
+        TEST_ASSERT(test_heap_state.size == count - i);
+        const int current = test_heap_state.data[0];
+        TEST_ASSERT(previous <= current);
+        previous = current;
+        test_heap_pop();
+    }
+    TEST_CMP(test_heap_state.size, 0);
+    return 0;
+}
+
+static int drain_order_tests()
+{
+    static const int ascending[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    static const int descending[] = {7, 6, 5, 4, 3, 2, 1, 0};
+    static const int mixed[] = {3, 0, 7, 1, 6, 2, 5, 4};
+    reset_heap();
+    if (drain_order_test(ascending, 8))
+        return 1;
+    reset_heap();
+    if (drain_order_test(descending, 8))
+        return 1;
+    reset_heap();
+    if (drain_order_test(mixed, 8))
+        return 1;
+    return 0;
+}
+
 int main()
 {
     int ret;
@@ -146,6 +206,10 @@ int main()
         return ret;
     reset_heap();
     ret = heap_delete_test();
+    if (ret)
+        return ret;
+    reset_heap();
+    ret = drain_order_tests();
     if (ret)
         return ret;
 
