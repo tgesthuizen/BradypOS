@@ -1,0 +1,282 @@
+/*
+ * itest_irq.c — integration tests for userspace interrupt handling
+ * (kern/irq.c, kern/syscall/ipc.c IRQ hooks, include/l4/irq.h) and for
+ * the interrupt-driven, idling pl011 driver (usr/pl011/pl011.c).
+ *
+ * Test model and hardware rules:
+ * - Test binaries never touch hardware directly. The only IRQ source
+ *   used here is UART0 RX, fed by the HOST RUNNER
+ *   (tests/emulator/run-integration-tests.ts): a protocol line
+ *   "ITEST-FEED <hexbyte>" printed through the term service makes the
+ *   runner call mcu.uart[0].feedByte(), simulating an external serial
+ *   source. The rp2040js UART model then raises IRQ 20 (UART0) if the
+ *   pl011 driver has unmasked RX interrupts (UARTIMSC) and the kernel
+ *   has enabled the line (L4_irq_attach in pl011).
+ * - Attach/detach and wait-semantics cases use IRQs 30/31, which no
+ *   peripheral drives (RP2040 implements IRQs 0..25), so enabling those
+ *   NVIC lines is inert on both the emulator and real hardware.
+ *
+ * What is verified where:
+ * - attach_detach, irq_wait_semantics: pure kernel API semantics, no
+ *   IRQ source needed; run on emulator and real hardware alike.
+ * - deliver_to_handler, no_delivery_to_wrong_thread: need the runner
+ *   feed (emulator) or a real serial source on UART0 RX (hardware).
+ *   On hardware without a feed they fail cleanly (bounded timeouts),
+ *   they never hang.
+ * - NOT covered here (needs an IRQ firing on a line whose registration
+ *   is simultaneously absent, which cannot be arranged without either
+ *   test-binary hardware access or deleting the pl011 driver that this
+ *   suite reports through): the kernel's unregistered-IRQ ISR path
+ *   (mask + latch, no halt). That path is defensive; see
+ *   kern/include/kern/irq.h and include/l4/irq.h.
+ *
+ * IRQ message format (include/l4/irq.h): tag {u=1, t=0,
+ * label=L4_IRQ_MSG_LABEL}, MR1 = IRQ number, sender (UTCB sender field
+ * and the L4_ipc `from` out parameter) = L4_irq_thread_id(irq).
+ *
+ * Error codes (kern/syscall/ipc.c, include/l4/ipc.h): L4_error_code()
+ * returns the raw L4_ipc_error_t word {p:1, err:3, offset:28}:
+ *   recv-phase timeout:           p=1, err=1 (L4_ipc_error_timeout)
+ *                                   => raw 0x3
+ *   recv-phase nonexistent partner: p=1, err=2 => raw 0x5
+ *
+ * Finite timeout encoding (include/l4/time.h, cf. itest_kipc.c):
+ * 50 ticks:  m=500, e=0 (raw 500); 100 ticks: m=1000, e=0 (raw 1000).
+ * One systick tick = 10 ms.
+ */
+
+#include "itest.h"
+
+#include <l4/ipc.h>
+#include <l4/irq.h>
+#include <l4/schedule.h>
+#include <stddef.h>
+
+#define TIMEOUT_50T ((L4_time_t){.m = 500, .e = 0, .point = 0})
+#define TIMEOUT_100T ((L4_time_t){.m = 1000, .e = 0, .point = 0})
+
+#define IPC_ERR_RECV_TIMEOUT 0x3u
+#define IPC_ERR_RECV_NONEXISTENT 0x5u
+
+/* IRQs no peripheral drives (RP2040 implements external IRQs 0..25). */
+#define UNUSED_IRQ_A 30u
+#define UNUSED_IRQ_B 31u
+
+/* Bound for the term-read retry loops, in systick ticks. */
+#define READ_DEADLINE_TICKS 300u
+
+/* ------------------------------------------------------------------ */
+/* Case: attach/detach semantics                                       */
+/* ------------------------------------------------------------------ */
+
+static int attach_child_result;
+
+static void attach_child_fn(void *arg)
+{
+    (void)arg;
+    int result = 0;
+    /* The IRQ is registered to the main thread: attaching self must be
+     * rejected, and detach/unmask by a non-handler must be denied. */
+    if (L4_irq_attach(UNUSED_IRQ_B) != L4_IRQ_ERR_REGISTERED)
+        result = 1;
+    if (L4_irq_detach(UNUSED_IRQ_B) != L4_IRQ_ERR_DENIED)
+        result = 2;
+    if (L4_irq_unmask(UNUSED_IRQ_B) != L4_IRQ_ERR_DENIED)
+        result = 3;
+    itest_thread_exit(result);
+}
+
+static void case_attach_detach(void)
+{
+    /* Out-of-range IRQ and unknown op are invalid. */
+    ITEST_CHECK_MSG(L4_irq_attach(L4_IRQ_COUNT) == L4_IRQ_ERR_INVAL,
+                    "attach_detach: irq >= 32 not rejected");
+    ITEST_CHECK_MSG(L4_irq_control((enum L4_irq_op)99, UNUSED_IRQ_B,
+                                   L4_NILTHREAD) == L4_IRQ_ERR_INVAL,
+                    "attach_detach: unknown op not rejected");
+    /* Attaching a nonexistent handler thread fails. Thread number
+     * 0x1000 is far outside the sequentially assigned range. */
+    ITEST_CHECK_MSG(L4_irq_control(L4_IRQ_OP_ATTACH, UNUSED_IRQ_B,
+                                   L4_global_id(0x1000, 1)) ==
+                        L4_IRQ_ERR_NO_THREAD,
+                    "attach_detach: nonexistent handler not rejected");
+    /* Detach/unmask on an unregistered IRQ report NOT_REGISTERED. */
+    ITEST_CHECK_MSG(L4_irq_detach(UNUSED_IRQ_B) == L4_IRQ_ERR_NOT_REGISTERED,
+                    "attach_detach: detach of unregistered IRQ");
+    ITEST_CHECK_MSG(L4_irq_unmask(UNUSED_IRQ_B) == L4_IRQ_ERR_NOT_REGISTERED,
+                    "attach_detach: unmask of unregistered IRQ");
+
+    /* Attach self (L4_NILTHREAD handler = caller), idempotent re-attach. */
+    ITEST_CHECK_MSG(L4_irq_attach(UNUSED_IRQ_B) == L4_IRQ_OK,
+                    "attach_detach: attach self failed");
+    ITEST_CHECK_MSG(L4_irq_attach(UNUSED_IRQ_B) == L4_IRQ_OK,
+                    "attach_detach: re-attach self not idempotent");
+
+    /* A second thread sees REGISTERED/DENIED. */
+    attach_child_result = -1;
+    const L4_thread_id child = itest_thread_spawn(1, attach_child_fn, NULL);
+    ITEST_CHECK_MSG(child != L4_NILTHREAD, "attach_detach: spawn failed");
+    if (child != L4_NILTHREAD)
+    {
+        const int code = itest_thread_join(1);
+        ITEST_CHECK_MSG(code == 0, "attach_detach: child saw wrong results");
+        ITEST_CHECK_MSG(itest_thread_delete(1),
+                        "attach_detach: child delete failed");
+    }
+
+    /* The registered handler may unmask and detach. */
+    ITEST_CHECK_MSG(L4_irq_unmask(UNUSED_IRQ_B) == L4_IRQ_OK,
+                    "attach_detach: unmask by handler failed");
+    ITEST_CHECK_MSG(L4_irq_detach(UNUSED_IRQ_B) == L4_IRQ_OK,
+                    "attach_detach: detach by handler failed");
+    ITEST_CHECK_MSG(L4_irq_detach(UNUSED_IRQ_B) == L4_IRQ_ERR_NOT_REGISTERED,
+                    "attach_detach: double detach not rejected");
+}
+
+/* ------------------------------------------------------------------ */
+/* Case: IRQ pseudo-id receive semantics                               */
+/* ------------------------------------------------------------------ */
+
+static void case_irq_wait_semantics(void)
+{
+    L4_thread_id from;
+
+    /* Receiving from the pseudo id of an UNREGISTERED IRQ fails
+     * immediately with nonexistent_partner (no blocking). */
+    L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_irq_thread_id(UNUSED_IRQ_A),
+                              L4_timeouts(L4_never, L4_never), &from);
+    ITEST_CHECK_MSG(
+        L4_ipc_failed(tag),
+        "irq_wait_semantics: unregistered pseudo-id recv did not fail");
+    ITEST_CHECK_MSG(
+        L4_error_code() == IPC_ERR_RECV_NONEXISTENT,
+        "irq_wait_semantics: wrong error for unregistered pseudo-id");
+
+    /* Registered but nothing pending: the receive blocks and times out
+     * with a receive-phase timeout (it must NOT fail with
+     * nonexistent_partner). */
+    ITEST_CHECK_MSG(L4_irq_attach(UNUSED_IRQ_A) == L4_IRQ_OK,
+                    "irq_wait_semantics: attach failed");
+    tag = L4_ipc(L4_NILTHREAD, L4_irq_thread_id(UNUSED_IRQ_A),
+                 L4_timeouts(L4_never, TIMEOUT_50T), &from);
+    ITEST_CHECK_MSG(L4_ipc_failed(tag),
+                    "irq_wait_semantics: idle pseudo-id recv did not time out");
+    ITEST_CHECK_MSG(L4_error_code() == IPC_ERR_RECV_TIMEOUT,
+                    "irq_wait_semantics: wrong error for idle pseudo-id recv");
+    ITEST_CHECK_MSG(L4_irq_detach(UNUSED_IRQ_A) == L4_IRQ_OK,
+                    "irq_wait_semantics: detach failed");
+
+    /* Control: an ordinary ANYTHREAD receive with nothing pending
+     * behaves the same (timeout), so the pseudo-id path did not break
+     * normal receives. */
+    tag = L4_ipc(L4_NILTHREAD, L4_ANYTHREAD, L4_timeouts(L4_never, TIMEOUT_50T),
+                 &from);
+    ITEST_CHECK_MSG(L4_ipc_failed(tag) &&
+                        L4_error_code() == IPC_ERR_RECV_TIMEOUT,
+                    "irq_wait_semantics: ANYTHREAD control recv misbehaved");
+}
+
+/* ------------------------------------------------------------------ */
+/* Cases: end-to-end IRQ delivery through the idling pl011 driver      */
+/* ------------------------------------------------------------------ */
+
+/* Polls the term service for one expected byte, bounded by the system
+ * clock. Returns 1 when the byte arrived, 0 on timeout. */
+static int wait_for_term_byte(unsigned char expected)
+{
+    unsigned char buf[8];
+    const unsigned long deadline = itest_clock() + READ_DEADLINE_TICKS;
+    while ((long)(deadline - itest_clock()) > 0)
+    {
+        const int n = itest_term_read(buf, sizeof buf);
+        if (n > 0)
+            return buf[0] == expected ? 1 : -1;
+        L4_yield();
+    }
+    return 0;
+}
+
+static void case_deliver_to_handler(void)
+{
+    /* Printing the magic line makes the host runner feed byte 0x58
+     * into UART0 RX (synchronously, while pl011 writes the line's
+     * final byte to TX). The feed raises UART0 IRQ 20; the kernel must
+     * deliver an IRQ message to pl011 (the registered handler), which
+     * drains the RX FIFO into its ring -- the byte then becomes
+     * readable through the term service. With the old busy-polling
+     * driver this also worked, but only because TERM_READ drained the
+     * hardware FIFO on demand; the idling driver fills its ring
+     * exclusively from IRQ servicing, so this case proves the whole
+     * chain: peripheral IRQ -> kernel ISR -> softirq -> IPC delivery ->
+     * idling driver -> client read. */
+    itest_print_line("ITEST-FEED 58");
+    const int res = wait_for_term_byte(0x58);
+    ITEST_CHECK_MSG(res == 1,
+                    "deliver_to_handler: fed byte never arrived via term read");
+    ITEST_CHECK_MSG(res != -1, "deliver_to_handler: wrong byte from term read");
+}
+
+static volatile int listener_result;
+
+static void listener_child_fn(void *arg)
+{
+    (void)arg;
+    /* Block receiving from ANY sender. The UART0 IRQ message must NOT
+     * be delivered here: only the registered handler (pl011) receives
+     * it. Expected outcome: receive timeout, no message at all. */
+    L4_thread_id from;
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_ANYTHREAD,
+                                    L4_timeouts(L4_never, TIMEOUT_100T), &from);
+    if (L4_ipc_failed(tag))
+    {
+        listener_result = (L4_error_code() == IPC_ERR_RECV_TIMEOUT) ? 0 : 2;
+        itest_thread_exit(listener_result);
+    }
+    /* Any message at all is wrong. */
+    listener_result = 1;
+    itest_thread_exit(listener_result);
+}
+
+static void case_no_delivery_to_wrong_thread(void)
+{
+    listener_result = -1;
+    const L4_thread_id child = itest_thread_spawn(1, listener_child_fn, NULL);
+    ITEST_CHECK_MSG(child != L4_NILTHREAD,
+                    "no_delivery_to_wrong_thread: spawn failed");
+    if (child == L4_NILTHREAD)
+        return;
+
+    /* Let the child run and block in its receive before triggering the
+     * feed (one yield pauses this thread for a tick, which is plenty
+     * of virtual time for the child to block). */
+    L4_yield();
+
+    /* Feed byte 0x59; pl011 must receive the IRQ message and service
+     * it, the child must receive nothing. */
+    itest_print_line("ITEST-FEED 59");
+    const int res = wait_for_term_byte(0x59);
+    ITEST_CHECK_MSG(res == 1,
+                    "no_delivery_to_wrong_thread: fed byte never arrived");
+
+    const int code = itest_thread_join(1);
+    ITEST_CHECK_MSG(
+        code == 0,
+        "no_delivery_to_wrong_thread: wrong thread received a message");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "no_delivery_to_wrong_thread: child delete failed");
+}
+
+/* ------------------------------------------------------------------ */
+/* Suite entry point                                                   */
+/* ------------------------------------------------------------------ */
+
+void itest_suite_main(void)
+{
+    static const struct itest_case cases[] = {
+        {"attach_detach", case_attach_detach},
+        {"irq_wait_semantics", case_irq_wait_semantics},
+        {"deliver_to_handler", case_deliver_to_handler},
+        {"no_delivery_to_wrong_thread", case_no_delivery_to_wrong_thread},
+    };
+    itest_run("itest_irq", cases, sizeof(cases) / sizeof(cases[0]));
+}

@@ -178,7 +178,17 @@ function getSuite(name: string): SuiteState {
 
 function handleLine(line: string) {
   let m: RegExpMatchArray | null;
-  if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
+  if ((m = line.match(/^ITEST-FEED ([0-9a-fA-F]{2})$/))) {
+    // Host-side test trigger (used by itest_irq): feed one byte into
+    // UART0 RX, simulating an external serial source typing into the
+    // console. This is the RX direction of the same UART0 wiring that
+    // forwards TX to stdout above -- guest test binaries never touch
+    // hardware themselves. If the pl011 driver has unmasked RX
+    // interrupts and the kernel has enabled IRQ 20, this raises the
+    // UART0 interrupt in the emulator. The feed happens synchronously
+    // while the guest writes the magic line's final byte to UART0 TX.
+    mcu.uart[0].feedByte(parseInt(m[1], 16));
+  } else if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
     const suite = m[1];
     const st = getSuite(suite);
     if (!expectedSuites.includes(suite))
