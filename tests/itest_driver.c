@@ -410,8 +410,10 @@ done:
     term_put_uint((unsigned)total_failed);
     term_puts("\n");
 
-    /* Notify root and delete our thread.  Blocking send: the exit code
-     * must not be silently dropped. */
+    /* Notify root and let root delete our thread and reclaim our pages
+     * (usr/root/root.c handles ROOT_EXIT_NOTIFY).  Blocking send: the
+     * exit code must not be silently dropped.  We must not delete
+     * ourselves -- root frees our stack pages as part of the reclaim. */
     const L4_thread_id pager = __utcb.t_pager;
     if (pager != L4_NILTHREAD)
     {
@@ -421,10 +423,14 @@ done:
         L4_thread_id from;
         L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     }
-    L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,
-                      (L4_thread_id)-1, (void *)-1);
+    /* Park without burning CPU until root deletes us (blocked receive
+     * from ourselves; nobody ever sends to us). */
     while (1)
-        ;
+    {
+        L4_thread_id park_from;
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &park_from);
+    }
 }
 
 /* Program entry point, same ABI as bsh: SP points at {utcb, got}. */

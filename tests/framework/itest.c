@@ -332,10 +332,13 @@ static void park_forever(void)
                &from);
 }
 
-/* Send ROOT_EXIT_NOTIFY to the pager (root) and delete our own thread.
+/* Send ROOT_EXIT_NOTIFY to the pager (root) and park forever.
  * Used by the main thread after all cases have run, so that a sequential
  * test driver (which spawned us via ROOT_SPAWN) is notified and can
- * proceed to the next suite. Deleting the thread frees the TCB slot.
+ * proceed to the next suite. Root deletes our thread and reclaims our
+ * pages when it processes the notification (usr/root/root.c), so we must
+ * NOT delete ourselves here -- root frees our stack pages as part of the
+ * reclaim.
  *
  * Child threads still use park_forever() — they are joined and deleted
  * by the main thread before it exits. */
@@ -354,10 +357,9 @@ static void itest_main_exit(int code)
          * the exit code and hanging the sequential driver forever. */
         L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     }
-    /* Delete own thread to free the TCB slot for the next suite. */
-    L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,
-                      (L4_thread_id)-1, (void *)-1);
-    park_forever(); /* in case the delete fails */
+    /* Park without burning CPU until root deletes us (blocked receive
+     * from ourselves; nobody ever sends to us). */
+    park_forever();
 }
 
 static void itest_thread_finish(struct itest_slot *slot, int code)
