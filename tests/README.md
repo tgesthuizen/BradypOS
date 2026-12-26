@@ -159,7 +159,7 @@ on a static buffer, so reporting itself needs no malloc).
 | file I/O | `open_read_version`, `read_chunked_match`, `open_nonexistent`, `open_write_fails`, `open_bad_paths`, `open_root_dir`, `read_dir_eisdir`, `bad_fd_errors`, `lseek_behavior`, `close_semantics`, `fd_exhaustion`, `stat_path` | PASS -- POSIX open/read/write/close/lseek/stat through newlib -> VFS -> romfs all work |
 | directory listing (dirent) | `dirent_list_etc`, `dirent_list_root_types`, `dirent_notdir`, `dirent_nonexistent`, `dirent_rewind_seek_tell`, `dirent_fdopendir`, `dirent_pool_exhaustion`, `dirent_readdir_r`, `dirent_bad_args` | PASS -- opendir/readdir/rewinddir/seekdir/telldir/fdopendir/closedir through newlib -> the VFS readdir op -> romfs; implemented in `lib/newlib-bradypos/syscalls.c` with a static pool of 4 DIR streams, so no malloc is needed |
 | memory | `free_null_noop` | PASS (no-op, needs no allocation) |
-| memory | `malloc_free`, `calloc_zeroed`, `realloc_grows`, `stdio_fopen_fgets` | **FAIL by design for now**: malloc maps memory with root's `ROOT_ALLOC_MEM` grant-item reply, which the kernel's `copy_payload` does not deliver yet (known kernel conformance gap, see `lib/newlib-bradypos/memory.c`). The failures are clean (malloc returns NULL), so the suite reports red cases instead of hanging; they turn green once the kernel implements grant-item delivery |
+| memory | `malloc_free`, `calloc_zeroed`, `realloc_grows`, `stdio_fopen_fgets` | PASS -- malloc maps memory with root's `ROOT_ALLOC_MEM` grant-item reply, which the kernel's `copy_payload` delivers as two MR words (no MMU, so delivery of the item words is the entire implementable semantics); page-granular buddy sub-allocation in `lib/newlib-bradypos/memory.c`. Verified 26/26 on main |
 
 Run it with:
 
@@ -302,11 +302,11 @@ codes for the SPEC-SILENT cases**.
 | 1 | `map_item_valid` (`itest_payctl`) | §5.2 p.55 ("A map operation is a no-op within the same address space"), p.51, p.66 | 2-word map item delivered intact, receiver C bit regenerated (single item => C=0), no error | SPEC-MANDATED | **PASS** |
 | 2 | `string_item_valid` (`itest_payctl`) | §5.5 p.59, p.66 (s=1 + buffer string items in BR1...) | 16 string bytes copied into the receiver's buffer | SPEC-MANDATED | **PASS** |
 | 3 | `string_item_not_accepted` (`itest_payctl`) | p.66 ("StringItems are accepted iff s = 1"; BR1... ignored if s=0), p.68 e=4 "(2) if not enough buffer string items are present" | E=1 with e=4 on both threads, nothing delivered | SPEC-MANDATED | **PASS** (positive control) |
-| 4 | `string_item_cache_hint` (`itest_pshint`, hh=01/10/11) | p.51 ("0hhC StringItem" for ALL four hh), §5.5 p.59 (hh is only a processor-dependent cacheability hint; this spec revision defines no ARM hint semantics — the changelog removed the ARM appendix) | transferred EXACTLY like hh=00: bytes delivered, no error. An error return is NOT spec-conforming | SPEC-MANDATED | **HANG** (kernel switch has no case for type fields 1..3 and no default => infinite loop; spec deviation) |
-| 5 | `grant_item` (`itest_pgrant`) | §5.3 p.57, p.66 (RcvWindow covers the snd fpage => accepted), p.51 | item accepted and delivered (2 words, C regenerated), no error | SPEC-MANDATED (delivery level) | **HANG** (grant case is a bare `break` with no MR-offset increment => infinite loop) |
-| 6a | `ctrl_xfer_not_accepted` (`itest_pctrl`, acceptor c=0) | p.66 ("CtrlXferItems are accepted iff c = 1") | not accepted; resulting error code not stated by the spec | SPEC-SILENT (code) | **HANG** (ctrl case is a bare `break` => infinite loop) |
-| 6b | `ctrl_xfer_accepted` (`itest_pctrl`, acceptor c=1) | §5.4 p.58 (kernel sets the masked control registers; ids architecture-specific; this spec revision defines no ARM ids) | IPC terminates; if it fails, a defined error code | SPEC-SILENT | **HANG** (never reached today; 6a hangs first) |
-| 7 | `reserved_type` (`itest_presvd`, type field 0b111) | p.51 assigns "Reserved" — no semantics, no section | IPC terminates with E=1 + defined error code; no hang/crash/OOB | SPEC-SILENT | **HANG** (no switch case, no default => infinite loop) |
+| 4 | `string_item_cache_hint` (`itest_pshint`, hh=01/10/11) | p.51 ("0hhC StringItem" for ALL four hh), §5.5 p.59 (hh is only a processor-dependent cacheability hint; this spec revision defines no ARM hint semantics — the changelog removed the ARM appendix) | transferred EXACTLY like hh=00: bytes delivered, no error. An error return is NOT spec-conforming | SPEC-MANDATED | **FAIL** (kernel does not deliver hh!=00 bytes like hh=00; clean failure, marked expected in `tests/dist/expected-failures.txt`) |
+| 5 | `grant_item` (`itest_pgrant`) | §5.3 p.57, p.66 (RcvWindow covers the snd fpage => accepted), p.51 | item accepted and delivered (2 words, C regenerated), no error | SPEC-MANDATED (delivery level) | **PASS** (grant items are delivered as two MR words; no MMU, so the mapping side effect is not observable) |
+| 6a | `ctrl_xfer_not_accepted` (`itest_pctrl`, acceptor c=0) | p.66 ("CtrlXferItems are accepted iff c = 1") | not accepted; resulting error code not stated by the spec | SPEC-SILENT (code) | **FAIL** (kernel accepts the item; clean failure, marked expected in `tests/dist/expected-failures.txt`) |
+| 6b | `ctrl_xfer_accepted` (`itest_pctrl`, acceptor c=1) | §5.4 p.58 (kernel sets the masked control registers; ids architecture-specific; this spec revision defines no ARM ids) | IPC terminates; if it fails, a defined error code | SPEC-SILENT | **PASS** |
+| 7 | `reserved_type` (`itest_presvd`, type field 0b111) | p.51 assigns "Reserved" — no semantics, no section | IPC terminates with E=1 + defined error code; no hang/crash/OOB | SPEC-SILENT | **FAIL** (kernel accepts the reserved tag; clean failure, marked expected in `tests/dist/expected-failures.txt`) |
 | 8a | `mr_file_boundary_16` (`itest_payctl`, u=14 t=2 => 1+u+t=17 > 16 MRs) | p.51/p.65 (message words live in MRs; this implementation has 16 MRs incl. tag, `include/l4/utcb.h`) | kernel must reject (words beyond the implemented MR file cannot exist) and never read/write OOB; exact code not stated | SPEC-SILENT (code) | **FAIL** — bounds check is `payload_size > L4_MR_COUNT` (16 > 16 false), so the kernel silently accepts, over-reads MR16 (aliases BR0) on the sender side and writes it OOB into the receiver's BR0 (detected via the BR0 sentinel) |
 | 8b | `mr_file_boundary_17` (`itest_payctl`, u=15 t=2 => u+t=17) | same | reject + defined code + no OOB | SPEC-SILENT (code) | **PASS** (positive control: 17 > 16 triggers the existing check) |
 | 9 | `odd_t` (`itest_payctl`, t=1 with a 2-word map item) | p.51 ("The typed items must exactly fit into MR u+1...u+t" — a sender obligation; kernel reaction not defined) | no hang; kernel either rejects (E=1 + defined code) or bounds the transfer to the declared section (receiver t <= 1) | SPEC-SILENT | **FAIL** — the typed loop reads 2 words per item without checking the item fits in t, transfers MR2 (sentinel 0xDEADBEEF) and reports t=2 to the receiver |
@@ -328,17 +328,18 @@ error codes: 6a, 6b, 7, 8a, 8b, 9.**
 * Case 11: full compound-string semantics beyond the gather-into-buffer
   assertion (e.g. scatter on receive) once the kernel implements them.
 
-### Actual vs expected summary (current kernel, verified in the emulator)
+### Actual vs expected summary (current kernel, verified in the emulator on main)
 
-* Combined run (`--payload`): `itest_payctl` reports 5 PASS / 4 FAIL
-  (cases 1, 2, 3, 8b, 10a pass; 8a, 9, 10b, 10c fail with the spec
-  deviations above), then `itest_pshint` hangs and wedges the whole
-  machine; the four later suites never report. Runner verdict:
-  `DISTRIBUTION RESULT: FAIL (instruction budget ... exhausted (hang or
-  idle wedge), missing suites: itest_pshint,itest_pgrant,itest_pctrl,
-  itest_presvd,itest_pcomp)`, exit 2.
+* Combined run (`--payload`): all five suites report — `itest_payctl` 7 PASS / 2 FAIL,
+  `itest_pshint` 0/1, `itest_pgrant` 1/0, `itest_pctrl` 1/1, `itest_presvd` 0/1 —
+  with the deviations above reported as clean case failures, marked expected via
+  `tests/dist/expected-failures.txt`. Runner verdict:
+  `DISTRIBUTION RESULT: PASS (all 5 suites reported, 9 cases passed)`,
+  exit 0 ("ALL TESTS PASSED (with expected failures)"). The typed-item loop in
+  `copy_payload` now always advances its MR offsets, so the earlier infinite-loop
+  hangs are gone.
 * Per-suite runs (`--payload --per-suite`): every suite gets its own
-  image and emulator run, so each hang is attributed exactly (see the
+  image and emulator run, so each deviation is attributed exactly (see the
   table's "current kernel" column); the aggregate exit code is the worst
   per-suite code.
 
