@@ -103,6 +103,13 @@ void itest_print_line(const char *line);
 /* Diagnostic helper: prints "<prefix><value as 8-digit hex>" as a line. */
 void itest_print_hex_line(const char *prefix, unsigned value);
 
+/* Reads up to `size` bytes from the term service (pl011) into `buf`.
+ * Non-blocking read: returns the number of bytes the driver's RX ring
+ * held at request time (0 when empty), or -1 on IPC/protocol errors.
+ * Used by suites that verify interrupt-driven RX (itest_irq); ordinary
+ * suites only write. */
+int itest_term_read(void *buf, unsigned size);
+
 /* --- child thread helpers ------------------------------------------------- */
 
 typedef void (*itest_thread_fn)(void *arg);

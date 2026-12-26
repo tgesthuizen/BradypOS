@@ -38,6 +38,12 @@ void nvic_set_enabled(unsigned interrupt, bool enabled);
 bool nvic_is_pending(unsigned interrupt);
 void nvic_set_pending(unsigned interrupt, bool pends);
 
+/* Pends a PendSV exception (ICSR.PENDSVSET, bit 28) without touching
+ * the scheduler's schedule_target. Safe from any exception context;
+ * the external-IRQ ISR uses it to defer all delivery work to PendSV/
+ * kernel-thread context instead of mutating scheduler state itself. */
+void pend_pendsv();
+
 // ISRs restore the kernel GOT base (r9) from the slot at
 // KERN_STACK_REGION_BASE, where _start saved it, and save it back after.
 #ifndef NDEBUG

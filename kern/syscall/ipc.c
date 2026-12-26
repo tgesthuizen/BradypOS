@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/interrupts.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/memory.h>
 #include <kern/platform.h>
@@ -407,6 +408,39 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
                 target->global_id);
         return ipc_phase_done;
     }
+    /* Interrupt receive: an IRQ pseudo thread id names the kernel as
+     * the sender (include/l4/irq.h). A thread registered for the IRQ
+     * either receives a latched IRQ message immediately or blocks until
+     * the IRQ fires (the SIRQ_IRQ softirq delivers it); a thread that is
+     * not registered gets the same nonexistent-partner error as for any
+     * other nonexistent sender. */
+    if (L4_is_irq_thread(from_specifier))
+    {
+        const unsigned irq = L4_irq_number_from_thread(from_specifier);
+        if (!irq_registered_to(target, irq))
+        {
+            target->utcb->error =
+                (L4_ipc_error_t){.p = 1,
+                                 .err = L4_ipc_error_nonexistent_partner,
+                                 .offset = 0}
+                    .raw;
+            return ipc_phase_error;
+        }
+        if (irq_is_latched(irq))
+        {
+            irq_deliver(target, irq);
+            return ipc_phase_done;
+        }
+        if (set_thread_timeout(target, timeout, TS_RECV_BLOCKED))
+        {
+            target->ipc_from = from_specifier;
+            return ipc_phase_wait;
+        }
+        target->utcb->error =
+            (L4_ipc_error_t){.p = 1, .err = L4_ipc_error_timeout, .offset = 0}
+                .raw;
+        return ipc_phase_error;
+    }
     struct tcb_t *from_tcb = NULL;
     switch (find_ipc_partner(target, from_specifier, false, &from_tcb))
     {
@@ -463,6 +497,17 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
     }
     break;
     case ipc_partner_notready:
+    {
+        /* No IPC partner is ready: a latched IRQ registered to this
+         * thread (kernel-as-sender delivery, include/l4/irq.h) completes
+         * the receive phase before the thread blocks. Receives waiting
+         * for one specific partner never match IRQs. */
+        const int latched_irq = irq_find_latched(target, from_specifier);
+        if (latched_irq >= 0)
+        {
+            irq_deliver(target, (unsigned)latched_irq);
+            return ipc_phase_done;
+        }
         dbg_log(
             DBG_IPC,
             "IPC receiving partner for thread %#08x is not ready, blocking\n",
@@ -482,7 +527,8 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
                                       .raw;
             return ipc_phase_error;
         }
-        break;
+    }
+    break;
     case ipc_partner_pager_msg:
         panic("Encountered pager message in %s from thread %#08x to %#08x",
               __FUNCTION__, from_specifier, target->global_id);
