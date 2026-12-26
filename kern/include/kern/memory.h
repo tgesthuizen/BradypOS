@@ -47,5 +47,8 @@ struct as_t
 
 void init_memory();
 struct as_t *create_as(struct tcb_t *owner);
+/* Recycle an address-space slot whose last thread has been deleted
+ * (ref_count dropped to 0 in delete_thread). */
+void free_as(struct as_t *as);
 
 #endif
