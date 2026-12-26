@@ -31,6 +31,27 @@
  *    below. The local_id_ipc case substitutes a find_ipc_partner_anylocal
  *    test with three siblings.
  *
+ * 4. zero-timeout wedge (kern/syscall/ipc.c set_thread_timeout, fixed in
+ *    3de2b8024): L4_is_time_equal() compares time values and both
+ *    L4_never and L4_zero_time have mantissa 0, so the L4_never check
+ *    matched a zero timeout first and the IPC blocked forever with no
+ *    kalarm event registered. The kernel now compares the raw encoding:
+ *    raw 0 is L4_never, any other zero-mantissa duration polls and
+ *    fails immediately with a timeout error when the phase cannot
+ *    complete. Cases: zero_send_timeout_poll, zero_recv_timeout_poll,
+ *    zero_timeout_poll_success.
+ *
+ * 5. unbounded do_ipc/ipc_recv recursion (kern/syscall/ipc.c, fixed in
+ *    8cc11af0f): completing a send-blocked partner's receive phase
+ *    recursed into do_ipc() while the partner stayed TS_SEND_BLOCKED,
+ *    so partner walks re-found blocked threads forever and the
+ *    512-byte kernel stack overflowed (silent BSS corruption, no MPU).
+ *    The kernel now marks completed senders TS_IPC_COMPLETING and
+ *    drains their receive phases iteratively in syscall_ipc(). Case:
+ *    anylocal_send_cycle. Expected fail-before mode on the old kernel:
+ *    machine wedge/panic (runner timeout or fault), not a clean wrong
+ *    result.
+ *
  * Local-id finding (research result, why no case addresses children by
  * local id): tcb->local_id is set to the UTCB location at create
  * (kern/syscall/thread_control.c: local_id = utcb_location). The
@@ -60,9 +81,13 @@
  * { m:10, e:5, point:1 }; the kernel converts a relative timeout to
  * systick ticks as (m << e) / 10 (kern/syscall/ipc.c set_thread_timeout;
  * one systick tick = 10 ms, kern/systick.c). L4_never (raw 0) registers
- * no event, and L4_is_time_equal() (lib/l4/schedule.c) treats any m == 0
- * value as equal to L4_never, so every finite timeout here uses m > 0 and
- * point == 0 (the kernel panics on timepoints). Encodings used (m << e is
+ * no event and waits forever; any other zero-mantissa encoding is a
+ * zero timeout and polls -- the kernel compares the raw encoding in
+ * set_thread_timeout() because L4_is_time_equal() (lib/l4/schedule.c)
+ * cannot distinguish the two (both adjust to value 0). Every finite
+ * timeout here uses m > 0 and point == 0 (the kernel panics on
+ * timepoints); the zero-timeout poll behavior itself is covered by the
+ * zero_*_timeout_poll cases. Encodings used (m << e is
  * always an exact multiple of 10):
  *   50 ticks:  m = 500,  e = 0   (raw 500)
  *   100 ticks: m = 1000, e = 0   (raw 1000)
@@ -821,6 +846,317 @@ static void case_local_id_ipc(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Zero-timeout polls (bug 4: a zero timeout wedged the caller forever)       */
+/* ------------------------------------------------------------------------- */
+
+/* Polls L4_schedule (bounded by POLL_BOUND ticks) until the child shows
+ * the wanted tstate. Returns true when the state was seen. */
+static bool child_tstate_is(L4_thread_id child, unsigned want)
+{
+    const unsigned long t0 = itest_clock();
+    unsigned long waited = 0;
+    while (waited < POLL_BOUND)
+    {
+        unsigned old_ctrl;
+        const unsigned st = L4_schedule(child, (unsigned)-1, (unsigned)-1,
+                                        (unsigned)-1, (unsigned)-1, &old_ctrl);
+        if (st == want)
+            return true;
+        if (st == L4_tstate_error)
+            return false;
+        waited = itest_clock() - t0;
+    }
+    return false;
+}
+
+/* Zero-timeout actor control (zero_*_timeout_poll cases). */
+static volatile L4_thread_id zt_main_id;
+static volatile unsigned zt_go;
+static volatile unsigned zt_done;
+static volatile unsigned zt_tag_raw;
+static volatile unsigned zt_err;
+static volatile unsigned long zt_delta;
+
+/* Zero-timeout poll actor: on zt_go, issues an IPC whose active phase
+ * uses L4_zero_time against main, which is busy-polling and therefore
+ * verifiably not ready, records the result, then parks. A correct
+ * kernel returns immediately with the error indicator and a timeout
+ * error in the active phase; the old kernel mistook the zero timeout
+ * for L4_never and blocked the actor forever (it never records, main's
+ * bounded poll expires and the case fails). arg: 0 = active send phase
+ * to main, 1 = active receive phase from main. */
+static void zero_timeout_actor_fn(void *arg)
+{
+    const unsigned phase = (unsigned)arg;
+    L4_thread_id from;
+    const unsigned long start = itest_clock();
+    while (!zt_go && itest_clock() - start < GO_BOUND)
+        ;
+    if (zt_go)
+    {
+        const unsigned long t0 = itest_clock();
+        const L4_msg_tag_t tag =
+            phase == 0 ? L4_ipc(zt_main_id, L4_NILTHREAD,
+                                L4_timeouts(L4_zero_time, L4_zero_time), &from)
+                       : L4_ipc(L4_NILTHREAD, zt_main_id,
+                                L4_timeouts(L4_zero_time, L4_zero_time), &from);
+        zt_delta = itest_clock() - t0;
+        zt_tag_raw = tag.raw;
+        zt_err = L4_error_code();
+        zt_done = 1;
+    }
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+/* Shared driver for the zero-timeout poll-failure cases. */
+static void run_zero_timeout_poll(unsigned phase)
+{
+    zt_main_id = L4_my_global_id();
+    zt_go = 0;
+    zt_done = 0;
+    zt_tag_raw = 0;
+    zt_err = 0;
+    zt_delta = 0;
+    const L4_thread_id actor =
+        itest_thread_spawn(1, zero_timeout_actor_fn, (void *)phase);
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "zero-timeout actor spawn failed");
+    if (actor == L4_NILTHREAD)
+        return;
+
+    /* Release the actor; main keeps busy-polling (never blocked), so
+     * the actor's partner is verifiably not ready. */
+    const unsigned long t0 = itest_clock();
+    zt_go = 1;
+    unsigned long waited = 0;
+    while (!zt_done && waited < POLL_BOUND)
+        waited = itest_clock() - t0;
+    ITEST_CHECK_MSG(zt_done == 1, "zero timeout blocked the caller");
+    if (zt_done == 1)
+    {
+        const L4_msg_tag_t tag = {.raw = zt_tag_raw};
+        ITEST_CHECK_MSG(L4_ipc_failed(tag),
+                        "zero-timeout poll returned without error flag");
+        ITEST_CHECK_MSG(((zt_err >> 1) & 7) == L4_ipc_error_timeout,
+                        "zero-timeout poll wrong error code");
+        ITEST_CHECK_MSG((zt_err & 1) == phase,
+                        "zero-timeout poll reported wrong phase");
+        ITEST_CHECK_MSG(zt_delta <= TICKS_50,
+                        "zero-timeout poll did not return immediately");
+    }
+    ITEST_CHECK_MSG(itest_thread_delete(1), "zero-timeout actor delete failed");
+}
+
+static void case_zero_send_timeout_poll(void) { run_zero_timeout_poll(0); }
+
+static void case_zero_recv_timeout_poll(void) { run_zero_timeout_poll(1); }
+
+/* Poll-success actor: recv-blocks from main until main's zero-timeout
+ * send arrives, records the tag, then parks. */
+static volatile unsigned zs_done;
+static volatile unsigned zs_tag_raw;
+
+static void zero_success_actor_fn(void *arg)
+{
+    (void)arg;
+    L4_thread_id from;
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, zt_main_id,
+                                    L4_timeouts(L4_never, L4_never), &from);
+    zs_tag_raw = tag.raw;
+    zs_done = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+/* A zero timeout must still succeed when the phase CAN complete
+ * immediately: the actor is verifiably recv-blocked from main, so
+ * main's zero-timeout send must deliver right away. Guards against a
+ * "fix" that rejects zero timeouts outright instead of polling.
+ * Targets bug 4. */
+static void case_zero_timeout_poll_success(void)
+{
+    zt_main_id = L4_my_global_id();
+    zs_done = 0;
+    zs_tag_raw = 0;
+    const L4_thread_id actor =
+        itest_thread_spawn(1, zero_success_actor_fn, NULL);
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "zero-success actor spawn failed");
+    if (actor == L4_NILTHREAD)
+        return;
+
+    ITEST_CHECK_MSG(child_tstate_is(actor, L4_tstate_pending_recv),
+                    "zero-success actor never recv-blocked");
+
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_REQ});
+    L4_load_mr(1, 77);
+    L4_thread_id from;
+    const unsigned long t0 = itest_clock();
+    const L4_msg_tag_t tag = L4_ipc(
+        actor, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time), &from);
+    const unsigned long delta = itest_clock() - t0;
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "zero-timeout send failed although partner was ready");
+    ITEST_CHECK_MSG(delta <= TICKS_50, "zero-timeout send not immediate");
+
+    const unsigned long p0 = itest_clock();
+    unsigned long waited = 0;
+    while (!zs_done && waited < POLL_BOUND)
+        waited = itest_clock() - p0;
+    ITEST_CHECK_MSG(zs_done == 1, "zero-success actor never woke");
+    if (zs_done == 1)
+    {
+        const L4_msg_tag_t atag = {.raw = zs_tag_raw};
+        ITEST_CHECK_MSG(!L4_ipc_failed(atag) && atag.label == LABEL_REQ,
+                        "zero-success actor received wrong message");
+    }
+    ITEST_CHECK_MSG(itest_thread_delete(1), "zero-success actor delete failed");
+}
+
+/* ------------------------------------------------------------------------- */
+/* anylocal_send_cycle (bug 5: chained send completion recursed without      */
+/* bound and overflowed the kernel stack)                                    */
+/* ------------------------------------------------------------------------- */
+
+#define LABEL_CYCLE 0xC1C7u
+
+/* Shared with the cycle children (slots 1 and 2). */
+static volatile unsigned cyc_done[3];
+static volatile unsigned cyc_tag_raw[3];
+static volatile unsigned cyc_payload[3];
+static volatile unsigned cyc_sender[3];
+
+/* Cycle child: sends a LABEL_CYCLE message (mr[1] = own slot) to
+ * L4_ANYLOCALTHREAD and receives from L4_ANYLOCALTHREAD, both with
+ * L4_never timeouts. With no ready partner the send phase blocks
+ * (ipc_from = ANYLOCALTHREAD). When main later recv-blocks from
+ * ANYLOCALTHREAD, the kernel completes one child's send phase and must
+ * run that child's receive phase -- which completes the OTHER child's
+ * send phase, chaining a second receive phase. The old kernel ran each
+ * completed receive phase by recursing into do_ipc() while the
+ * completed sender stayed TS_SEND_BLOCKED, so the partner walk
+ * re-found a blocked thread (possibly the sender itself) forever and
+ * the 512-byte kernel stack overflowed -- silent BSS corruption, the
+ * RP2040 has no MPU. The fixed kernel completes the chain iteratively:
+ * main receives one child's message, that child receives the other's,
+ * and the second child parks recv-blocked. Records the result, then
+ * parks. arg: slot index (1 or 2). */
+static void cycle_child_fn(void *arg)
+{
+    const unsigned slot = (unsigned)arg;
+    L4_thread_id from;
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_CYCLE});
+    L4_load_mr(1, slot);
+    const L4_msg_tag_t tag = L4_ipc(L4_ANYLOCALTHREAD, L4_ANYLOCALTHREAD,
+                                    L4_timeouts(L4_never, L4_never), &from);
+    unsigned v = 0;
+    L4_store_mr(1, &v);
+    cyc_tag_raw[slot] = tag.raw;
+    cyc_payload[slot] = v;
+    cyc_sender[slot] = (unsigned)from;
+    cyc_done[slot] = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+/* Two children send-block to L4_ANYLOCALTHREAD; main then probes with a
+ * receive from L4_ANYLOCALTHREAD. The probe completes one child's send
+ * phase, whose receive phase in turn completes the other child's send
+ * phase -- a chain of two receive phases that the kernel must run
+ * without recursion. ANYLOCALTHREAD (not ANYTHREAD) keeps the scenario
+ * inside this binary's address space: root and the pl011 driver
+ * recv-block from L4_ANYTHREAD in other address spaces and would
+ * otherwise intercept the children's sends. Targets bug 5. Expected
+ * fail-before mode on the old kernel: the completion chain recursed
+ * without bound and overflowed the kernel stack, so the machine wedges
+ * or panics (runner timeout/fault) -- not a clean wrong result. */
+static void case_anylocal_send_cycle(void)
+{
+    cyc_done[1] = cyc_done[2] = 0;
+    cyc_tag_raw[1] = cyc_tag_raw[2] = 0;
+    cyc_payload[1] = cyc_payload[2] = 0;
+    cyc_sender[1] = cyc_sender[2] = 0;
+
+    const L4_thread_id child_a =
+        itest_thread_spawn(1, cycle_child_fn, (void *)1u);
+    ITEST_CHECK_MSG(child_a != L4_NILTHREAD, "cycle child A spawn failed");
+    if (child_a == L4_NILTHREAD)
+        return;
+    const L4_thread_id child_b =
+        itest_thread_spawn(2, cycle_child_fn, (void *)2u);
+    ITEST_CHECK_MSG(child_b != L4_NILTHREAD, "cycle child B spawn failed");
+    if (child_b == L4_NILTHREAD)
+    {
+        ITEST_CHECK_MSG(itest_thread_delete(1), "cycle child A delete failed");
+        return;
+    }
+
+    /* Both children must be verifiably send-blocked before main probes:
+     * their ANYLOCAL sends found no ready partner. */
+    ITEST_CHECK_MSG(child_tstate_is(child_a, L4_tstate_pending_send),
+                    "cycle child A never send-blocked");
+    ITEST_CHECK_MSG(child_tstate_is(child_b, L4_tstate_pending_send),
+                    "cycle child B never send-blocked");
+
+    L4_thread_id from;
+    const unsigned long t0 = itest_clock();
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+                                    L4_timeouts(L4_never, TIMEOUT_200T), &from);
+    const unsigned long delta = itest_clock() - t0;
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag), "cycle probe failed");
+    ITEST_CHECK_MSG(delta <= TICKS_50, "cycle probe not immediate");
+    if (!L4_ipc_failed(tag))
+    {
+        ITEST_CHECK_MSG(tag.label == LABEL_CYCLE, "cycle probe wrong label");
+        unsigned v = 0;
+        L4_store_mr(1, &v);
+        ITEST_CHECK_MSG(v == 1 || v == 2, "cycle probe wrong payload");
+        if (v == 1 || v == 2)
+        {
+            const unsigned probed = v;
+            const unsigned other = probed == 1 ? 2 : 1;
+            const L4_thread_id probed_id = probed == 1 ? child_a : child_b;
+            const L4_thread_id other_id = other == 1 ? child_a : child_b;
+            /* `from` is the probed child's local id (UTCB address). */
+            ITEST_CHECK_MSG(L4_global_id_of(from) == probed_id,
+                            "cycle probe wrong sender");
+            /* The probed child's receive phase must have completed the
+             * other child's send phase during the chain: exactly the
+             * probed child returns from its IPC (holding the other
+             * child's message); the other child parks recv-blocked. */
+            const unsigned long p0 = itest_clock();
+            unsigned long waited = 0;
+            while (!cyc_done[probed] && waited < POLL_BOUND)
+                waited = itest_clock() - p0;
+            ITEST_CHECK_MSG(cyc_done[probed] == 1,
+                            "cycle probed child never completed");
+            ITEST_CHECK_MSG(cyc_done[other] == 0,
+                            "cycle other child unexpectedly completed");
+            if (cyc_done[probed] == 1)
+            {
+                const L4_msg_tag_t ctag = {.raw = cyc_tag_raw[probed]};
+                ITEST_CHECK_MSG(!L4_ipc_failed(ctag) &&
+                                    ctag.label == LABEL_CYCLE,
+                                "cycle child returned wrong tag");
+                ITEST_CHECK_MSG(cyc_payload[probed] == other,
+                                "cycle child received wrong payload");
+                ITEST_CHECK_MSG(L4_global_id_of(cyc_sender[probed]) == other_id,
+                                "cycle child recorded wrong sender");
+            }
+            ITEST_CHECK_MSG(child_tstate_is(other_id, L4_tstate_pending_recv),
+                            "cycle parked child not recv-blocked");
+        }
+    }
+
+    ITEST_CHECK_MSG(itest_thread_delete(1), "cycle child A delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(2), "cycle child B delete failed");
+}
+
+/* ------------------------------------------------------------------------- */
 /* Suite                                                                      */
 /* ------------------------------------------------------------------------- */
 
@@ -833,6 +1169,10 @@ void itest_suite_main(void)
         {"timeout_early_wakeup_pause", case_timeout_early_wakeup_pause},
         {"pause_after_early_timeout", case_pause_after_early_timeout},
         {"local_id_ipc", case_local_id_ipc},
+        {"zero_send_timeout_poll", case_zero_send_timeout_poll},
+        {"zero_recv_timeout_poll", case_zero_recv_timeout_poll},
+        {"zero_timeout_poll_success", case_zero_timeout_poll_success},
+        {"anylocal_send_cycle", case_anylocal_send_cycle},
     };
     itest_run("itest_kipc", cases, sizeof(cases) / sizeof(cases[0]));
 }

@@ -117,12 +117,12 @@
  * relative L4_time_t to ticks as (m << e) / 10 (kern/syscall/ipc.c,
  * set_thread_timeout), so m=1000, e=1 yields (1000 << 1) / 10 = 200 ticks.
  * L4_never (raw 0) parks forever (no kalarm event is registered).
- * NOTE: L4_zero_time does NOT fail instantly on this kernel --
- * L4_is_time_equal() (lib/l4/schedule.c) compares m==0 values as equal,
- * so set_thread_timeout()'s L4_never check matches L4_zero_time first and
- * the wait blocks forever with no event registered. That is a known
- * kernel deviation from the L4 spec (a zero timeout should poll and fail
- * immediately); every wait here therefore uses a finite timeout.
+ * L4_zero_time polls: the phase completes immediately or fails immediately
+ * with a timeout error (set_thread_timeout() compares the raw encoding --
+ * L4_is_time_equal() cannot distinguish L4_never from a zero duration,
+ * both adjust to value 0). The zero-timeout poll behavior itself is
+ * covered by the itest_kipc zero_*_timeout_poll cases; every wait here
+ * still uses a finite timeout.
  * 200 ticks is ~20 scheduler quanta (the kernel reschedules every 10
  * ticks) and orders of magnitude above the few context switches a
  * healthy ping round trip needs, but bounded so a broken kernel fails

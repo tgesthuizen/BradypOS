@@ -76,6 +76,12 @@ void syscall_schedule()
     case TS_SEND_BLOCKED:
         tstate = L4_tstate_pending_send;
         break;
+    case TS_IPC_COMPLETING:
+        /* Transient kernel-internal state (send phase done, receive
+         * phase still pending within the same syscall); userspace cannot
+         * observe it -- report an error if it ever leaks. */
+        tstate = L4_tstate_error;
+        break;
     case TS_PAUSED:
         tstate = L4_tstate_dead;
         break;

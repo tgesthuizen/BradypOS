@@ -7,7 +7,6 @@
 #include <kern/thread.h>
 #include <l4/errors.h>
 #include <l4/ipc.h>
-#include <l4/schedule.h>
 #include <l4/thread.h>
 #include <l4/utcb.h>
 #include <stdbool.h>
@@ -239,18 +238,23 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
                                enum thread_state_t target_state)
 {
     (void)thread;
-    if (L4_is_time_equal(timeout, L4_never))
+    /* L4_never (raw 0) waits forever without registering an event. Any
+     * other zero-mantissa encoding is a zero duration and must poll: the
+     * phase either completes immediately or fails right away.
+     * L4_is_time_equal() cannot distinguish the two encodings -- both
+     * adjust to value 0 -- so compare the raw encoding instead. */
+    if (timeout.raw == L4_never.raw)
     {
         return true;
-    }
-    if (L4_is_time_equal(timeout, L4_zero_time))
-    {
-        return false;
     }
     if (timeout.point)
     {
         panic("IPC does not yet support timepoints as timeout: %#04x\n",
               timeout.raw);
+    }
+    if (timeout.m == 0)
+    {
+        return false;
     }
 
     disable_interrupts();
@@ -295,8 +299,6 @@ enum ipc_phase_result
     ipc_phase_error,
     ipc_phase_wait,
 };
-
-static void do_ipc(struct tcb_t *target, bool skip_sending);
 
 static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
                                       L4_time_t timeout)
@@ -382,8 +384,11 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
         }
         else
         {
+            /* Zero send timeout and no ready partner: the poll fails
+             * immediately, reported as a timeout in the send phase (the
+             * same error an expired finite send timeout would raise). */
             target->utcb->error = (L4_ipc_error_t){.p = 0,
-                                                   .err = L4_ipc_error_aborted,
+                                                   .err = L4_ipc_error_timeout,
                                                    .offset = 0}
                                       .raw;
             return ipc_phase_error;
@@ -427,8 +432,21 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
             enable_interrupts();
             return ipc_phase_error;
         }
-        // Execute the receive phase of the sender.
-        do_ipc(from_tcb, true);
+        /* The sender's send phase is complete; its own receive phase
+         * still has to run. Mark it TS_IPC_COMPLETING -- invisible to
+         * partner walks and to the scheduler -- and let syscall_ipc()
+         * run the receive phase iteratively once this syscall's own
+         * phases are done. Recursing into do_ipc() here would grow the
+         * 512-byte kernel stack without bound on cyclic send/recv
+         * graphs: the sender stays TS_SEND_BLOCKED during the recursive
+         * call, so a deeper walk re-finds it (or another still-blocked
+         * thread) and the recursion never unwinds. */
+        disable_interrupts();
+        /* The send phase completed before its timeout fired; drop the
+         * timeout event so it cannot wake the thread spuriously. */
+        remove_kalarm_event(&from_tcb->kevent);
+        set_thread_state(from_tcb, TS_IPC_COMPLETING);
+        enable_interrupts();
         return ipc_phase_done;
     }
     break;
@@ -456,8 +474,10 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
         }
         else
         {
+            /* Zero receive timeout and no ready sender: the poll fails
+             * immediately, reported as a timeout in the receive phase. */
             target->utcb->error = (L4_ipc_error_t){.p = 1,
-                                                   .err = L4_ipc_error_aborted,
+                                                   .err = L4_ipc_error_timeout,
                                                    .offset = 0}
                                       .raw;
             return ipc_phase_error;
@@ -472,31 +492,16 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
     panic("Invalid case encountered in %s\n", __FUNCTION__);
 }
 
-static void do_ipc(struct tcb_t *target, bool skip_sending)
+/* Runs the receive phase of a thread whose send phase has already
+ * completed -- either the original caller after a successful send, or
+ * a send-blocked thread whose send phase a partner's receive completed
+ * (marked TS_IPC_COMPLETING). Reads the IPC arguments from the
+ * thread's saved exception frame, exactly like do_ipc() does. */
+static void do_ipc_receive_phase(struct tcb_t *target)
 {
     unsigned *const sp = (unsigned *)target->ctx.sp;
-    const L4_thread_id to = (L4_thread_id)sp[THREAD_CTX_STACK_R0];
     const L4_thread_id from_specifier = (L4_thread_id)sp[THREAD_CTX_STACK_R1];
     const unsigned timeout = sp[THREAD_CTX_STACK_R2];
-
-    // Skip sending if we're receive blocked
-    enum ipc_phase_result send_result = ipc_phase_done;
-    if (!skip_sending)
-    {
-        send_result = ipc_send(target, to, L4_send_timeout(timeout));
-    }
-    switch (send_result)
-    {
-    case ipc_phase_done:
-        break;
-    case ipc_phase_error:
-        set_ipc_error(target);
-        set_thread_state(target, TS_RUNNABLE);
-        return;
-    case ipc_phase_wait:
-        set_thread_state(target, TS_SEND_BLOCKED);
-        return;
-    }
 
     switch (ipc_recv(target, from_specifier, L4_recv_timeout(timeout)))
     {
@@ -513,7 +518,63 @@ static void do_ipc(struct tcb_t *target, bool skip_sending)
     }
 }
 
-void syscall_ipc() { do_ipc(caller, false); }
+static void do_ipc(struct tcb_t *target)
+{
+    unsigned *const sp = (unsigned *)target->ctx.sp;
+    const L4_thread_id to = (L4_thread_id)sp[THREAD_CTX_STACK_R0];
+    const unsigned timeout = sp[THREAD_CTX_STACK_R2];
+
+    const enum ipc_phase_result send_result =
+        ipc_send(target, to, L4_send_timeout(timeout));
+    switch (send_result)
+    {
+    case ipc_phase_done:
+        break;
+    case ipc_phase_error:
+        set_ipc_error(target);
+        set_thread_state(target, TS_RUNNABLE);
+        return;
+    case ipc_phase_wait:
+        set_thread_state(target, TS_SEND_BLOCKED);
+        return;
+    }
+
+    do_ipc_receive_phase(target);
+}
+
+void syscall_ipc()
+{
+    do_ipc(caller);
+
+    /* Run the receive phases of the threads whose send phase completed
+     * during this syscall (marked TS_IPC_COMPLETING by ipc_recv()),
+     * iteratively: each completed receive phase may complete another
+     * thread's send phase and mark it too, chaining further receive
+     * phases. Recursing into do_ipc() per completed send instead would
+     * grow the 512-byte kernel stack without bound on cyclic send/recv
+     * graphs. The loop terminates because a marked thread is no longer
+     * TS_SEND_BLOCKED and therefore invisible to partner walks -- each
+     * thread is marked at most once per drain. Marked threads are
+     * neither in the scheduler heap nor viable partners, so they can
+     * neither run nor be matched while their receive phase is pending. */
+    for (;;)
+    {
+        struct tcb_t *pending = NULL;
+        const unsigned thread_count = get_thread_count();
+        for (unsigned i = 0; i < thread_count; ++i)
+        {
+            struct tcb_t *const t = get_thread_by_index(i);
+            if (t->state == TS_IPC_COMPLETING)
+            {
+                pending = t;
+                break;
+            }
+        }
+        if (pending == NULL)
+            break;
+        do_ipc_receive_phase(pending);
+    }
+}
 
 void do_ipc_timeout(unsigned data)
 {
