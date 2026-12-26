@@ -8,6 +8,8 @@
  *   1. snprintf/printf %f, %e, %g formatting of exact and inexact values.
  *   2. Runtime (non-constant-folded) float division feeding %f -- this is
  *      what pulls libgcc's divdf3 into the link.
+ *   3. sscanf %f/%lf parsing (vfscanf's FLOATING_POINT path, which uses
+ *      _strtod_r).
  *
  * Each case formats into a static buffer with snprintf and strcmp-compares
  * against the expected string, so the emulator output is self-checking;
@@ -68,6 +70,32 @@ int main(void)
 
     /* Direct printf to stdout (not just snprintf). */
     printf("direct-printf-f: %f\n", 1.5);
+
+    /* scanf %f via sscanf (svfscanf -> vfscanf FLOATING_POINT path,
+     * which parses through _strtod_r). */
+    {
+        float f = 0.0f;
+        double d = 0.0;
+        int n1 = sscanf("2.5", "%f", &f);
+        int n2 = sscanf("-0.125", "%lf", &d);
+        if (n1 == 1 && f == 2.5f)
+            printf("PASS scanf-f: parsed 2.5 exactly\n");
+        else
+        {
+            printf("FAIL scanf-f: n=%d f==2.5f is %d\n", n1, f == 2.5f);
+            ++failures;
+        }
+        if (n2 == 1 && d == -0.125)
+            printf("PASS scanf-lf: parsed -0.125 exactly\n");
+        else
+        {
+            printf("FAIL scanf-lf: n=%d d==-0.125 is %d\n", n2, d == -0.125);
+            ++failures;
+        }
+        /* Show the parsed values through the %f path as well. */
+        CHECK_FMT("scanf-f-echo", "2.500000", "%f", (double)f);
+        CHECK_FMT("scanf-lf-echo", "-0.125000", "%f", d);
+    }
 
     printf("FLOATTEST-RESULT %s (%d failures)\n",
            failures == 0 ? "PASS" : "FAIL", failures);
