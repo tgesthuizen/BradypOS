@@ -124,7 +124,11 @@ protocol line `ITEST-FEED <hexbyte>` (printed through the term service
 like any other line) makes `tests/emulator/run-integration-tests.ts`
 call `mcu.uart[0].feedByte()` -- the RX direction of the same UART0
 wiring that forwards TX to stdout, simulating an external serial
-source. The rp2040js UART model raises IRQ 20 when the pl011 driver
+source. An optional second argument delays the feed by that many
+executed instructions (`ITEST-FEED <hexbyte> <delay>`), which lets a
+case fire the IRQ while the driver is blocked in its receive (softirq
+delivery path) instead of mid-TX-write (latch + deliver-on-next-receive
+path). The rp2040js UART model raises IRQ 20 when the pl011 driver
 has unmasked RX interrupts and the kernel has enabled the line, so
 `deliver_to_handler` verifies the whole chain peripheral IRQ ->
 kernel ISR -> softirq -> IPC delivery -> idling pl011 -> client

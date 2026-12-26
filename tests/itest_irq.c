@@ -216,6 +216,41 @@ static void case_deliver_to_handler(void)
     ITEST_CHECK_MSG(res != -1, "deliver_to_handler: wrong byte from term read");
 }
 
+static void case_deliver_while_blocked(void)
+{
+    /* Delayed feed: the runner feeds byte 0x5A 25000 executed
+     * instructions after this line is written. By then pl011 has
+     * finished the TERM_WRITE reply and is blocked in its receive
+     * (measured: the CPU goes idle ~11K instructions after the magic
+     * line), so the IRQ fires while the handler is recv-blocked and
+     * the kernel must deliver the IRQ message from the SIRQ_IRQ
+     * softirq immediately -- not via the
+     * latch-and-deliver-on-next-receive hook that the immediate-feed
+     * cases exercise (those fire while pl011 is mid-TX-write).
+     *
+     * The first read after the yields must already return the byte:
+     * if softirq delivery were broken, the IRQ would stay latched
+     * while pl011 sleeps, and this thread's first TERM_READ would
+     * reach pl011 as an ordinary message (returning 0 bytes) and only
+     * then trigger the hook delivery -- so a retry loop would mask
+     * the bug. This thread yields (pausing without contacting the
+     * term service) until the feed has fired, then reads exactly
+     * once. Yield window vs. feed delay: one systick tick is ~10K
+     * executed instructions in the emulator (SYST_CALIB = 0x270f), so
+     * 8 yields span ~80K instructions around the 25K-instruction
+     * feed delay.
+     */
+    itest_print_line("ITEST-FEED 5A 25000");
+    for (int i = 0; i < 8; ++i)
+        L4_yield();
+    unsigned char buf[8];
+    const int n = itest_term_read(buf, sizeof buf);
+    ITEST_CHECK_MSG(n == 1, "deliver_while_blocked: first read returned no "
+                            "byte (softirq delivery broken?)");
+    ITEST_CHECK_MSG(n != 1 || buf[0] == 0x5A,
+                    "deliver_while_blocked: wrong byte from term read");
+}
+
 static volatile int listener_result;
 
 static void listener_child_fn(void *arg)
@@ -276,6 +311,7 @@ void itest_suite_main(void)
         {"attach_detach", case_attach_detach},
         {"irq_wait_semantics", case_irq_wait_semantics},
         {"deliver_to_handler", case_deliver_to_handler},
+        {"deliver_while_blocked", case_deliver_while_blocked},
         {"no_delivery_to_wrong_thread", case_no_delivery_to_wrong_thread},
     };
     itest_run("itest_irq", cases, sizeof(cases) / sizeof(cases[0]));
