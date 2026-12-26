@@ -143,16 +143,39 @@ newer release is a follow-up.
   itself, see below), `libc/sys/*` OS ports (BradypOS has its own
   syscall layer), `libc/machine/arm` armv7/thumb2 assembly (generic C
   routines are used), dirent (BradypOS implements it itself in
-  `lib/newlib-bradypos`, see below), stdio64, locale, iconv, ndbm,
-  fnmatch, glob/ftw.
-- `NO_FLOATING_POINT` is defined for the libc build: float printf/scanf
-  (%f) is **not supported**. newlib's float printing pulls in libgcc's
-  `divdf3`/`divsf3`, which carry absolute function-pointer tables; in a
-  PIE those become dynamic relocations against read-only segments, and
-  the BradypOS loader cannot apply them (read-only segments are mapped
-  straight from the romfs image, `lib/elf/elf.c`). Programs using float
-  division fail at link time with "read-only segment has dynamic
-  relocations". Integer I/O and float add/mul/compare are unaffected.
+  `lib/newlib-bradypos`, see below), stdio64, iconv, ndbm,
+  fnmatch, glob/ftw. (locale is mostly excluded, but
+  `libc/locale/locale.c` IS built -- it compiles to the minimal
+  single-byte "C" locale stubs with `_MB_CAPABLE`/
+  `__HAVE_LOCALE_INFO__` undefined and provides `__global_locale`/
+  `__locale_mb_cur_max`, which `strtol.c`/`vfscanf.c` reference.)
+- Float printf/scanf (%f, %e, %g and the scanf counterparts) **is
+  supported** (verified with GCC 16.2.0, see `usr/floattest`, which
+  runs self-checking %f/%e/%g/sscanf cases in the rp2040js emulator).
+  `NO_FLOATING_POINT` is NOT defined for the libc build, so
+  `vfprintf.c`/`vfscanf.c` compile their `FLOATING_POINT` paths
+  (legacy `dtoa.c`/`mprec.c`/`strtod.c`, all already in the curated
+  build; `_NO_LONGDBL` stays defined because `_WANT_IO_LONG_DOUBLE`
+  is undefined and long double == double on cortex-m0plus, so only
+  the double routines are needed). The old rationale for disabling
+  it -- that libgcc's `divdf3`/`divsf3` carry absolute
+  function-pointer tables that become dynamic relocations against
+  read-only segments -- is **obsolete with GCC 16.2.0**: the only
+  allocated section with relocations in those objects is `.text`,
+  carrying intra-text `R_ARM_THM_CALL` only (their `R_ARM_ABS32`
+  relocations all live in non-allocated `.debug_*` sections), and
+  the linked PIE's dynamic relocations (`R_ARM_RELATIVE`) all land
+  in `.got`/`.data` in the writable LOAD segment, which the loader
+  can relocate (read-only segments are mapped straight from the
+  romfs image, `lib/elf/elf.c`). Float division links and runs
+  cleanly. Cost: enabling float support grows any program that
+  links printf by ~28 KB of flash (dtoa/mprec ~9 KB, the formatter
+  itself ~6 KB, libgcc soft-float routines ~7 KB, plus an
+  assert->fiprintf->abort->signal chain ~1 KB pulled in by
+  mprec.h's `eBalloc`); .bss is unchanged, .data grows by the extra
+  GOT entries (116 bytes for hello). Runtime note: dtoa allocates
+  its Bigints with calloc, so the first %f conversion needs malloc
+  (mmap via root's page allocator) to work.
 
 ### Building a program
 
@@ -239,8 +262,7 @@ Program properties:
   are **not yet implemented**.
 - Further limitations: no
   wall clock (`_times`/`_gettimeofday` are `ENOSYS` stubs), single
-  "C" locale (`lib/newlib-bradypos/locale.c` answers `_localeconv_r`),
-  no float printf/scanf (see above).
+  "C" locale (`lib/newlib-bradypos/locale.c` answers `_localeconv_r`).
 
 ## Running in the emulator
 

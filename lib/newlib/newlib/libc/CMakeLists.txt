@@ -27,21 +27,22 @@ set_target_properties(
 # _LIBC: newlib's own sources are compiled with -D_LIBC in the autotools
 # build (newlib/configure.host: newlib_cflags="-D_LIBC").
 #
-# NO_FLOATING_POINT: disable floating-point printf/scanf (%f & friends).
-# Rationale: newlib's float printing pulls in dtoa and ultimately
-# libgcc's divdf3/divsf3, which carry ABSOLUTE function-pointer tables in
-# .rodata/.text. In a PIE those become dynamic relocations against
-# read-only segments ("read-only segment has dynamic relocations"), and
-# the BradypOS loader cannot apply them: read-only segments are mapped
-# straight from the romfs image (lib/elf/elf.c), so root cannot write the
-# relocated values. Float division is therefore unsupported on this
-# platform (programs using it fail at link time with the ld error above);
-# everything else -- integer I/O, float add/mul/compare -- works.
+# Float printf/scanf (%f & friends) is ENABLED: NO_FLOATING_POINT is not
+# defined, so vfprintf.c/vfscanf.c (and the wide variants) compile their
+# FLOATING_POINT paths (dtoa/strtod based). Verified with GCC 16.2.0:
+# the float helpers pull in libgcc's divdf3/divsf3 (__aeabi_ddiv etc.),
+# which carry only intra-text R_ARM_THM_CALL relocations -- the linked
+# PIE's dynamic relocations (R_ARM_RELATIVE) all land in .got/.data in
+# the writable LOAD segment, none against the read-only segment, so the
+# link succeeds and the BradypOS loader can apply them (read-only
+# segments are mapped straight from the romfs image, lib/elf/elf.c;
+# writable segments are copied to RAM). Verified end-to-end with GNU ld
+# (usr/floattest runs in the emulator); lld was not tested for the full
+# float-printf link (only for divdf3's relocation class separately).
 target_compile_definitions(
   newlib_libc
   PRIVATE
   _LIBC
-  NO_FLOATING_POINT
 )
 
 target_include_directories(
