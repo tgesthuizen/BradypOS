@@ -41,6 +41,17 @@
  *    complete. Cases: zero_send_timeout_poll, zero_recv_timeout_poll,
  *    zero_timeout_poll_success.
  *
+ * 5. unbounded do_ipc/ipc_recv recursion (kern/syscall/ipc.c, fixed in
+ *    8cc11af0f): completing a send-blocked partner's receive phase
+ *    recursed into do_ipc() while the partner stayed TS_SEND_BLOCKED,
+ *    so partner walks re-found blocked threads forever and the
+ *    512-byte kernel stack overflowed (silent BSS corruption, no MPU).
+ *    The kernel now marks completed senders TS_IPC_COMPLETING and
+ *    drains their receive phases iteratively in syscall_ipc(). Case:
+ *    anylocal_send_cycle. Expected fail-before mode on the old kernel:
+ *    machine wedge/panic (runner timeout or fault), not a clean wrong
+ *    result.
+ *
  * Local-id finding (research result, why no case addresses children by
  * local id): tcb->local_id is set to the UTCB location at create
  * (kern/syscall/thread_control.c: local_id = utcb_location). The
@@ -1007,6 +1018,149 @@ static void case_zero_timeout_poll_success(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* anylocal_send_cycle (bug 5: chained send completion recursed without      */
+/* bound and overflowed the kernel stack)                                    */
+/* ------------------------------------------------------------------------- */
+
+#define LABEL_CYCLE 0xC1C7u
+
+/* Shared with the cycle children (slots 1 and 2). */
+static volatile unsigned cyc_done[3];
+static volatile unsigned cyc_tag_raw[3];
+static volatile unsigned cyc_payload[3];
+static volatile unsigned cyc_sender[3];
+
+/* Cycle child: sends a LABEL_CYCLE message (mr[1] = own slot) to
+ * L4_ANYLOCALTHREAD and receives from L4_ANYLOCALTHREAD, both with
+ * L4_never timeouts. With no ready partner the send phase blocks
+ * (ipc_from = ANYLOCALTHREAD). When main later recv-blocks from
+ * ANYLOCALTHREAD, the kernel completes one child's send phase and must
+ * run that child's receive phase -- which completes the OTHER child's
+ * send phase, chaining a second receive phase. The old kernel ran each
+ * completed receive phase by recursing into do_ipc() while the
+ * completed sender stayed TS_SEND_BLOCKED, so the partner walk
+ * re-found a blocked thread (possibly the sender itself) forever and
+ * the 512-byte kernel stack overflowed -- silent BSS corruption, the
+ * RP2040 has no MPU. The fixed kernel completes the chain iteratively:
+ * main receives one child's message, that child receives the other's,
+ * and the second child parks recv-blocked. Records the result, then
+ * parks. arg: slot index (1 or 2). */
+static void cycle_child_fn(void *arg)
+{
+    const unsigned slot = (unsigned)arg;
+    L4_thread_id from;
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_CYCLE});
+    L4_load_mr(1, slot);
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_ANYLOCALTHREAD, L4_ANYLOCALTHREAD,
+               L4_timeouts(L4_never, L4_never), &from);
+    unsigned v = 0;
+    L4_store_mr(1, &v);
+    cyc_tag_raw[slot] = tag.raw;
+    cyc_payload[slot] = v;
+    cyc_sender[slot] = (unsigned)from;
+    cyc_done[slot] = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+/* Two children send-block to L4_ANYLOCALTHREAD; main then probes with a
+ * receive from L4_ANYLOCALTHREAD. The probe completes one child's send
+ * phase, whose receive phase in turn completes the other child's send
+ * phase -- a chain of two receive phases that the kernel must run
+ * without recursion. ANYLOCALTHREAD (not ANYTHREAD) keeps the scenario
+ * inside this binary's address space: root and the pl011 driver
+ * recv-block from L4_ANYTHREAD in other address spaces and would
+ * otherwise intercept the children's sends. Targets bug 5. Expected
+ * fail-before mode on the old kernel: the completion chain recursed
+ * without bound and overflowed the kernel stack, so the machine wedges
+ * or panics (runner timeout/fault) -- not a clean wrong result. */
+static void case_anylocal_send_cycle(void)
+{
+    cyc_done[1] = cyc_done[2] = 0;
+    cyc_tag_raw[1] = cyc_tag_raw[2] = 0;
+    cyc_payload[1] = cyc_payload[2] = 0;
+    cyc_sender[1] = cyc_sender[2] = 0;
+
+    const L4_thread_id child_a =
+        itest_thread_spawn(1, cycle_child_fn, (void *)1u);
+    ITEST_CHECK_MSG(child_a != L4_NILTHREAD, "cycle child A spawn failed");
+    if (child_a == L4_NILTHREAD)
+        return;
+    const L4_thread_id child_b =
+        itest_thread_spawn(2, cycle_child_fn, (void *)2u);
+    ITEST_CHECK_MSG(child_b != L4_NILTHREAD, "cycle child B spawn failed");
+    if (child_b == L4_NILTHREAD)
+    {
+        ITEST_CHECK_MSG(itest_thread_delete(1), "cycle child A delete failed");
+        return;
+    }
+
+    /* Both children must be verifiably send-blocked before main probes:
+     * their ANYLOCAL sends found no ready partner. */
+    ITEST_CHECK_MSG(child_tstate_is(child_a, L4_tstate_pending_send),
+                    "cycle child A never send-blocked");
+    ITEST_CHECK_MSG(child_tstate_is(child_b, L4_tstate_pending_send),
+                    "cycle child B never send-blocked");
+
+    L4_thread_id from;
+    const unsigned long t0 = itest_clock();
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+               L4_timeouts(L4_never, TIMEOUT_200T), &from);
+    const unsigned long delta = itest_clock() - t0;
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag), "cycle probe failed");
+    ITEST_CHECK_MSG(delta <= TICKS_50, "cycle probe not immediate");
+    if (!L4_ipc_failed(tag))
+    {
+        ITEST_CHECK_MSG(tag.label == LABEL_CYCLE, "cycle probe wrong label");
+        unsigned v = 0;
+        L4_store_mr(1, &v);
+        ITEST_CHECK_MSG(v == 1 || v == 2, "cycle probe wrong payload");
+        if (v == 1 || v == 2)
+        {
+            const unsigned probed = v;
+            const unsigned other = probed == 1 ? 2 : 1;
+            const L4_thread_id probed_id = probed == 1 ? child_a : child_b;
+            const L4_thread_id other_id = other == 1 ? child_a : child_b;
+            /* `from` is the probed child's local id (UTCB address). */
+            ITEST_CHECK_MSG(L4_global_id_of(from) == probed_id,
+                            "cycle probe wrong sender");
+            /* The probed child's receive phase must have completed the
+             * other child's send phase during the chain: exactly the
+             * probed child returns from its IPC (holding the other
+             * child's message); the other child parks recv-blocked. */
+            const unsigned long p0 = itest_clock();
+            unsigned long waited = 0;
+            while (!cyc_done[probed] && waited < POLL_BOUND)
+                waited = itest_clock() - p0;
+            ITEST_CHECK_MSG(cyc_done[probed] == 1,
+                            "cycle probed child never completed");
+            ITEST_CHECK_MSG(cyc_done[other] == 0,
+                            "cycle other child unexpectedly completed");
+            if (cyc_done[probed] == 1)
+            {
+                const L4_msg_tag_t ctag = {.raw = cyc_tag_raw[probed]};
+                ITEST_CHECK_MSG(!L4_ipc_failed(ctag) &&
+                                    ctag.label == LABEL_CYCLE,
+                                "cycle child returned wrong tag");
+                ITEST_CHECK_MSG(cyc_payload[probed] == other,
+                                "cycle child received wrong payload");
+                ITEST_CHECK_MSG(L4_global_id_of(cyc_sender[probed]) == other_id,
+                                "cycle child recorded wrong sender");
+            }
+            ITEST_CHECK_MSG(child_tstate_is(other_id, L4_tstate_pending_recv),
+                            "cycle parked child not recv-blocked");
+        }
+    }
+
+    ITEST_CHECK_MSG(itest_thread_delete(1), "cycle child A delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(2), "cycle child B delete failed");
+}
+
+/* ------------------------------------------------------------------------- */
 /* Suite                                                                      */
 /* ------------------------------------------------------------------------- */
 
@@ -1022,6 +1176,7 @@ void itest_suite_main(void)
         {"zero_send_timeout_poll", case_zero_send_timeout_poll},
         {"zero_recv_timeout_poll", case_zero_recv_timeout_poll},
         {"zero_timeout_poll_success", case_zero_timeout_poll_success},
+        {"anylocal_send_cycle", case_anylocal_send_cycle},
     };
     itest_run("itest_kipc", cases, sizeof(cases) / sizeof(cases[0]));
 }
