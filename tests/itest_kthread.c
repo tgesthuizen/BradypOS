@@ -25,6 +25,18 @@
  *   case deletes the slot1 child (mid-list) while slot2 is alive and
  *   verifies slot2 is still pingable by its global id and that a freshly
  *   re-spawned child can be pinged too.
+ * - sibling_unlink (kern/syscall/thread_control.c create path
+ *   prev_sibling fixup): a new thread is linked into the address-space
+ *   sibling list after the space specifier without updating the old
+ *   successor's prev_sibling, so deleting the first-spawned child first
+ *   unlinks it through the stale pointer and drops the second child from
+ *   the forward sibling list. The case deletes slot1 first, waits until
+ *   slot2 is verifiably send-blocked (L4_schedule reports
+ *   L4_tstate_pending_send), then recv-blocks from L4_ANYLOCALTHREAD:
+ *   the anylocal partner search walks the sibling list and must find
+ *   slot2's pending send. A global-id ping would not exercise the sibling
+ *   list, and letting slot2 send after the parent recv-blocks would
+ *   complete through slot2's send path instead -- both are avoided.
  * - tcb_exhaustion (kern/syscall/thread_control.c create path): the old
  *   code did not check create_thread()'s NULL return and dereferenced NULL
  *   once all 16 TCB slots were used. The case raw-creates threads with
@@ -158,6 +170,29 @@ static void echo_child_fn(void *arg)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Announce child                                                            */
+/* ------------------------------------------------------------------------- */
+
+/* Child function: send one LABEL_PING message with a magic payload to the
+ * parent and block in the send phase until the parent recv-blocks, then
+ * park receive-blocked from itself. arg is the parent's global thread id.
+ * Used to probe whether the child is still reachable through the
+ * address-space sibling list (L4_ANYLOCALTHREAD partner resolution walks
+ * the sibling list for send-blocked threads). */
+static void announce_child_fn(void *arg)
+{
+    const L4_thread_id parent = (L4_thread_id)arg;
+    L4_thread_id from;
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_PING});
+    L4_load_mr(1, 0xA11u);
+    L4_ipc(parent, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Parent-side helpers                                                       */
 /* ------------------------------------------------------------------------- */
 
@@ -240,6 +275,26 @@ static bool child_recv_blocked(L4_thread_id child)
         const unsigned st = L4_schedule(child, (unsigned)-1, (unsigned)-1,
                                         (unsigned)-1, (unsigned)-1, &old_ctrl);
         if (st == L4_tstate_pending_recv)
+            return true;
+        if (st == L4_tstate_error)
+            return false;
+    }
+    return false;
+}
+
+/* Poll L4_schedule (bounded) until the child shows as send-blocked. Used
+ * to guarantee a child is blocked in its send phase BEFORE the parent
+ * issues an L4_ANYLOCALTHREAD receive -- otherwise the rendezvous would
+ * complete through the child's send path (global-id lookup of the parent)
+ * and never exercise the sibling-list walk the case targets. */
+static bool child_send_blocked(L4_thread_id child)
+{
+    unsigned old_ctrl;
+    for (unsigned i = 0; i < 500; ++i)
+    {
+        const unsigned st = L4_schedule(child, (unsigned)-1, (unsigned)-1,
+                                        (unsigned)-1, (unsigned)-1, &old_ctrl);
+        if (st == L4_tstate_pending_send)
             return true;
         if (st == L4_tstate_error)
             return false;
@@ -433,6 +488,87 @@ static void case_delete_middle(void)
             ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "delete_middle: cleanup slot2 failed");
     }
     ITEST_CHECK_MSG(child_ipc_error == 0, "delete_middle: child protocol error");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Case: sibling_unlink -- prev_sibling fixup on thread creation             */
+/* ------------------------------------------------------------------------- */
+
+/* Targets the missing prev_sibling fixup in the thread_control create path
+ * (kern/syscall/thread_control.c): a new thread is inserted into the
+ * address-space sibling list right after the space specifier (the suite
+ * main), but the old successor's prev_sibling pointer was not updated.
+ * Spawning slot1 and then slot2 therefore yields the forward list
+ * main -> slot2 -> slot1 while slot1->prev_sibling still points at main.
+ * Deleting slot1 first then unlinks it through the STALE prev_sibling:
+ * main->next_sibling is overwritten with slot1->next_sibling (NULL),
+ * dropping slot2 from the forward sibling list entirely. slot2 still
+ * exists and is still found by global id, but L4_ANYLOCALTHREAD partner
+ * resolution -- which walks the sibling list -- can no longer see it.
+ *
+ * The case spawns slot1 (echo child) and slot2 (announce child, blocked in
+ * its send phase to the parent), deletes slot1 first, and then recv-blocks
+ * from L4_ANYLOCALTHREAD with a finite timeout: on the fixed kernel the
+ * sibling walk finds slot2's pending send and the rendezvous completes; on
+ * the unfixed kernel the walk comes up empty and the receive times out. */
+static void case_sibling_unlink(void)
+{
+    const L4_thread_id me = L4_my_global_id();
+    child_ipc_error = 0;
+    const L4_thread_id c1 = itest_thread_spawn(1, echo_child_fn, (void *)me);
+    const L4_thread_id c2 =
+        itest_thread_spawn(2, announce_child_fn, (void *)me);
+    ITEST_CHECK_MSG(c1 != L4_NILTHREAD, "sibling_unlink: spawn slot1 failed");
+    ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "sibling_unlink: spawn slot2 failed");
+    if (c1 == L4_NILTHREAD || c2 == L4_NILTHREAD)
+    {
+        if (c1 != L4_NILTHREAD)
+            ITEST_CHECK_MSG(itest_thread_delete(1),
+                            "sibling_unlink: delete slot1 failed");
+        if (c2 != L4_NILTHREAD)
+            ITEST_CHECK_MSG(itest_thread_delete(2),
+                            "sibling_unlink: delete slot2 failed");
+        return;
+    }
+
+    /* Delete the FIRST-spawned child while the second is still alive. Its
+     * prev_sibling is the stale pointer the missing fixup left behind. */
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "sibling_unlink: delete slot1 failed");
+
+    /* Wait until slot2 is verifiably blocked in its send phase, so the
+     * following receive cannot complete through slot2's send path (which
+     * resolves the parent by global id) but must go through the
+     * sibling-list walk of the anylocal partner search. */
+    ITEST_CHECK_MSG(child_send_blocked(c2),
+                    "sibling_unlink: slot2 never send-blocked");
+
+    /* Probe slot2 through the sibling list: recv from ANYLOCALTHREAD. The
+     * announce child is blocked in its send phase to us, so the kernel's
+     * anylocal partner search must find it by walking the address-space
+     * sibling list. A global-id ping would not exercise the sibling list
+     * (find_thread_by_global_id uses the sorted thread list instead). */
+    L4_thread_id from;
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+               L4_timeouts(L4_zero_time, IPC_TIMEOUT), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "sibling_unlink: anylocal probe timed out");
+    if (!L4_ipc_failed(tag))
+    {
+        ITEST_CHECK_MSG(tag.label == LABEL_PING && tag.u == 1,
+                        "sibling_unlink: wrong probe label");
+        unsigned v = 0;
+        L4_store_mr(1, &v);
+        ITEST_CHECK_MSG(v == 0xA11u, "sibling_unlink: wrong probe payload");
+        ITEST_CHECK_MSG(L4_global_id_of(from) == c2,
+                        "sibling_unlink: probe from wrong sender");
+    }
+
+    /* Slot2 parked after its send completed; a raw delete retires it. */
+    ITEST_CHECK_MSG(itest_thread_delete(2),
+                    "sibling_unlink: delete slot2 failed");
+    ITEST_CHECK_MSG(child_ipc_error == 0, "sibling_unlink: child protocol error");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -684,6 +820,13 @@ static void case_hardfault_kill(void)
 void itest_suite_main(void)
 {
     static const struct itest_case cases[] = {
+        /* sibling_unlink runs first: every other case deletes children,
+         * and on a kernel without the prev_sibling fixup those deletes
+         * corrupt the address-space sibling list (silently -- the other
+         * cases only probe by global id). A later sibling-list walk would
+         * then hit the dangling entries instead of cleanly missing the
+         * probe child, wedging the suite instead of failing the case. */
+        {"sibling_unlink", case_sibling_unlink},
         {"insert_order", case_insert_order},
         {"delete_middle", case_delete_middle},
         {"tcb_exhaustion", case_tcb_exhaustion},
