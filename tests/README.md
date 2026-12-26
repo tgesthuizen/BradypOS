@@ -111,6 +111,38 @@ UTCB from its stack pointer, like `usr/root` does.
 | `itest_thread` | `create_start`, `invalid_thread` | Thread-Control create/start (pager protocol)/delete, Schedule thread-state reporting and priority changes, error codes for invalid threads/spaces |
 | `itest_ipc` | `ping_pong`, `nonexistent_partner` | IPC message transfer (tag + untyped words) in both directions, sender id reporting, blocking/rendezvous, error paths |
 | `itest_alarm` | `clock_advances`, `clock_monotonic` | SysTick-driven system clock and the `SYS_SYSTEM_CLOCK` syscall |
+| `itest_irq` | `attach_detach`, `irq_wait_semantics`, `deliver_to_handler`, `no_delivery_to_wrong_thread` | Userspace IRQ handling (attach/detach/unmask via `SYS_PROCESSOR_CONTROL`, IRQ pseudo-thread-id receives, kernel-as-sender IRQ message delivery) and the interrupt-driven idling pl011 driver; see below |
+
+### The IRQ suite (`itest_irq`) and the `ITEST-FEED` host trigger
+
+`tests/itest_irq.c` tests userspace interrupt handling
+(`include/l4/irq.h`, `kern/irq.c`): attach/detach/unmask semantics,
+IRQ pseudo-thread-id receives, and kernel-as-sender IRQ message
+delivery. Test binaries never touch hardware directly, so the suite
+uses exactly one IRQ source: **UART0 RX, fed by the host runner**. A
+protocol line `ITEST-FEED <hexbyte>` (printed through the term service
+like any other line) makes `tests/emulator/run-integration-tests.ts`
+call `mcu.uart[0].feedByte()` -- the RX direction of the same UART0
+wiring that forwards TX to stdout, simulating an external serial
+source. An optional second argument delays the feed by that many
+executed instructions (`ITEST-FEED <hexbyte> <delay>`), which lets a
+case fire the IRQ while the driver is blocked in its receive (softirq
+delivery path) instead of mid-TX-write (latch + deliver-on-next-receive
+path). The rp2040js UART model raises IRQ 20 when the pl011 driver
+has unmasked RX interrupts and the kernel has enabled the line, so
+`deliver_to_handler` verifies the whole chain peripheral IRQ ->
+kernel ISR -> softirq -> IPC delivery -> idling pl011 -> client
+`TERM_READ`, and `no_delivery_to_wrong_thread` verifies that a
+receive-blocked bystander thread gets nothing. The attach/detach and
+wait-semantics cases use IRQs 30/31 (no peripheral drives them) and
+need no feed. The suite is deliberately only in
+`tests/dist/sequential.yaml`, not `itest.yaml`: the concurrent
+distribution runs bsh/shterm, which also read from the term service
+and could consume fed bytes. The kernel's unregistered-IRQ ISR path
+(mask + latch, no halt) is defensive and not covered here -- arranging
+an IRQ firing while its registration is simultaneously absent would
+require either test-binary hardware access or deleting the pl011
+driver the suite reports through.
 
 ### The libc-integration suite (`itest_libc`)
 

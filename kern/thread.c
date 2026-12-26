@@ -1,8 +1,10 @@
 #include <kern/debug.h>
 #include <kern/hardware.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/memory.h>
 #include <kern/platform.h>
+#include <kern/softirq.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 #include <l4/errors.h>
@@ -251,14 +253,31 @@ static unsigned find_thread_idx_to_schedule_from_target()
 
 void schedule_next_thread()
 {
+    /* Every scheduler-heap and kalarm mutation in this function runs
+     * with interrupts disabled. PendSV (priority 3) can be preempted
+     * by SysTick and the external IRQs (priority 2), and PRIMASK is
+     * what makes these read-modify-writes atomic against them -- a
+     * suspended context's half-finished heap op is NOT made atomic by
+     * the preemptor's own PRIMASK, so the window must be closed here,
+     * not in the ISR. The external-IRQ ISR itself performs no heap
+     * mutations at all (see the concurrency note in
+     * kern/include/kern/irq.h). This also keeps schedule_target from
+     * being changed under our feet. */
+    disable_interrupts();
     if (current_thread_idx != THREAD_IDX_INVALID &&
         tcb_store[current_thread_idx].state == TS_RUNNABLE)
         sched_enqueue(current_thread_idx);
 
-    // Disable interrupts so that systick cannot read the kalarm heap with a
-    // race condition. Also make sure that schedule_target is not changed under
-    // our feet.
-    disable_interrupts();
+    /* A pended softirq (an SVC call, or an IRQ latched by the
+     * external-IRQ ISR, which cannot wake the kernel thread itself)
+     * must make the kernel thread runnable. This runs here in PendSV
+     * context with interrupts disabled, so the heap insert is atomic
+     * against SysTick preemption. No-op when the kernel thread is
+     * already runnable (set_thread_state only enqueues on a state
+     * transition into TS_RUNNABLE). */
+    if (softirq_any_pending())
+        set_thread_state(get_kernel_tcb(), TS_RUNNABLE);
+
     const unsigned idx = schedule_target != NULL
                              ? find_thread_idx_to_schedule_from_target()
                              : find_thread_idx_to_schedule();
@@ -326,6 +345,9 @@ void delete_thread(struct tcb_t *tcb)
 {
     // Remove a pending kalarm event (unpause or IPC timeout), if any
     remove_kalarm_event(&tcb->kevent);
+    /* Drop the thread's IRQ registrations (kern/irq.c). Latched IRQs
+     * stay latched and are delivered to a future attacher. */
+    irq_on_thread_delete(tcb->global_id);
     // Remove thread from scheduler heap, if present
     if (tcb->state == TS_RUNNABLE)
     {

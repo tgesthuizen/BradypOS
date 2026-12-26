@@ -248,6 +248,41 @@ void itest_print_hex_line(const char *prefix, unsigned value)
     itest_print_line(line_buf);
 }
 
+/* TERM_READ client (include/term.h protocol): posts a string-item
+ * acceptor over `buf`, requests up to `size` bytes and returns the
+ * number of bytes the driver copied into `buf` (0 when its RX ring was
+ * empty), or -1 on IPC/protocol errors. Mirrors the readline() client
+ * in usr/bsh/bsh.c. */
+int itest_term_read(void *buf, unsigned size)
+{
+    ensure_term_service();
+    if (L4_is_nil_thread(term_service) || size == 0)
+        return -1;
+    const struct L4_simple_string_item acceptor_item = {
+        .c = 0,
+        .type = L4_data_type_string_item,
+        .compound = 0,
+        .length = size,
+        .ptr = (unsigned)buf};
+    L4_load_br(0, L4_string_items_acceptor.raw);
+    L4_load_br_string_item(1, &acceptor_item);
+    L4_load_mr(
+        TERM_READ_OP,
+        (L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = TERM_READ}.raw);
+    L4_load_mr(TERM_READ_FLAGS, 0);
+    L4_load_mr(TERM_READ_SIZE, size);
+    L4_thread_id from;
+    const L4_msg_tag_t answer = L4_ipc(term_service, term_service,
+                                       L4_timeouts(L4_never, L4_never), &from);
+    if (L4_ipc_failed(answer) || answer.label != TERM_READ_RET)
+        return -1;
+    struct L4_simple_string_item item;
+    L4_store_string_item(TERM_READ_RET_STR, &item);
+    if (item.ptr != (unsigned)buf || item.length > size)
+        return -1;
+    return (int)item.length;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Per-thread UTCB resolution                                                */
 /* ------------------------------------------------------------------------- */

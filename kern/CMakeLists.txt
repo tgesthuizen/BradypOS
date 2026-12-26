@@ -19,6 +19,7 @@ add_executable(
   kern
   debug.c
   interrupts.c
+  irq.c
   kalarm.c
   kip.s
   main.c

@@ -3,6 +3,7 @@ add_library(
   STATIC
   bootinfo.c
   ipc.c
+  irq.c
   schedule.c
   space.c
   thread.c

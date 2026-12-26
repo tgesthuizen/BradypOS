@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/interrupts.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/platform.h>
 #include <kern/softirq.h>
@@ -63,6 +64,14 @@ static __attribute__((used)) void __isr_svcall()
     }
     break;
     default:
+        /* The unprotected set_thread_state/softirq_schedule below are
+         * safe by priority, not by PRIMASK: SVCall runs at priority 1
+         * (SHPR2) and cannot be preempted by SysTick or the external
+         * IRQs (priority 2, configured in interrupts_init) or PendSV
+         * (priority 3), and no svc instruction executes in handler
+         * mode, so no other context can run mid-op. (NMI/HardFault can
+         * preempt anything but are fatal anyway.) See the concurrency
+         * note in kern/include/kern/irq.h. */
         caller = current_thread;
         set_thread_state(current_thread, TS_SVC_BLOCKED);
         softirq_schedule(SIRQ_SVC_CALL);
@@ -123,6 +132,9 @@ void softirq_svc()
         unblock_svc_caller();
         break;
     case SYS_PROCESSOR_CONTROL:
+        /* IRQ attach/detach/unmask (include/l4/irq.h). */
+        syscall_processor_control();
+        break;
     case SYS_MEMORY_CONTROL:
     case SYS_LIPC:
     case SYS_EXCHANGE_REGISTERS:
