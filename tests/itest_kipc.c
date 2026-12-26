@@ -179,10 +179,9 @@ static void rescuer_fn(void *arg)
         if (rsc_done)
             return;
         rsc_rescued = c;
-        L4_set_msg_tag((L4_msg_tag_t){
-            .u = 0, .t = 0, .flags = 0, .label = LABEL_RESCUE});
-        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
-               &from);
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_RESCUE});
+        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
         for (;;)
             L4_ipc(L4_NILTHREAD, L4_my_global_id(),
                    L4_timeouts(L4_never, L4_never), &from);
@@ -229,9 +228,8 @@ static struct wait_result main_wait(L4_thread_id from_spec,
 {
     const unsigned long t0 = arm_wait(ticks);
     L4_thread_id from;
-    const L4_msg_tag_t tag =
-        L4_ipc(L4_NILTHREAD, from_spec,
-               L4_timeouts(L4_never, recv_timeout), &from);
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, from_spec,
+                                    L4_timeouts(L4_never, recv_timeout), &from);
     return end_wait(tag, t0);
 }
 
@@ -247,8 +245,7 @@ static void check_timeout_wake(const struct wait_result *r, unsigned ticks)
                     "wrong IPC error code");
     ITEST_CHECK_MSG((err & 1) == 1, "timeout in wrong IPC phase");
     ITEST_CHECK_MSG(r->delta + 1 >= ticks, "woke before its deadline");
-    ITEST_CHECK_MSG(r->delta <= ticks + WAKE_SLACK,
-                    "woke long after deadline");
+    ITEST_CHECK_MSG(r->delta <= ticks + WAKE_SLACK, "woke long after deadline");
 }
 
 /* Ends the rescuer: if it ever delivered a backstop message it parked
@@ -294,16 +291,15 @@ static void early_sender_busy_fn(void *arg)
             break;
         while (itest_clock() < es_send_time)
             ;
-        L4_set_msg_tag((L4_msg_tag_t){
-            .u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
         L4_load_mr(1, c);
-        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
-               &from);
+        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
     }
     es_done = 1;
     for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 /* Same as early_sender_busy_fn, but passes the time by pausing itself
@@ -322,16 +318,15 @@ static void early_sender_pause_fn(void *arg)
         if (es_go < c)
             break;
         L4_yield();
-        L4_set_msg_tag((L4_msg_tag_t){
-            .u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
         L4_load_mr(1, c);
-        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
-               &from);
+        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
     }
     es_done = 1;
     for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 /* Pause actor control (multi_event_calendar phases b and c). */
@@ -356,8 +351,8 @@ static void pause_actor_fn(void *arg)
         pa_woke = 1;
     }
     for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 /* Timeout actor control (multi_event_calendar phase a). */
@@ -386,8 +381,8 @@ static void timeout_actor_fn(void *arg)
         ta_woke = L4_ipc_failed(tag) ? 1u : 2u;
     }
     for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -493,9 +488,8 @@ static void case_multi_event_calendar(void)
         const unsigned long pc0 = arm_wait(TICKS_200);
         pa_go = 1;
         L4_thread_id from;
-        const L4_msg_tag_t tag =
-            L4_ipc(L4_NILTHREAD, rescuer,
-                   L4_timeouts(L4_never, TIMEOUT_200T), &from);
+        const L4_msg_tag_t tag = L4_ipc(
+            L4_NILTHREAD, rescuer, L4_timeouts(L4_never, TIMEOUT_200T), &from);
         const struct wait_result rc = end_wait(tag, pc0);
         check_timeout_wake(&rc, TICKS_200);
         ITEST_CHECK_MSG(pa_woke == 1, "combo child never woke");
@@ -625,8 +619,7 @@ static void case_pause_after_early_timeout(void)
     es_done = 0;
     es_cycles = 1;
     const L4_thread_id actor =
-        itest_thread_spawn(1, early_sender_busy_fn,
-                           (void *)L4_my_global_id());
+        itest_thread_spawn(1, early_sender_busy_fn, (void *)L4_my_global_id());
     ITEST_CHECK_MSG(actor != L4_NILTHREAD, "actor spawn failed");
     if (actor == L4_NILTHREAD)
     {
@@ -644,8 +637,7 @@ static void case_pause_after_early_timeout(void)
     ITEST_CHECK_MSG(!L4_ipc_failed(ra.tag), "early wait woke with error");
     ITEST_CHECK_MSG(ra.tag.label == LABEL_EARLY, "early wait wrong label");
     ITEST_CHECK_MSG(ra.delta < TICKS_200, "early wait was not early");
-    if (ra.rescued || L4_ipc_failed(ra.tag) ||
-        ra.tag.label != LABEL_EARLY)
+    if (ra.rescued || L4_ipc_failed(ra.tag) || ra.tag.label != LABEL_EARLY)
     {
         ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
         finish_rescuer();
@@ -688,11 +680,10 @@ static void anylocal_peer_fn(void *arg)
     unsigned v = 0;
     L4_msg_tag_t tag;
 
-    L4_set_msg_tag((L4_msg_tag_t){
-        .u = 1, .t = 0, .flags = 0, .label = LABEL_LOCALID});
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_LOCALID});
     L4_load_mr(1, (unsigned)L4_my_local_id());
-    L4_ipc(peer_main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
-           &from);
+    L4_ipc(peer_main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
 
     tag = L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
                  L4_timeouts(L4_never, TIMEOUT_300T), &from);
@@ -703,8 +694,8 @@ static void anylocal_peer_fn(void *arg)
         {
             peer_served[slot] = 1;
             reply_to = from;
-            L4_set_msg_tag((L4_msg_tag_t){
-                .u = 2, .t = 0, .flags = 0, .label = LABEL_REP});
+            L4_set_msg_tag(
+                (L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = LABEL_REP});
             L4_load_mr(1, v + 1);
             L4_load_mr(2, slot);
             L4_ipc(reply_to, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
@@ -721,8 +712,8 @@ static void anylocal_peer_fn(void *arg)
     }
 
     for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 /* Substitute for the assigned local-id test (see the header comment for
@@ -764,9 +755,8 @@ static void case_local_id_ipc(void)
     {
         const L4_thread_id child = slot == 1 ? child_a : child_b;
         L4_thread_id from;
-        const L4_msg_tag_t tag =
-            L4_ipc(L4_NILTHREAD, child,
-                   L4_timeouts(L4_never, TIMEOUT_100T), &from);
+        const L4_msg_tag_t tag = L4_ipc(
+            L4_NILTHREAD, child, L4_timeouts(L4_never, TIMEOUT_100T), &from);
         ITEST_CHECK_MSG(!L4_ipc_failed(tag), "localid report failed");
         ITEST_CHECK_MSG(tag.label == LABEL_LOCALID, "localid wrong label");
         if (L4_ipc_failed(tag) || tag.label != LABEL_LOCALID)
@@ -778,9 +768,8 @@ static void case_local_id_ipc(void)
         ITEST_CHECK_MSG(!L4_is_local_id(lid),
                         "child local id passes L4_is_local_id");
         L4_thread_id from2;
-        const L4_msg_tag_t t2 =
-            L4_ipc(L4_NILTHREAD, lid,
-                   L4_timeouts(L4_never, TIMEOUT_50T), &from2);
+        const L4_msg_tag_t t2 = L4_ipc(
+            L4_NILTHREAD, lid, L4_timeouts(L4_never, TIMEOUT_50T), &from2);
         ITEST_CHECK_MSG(L4_ipc_failed(t2),
                         "child local id accepted as specifier");
         const unsigned err = L4_error_code();
@@ -795,8 +784,8 @@ static void case_local_id_ipc(void)
     unsigned served_mask = 0;
     for (unsigned round = 0; round < 2; ++round)
     {
-        L4_set_msg_tag((L4_msg_tag_t){
-            .u = 1, .t = 0, .flags = 0, .label = LABEL_REQ});
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_REQ});
         L4_load_mr(1, 41);
         L4_thread_id from;
         const L4_msg_tag_t tag =
@@ -818,8 +807,7 @@ static void case_local_id_ipc(void)
                         "anylocal same child twice");
         served_mask |= 1u << who;
         /* `from` is the replying child's local id (its UTCB address). */
-        ITEST_CHECK_MSG(L4_global_id_of(from) ==
-                            (who == 1 ? child_a : child_b),
+        ITEST_CHECK_MSG(L4_global_id_of(from) == (who == 1 ? child_a : child_b),
                         "anylocal wrong sender");
     }
     ITEST_CHECK_MSG(served_mask == 0x6, "anylocal missed a child");

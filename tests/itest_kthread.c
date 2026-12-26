@@ -116,11 +116,17 @@
 /* Finite relative IPC timeout of 200 systick ticks. The kernel converts a
  * relative L4_time_t to ticks as (m << e) / 10 (kern/syscall/ipc.c,
  * set_thread_timeout), so m=1000, e=1 yields (1000 << 1) / 10 = 200 ticks.
- * L4_never (raw 0) would park forever and L4_zero_time (raw 1024) would
- * fail instantly; 200 ticks is ~20 scheduler quanta (the kernel
- * reschedules every 10 ticks) and orders of magnitude above the few
- * context switches a healthy ping round trip needs, but bounded so a
- * broken kernel fails the case instead of hanging the suite. */
+ * L4_never (raw 0) parks forever (no kalarm event is registered).
+ * NOTE: L4_zero_time does NOT fail instantly on this kernel --
+ * L4_is_time_equal() (lib/l4/schedule.c) compares m==0 values as equal,
+ * so set_thread_timeout()'s L4_never check matches L4_zero_time first and
+ * the wait blocks forever with no event registered. That is a known
+ * kernel deviation from the L4 spec (a zero timeout should poll and fail
+ * immediately); every wait here therefore uses a finite timeout.
+ * 200 ticks is ~20 scheduler quanta (the kernel reschedules every 10
+ * ticks) and orders of magnitude above the few context switches a
+ * healthy ping round trip needs, but bounded so a broken kernel fails
+ * the case instead of hanging the suite. */
 #define IPC_TIMEOUT ((L4_time_t){.m = 1000, .e = 1, .point = 0})
 
 /* Set by a child when its echo protocol fails; read by the suite main. */
@@ -140,8 +146,8 @@ static void echo_child_fn(void *arg)
     L4_thread_id from;
     while (1)
     {
-        const L4_msg_tag_t tag =
-            L4_ipc(L4_NILTHREAD, parent, L4_timeouts(L4_zero_time, L4_never), &from);
+        const L4_msg_tag_t tag = L4_ipc(
+            L4_NILTHREAD, parent, L4_timeouts(L4_zero_time, L4_never), &from);
         if (L4_ipc_failed(tag))
         {
             child_ipc_error = 1;
@@ -160,7 +166,8 @@ static void echo_child_fn(void *arg)
             (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_PONG});
         L4_load_mr(1, v + 1);
         const L4_msg_tag_t sent =
-            L4_ipc(parent, L4_NILTHREAD, L4_timeouts(IPC_TIMEOUT, L4_zero_time), &from);
+            L4_ipc(parent, L4_NILTHREAD, L4_timeouts(IPC_TIMEOUT, L4_zero_time),
+                   &from);
         if (L4_ipc_failed(sent))
         {
             child_ipc_error = 3;
@@ -188,8 +195,8 @@ static void announce_child_fn(void *arg)
     L4_load_mr(1, 0xA11u);
     L4_ipc(parent, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -232,8 +239,8 @@ static bool stop_echo_child(L4_thread_id child)
     L4_set_msg_tag(
         (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_STOP});
     L4_thread_id from;
-    const L4_msg_tag_t tag =
-        L4_ipc(child, L4_NILTHREAD, L4_timeouts(IPC_TIMEOUT, L4_zero_time), &from);
+    const L4_msg_tag_t tag = L4_ipc(
+        child, L4_NILTHREAD, L4_timeouts(IPC_TIMEOUT, L4_zero_time), &from);
     return !L4_ipc_failed(tag);
 }
 
@@ -245,8 +252,8 @@ static bool stop_echo_child(L4_thread_id child)
 static int join_child_bounded(L4_thread_id child)
 {
     L4_thread_id from;
-    const L4_msg_tag_t tag =
-        L4_ipc(L4_NILTHREAD, child, L4_timeouts(L4_zero_time, IPC_TIMEOUT), &from);
+    const L4_msg_tag_t tag = L4_ipc(
+        L4_NILTHREAD, child, L4_timeouts(L4_zero_time, IPC_TIMEOUT), &from);
     if (L4_ipc_failed(tag) || tag.label != LABEL_THREAD_DONE || tag.u != 1)
         return -1;
     unsigned code = 0;
@@ -385,51 +392,66 @@ static void case_insert_order(void)
     ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "insert_order: spawn slot2 failed");
 
     if (c1 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(ping_echo_child(c1, 11), "insert_order: ping slot1 failed");
+        ITEST_CHECK_MSG(ping_echo_child(c1, 11),
+                        "insert_order: ping slot1 failed");
     if (c2 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(ping_echo_child(c2, 22), "insert_order: ping slot2 failed");
+        ITEST_CHECK_MSG(ping_echo_child(c2, 22),
+                        "insert_order: ping slot2 failed");
     ITEST_CHECK_MSG(child_ipc_error == 0, "insert_order: child protocol error");
     if (r0 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(raw_thread_findable(r0), "insert_order: filler r0 unfindable");
+        ITEST_CHECK_MSG(raw_thread_findable(r0),
+                        "insert_order: filler r0 unfindable");
     if (r1 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(raw_thread_findable(r1), "insert_order: filler r1 unfindable");
+        ITEST_CHECK_MSG(raw_thread_findable(r1),
+                        "insert_order: filler r1 unfindable");
 
     /* The suite main itself must still be able to do IPC and read the
      * clock -- its own lookups go through the same thread list. (The term
      * IPC behind itest_print_line is proven by this suite's own TEST lines
      * reaching the host runner.) */
     ITEST_CHECK_MSG(clock_advances(), "insert_order: system clock stuck");
-    itest_print_line("NOTE itest_kthread.insert_order: main IPC and clock alive");
+    itest_print_line(
+        "NOTE itest_kthread.insert_order: main IPC and clock alive");
 
     /* Cleanup. Everything is bounded; on a broken kernel some steps fail,
      * which is the point of the test -- nothing may hang. */
     if (c1 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(cleanup_echo_child(1, c1), "insert_order: cleanup slot1 failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                        "insert_order: cleanup slot1 failed");
     if (c2 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "insert_order: cleanup slot2 failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(2, c2),
+                        "insert_order: cleanup slot2 failed");
     if (r0 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(raw_delete(r0), "insert_order: delete filler r0 failed");
+        ITEST_CHECK_MSG(raw_delete(r0),
+                        "insert_order: delete filler r0 failed");
     if (r1 != L4_NILTHREAD)
-        ITEST_CHECK_MSG(raw_delete(r1), "insert_order: delete filler r1 failed");
+        ITEST_CHECK_MSG(raw_delete(r1),
+                        "insert_order: delete filler r1 failed");
 
     /* Sub-scenario B: reverse spawn order (slot2 first) and a
      * spawn-join-delete-spawn cycle re-using the same slot and id. */
     child_ipc_error = 0;
     const L4_thread_id b2 = itest_thread_spawn(2, echo_child_fn, (void *)me);
-    ITEST_CHECK_MSG(b2 != L4_NILTHREAD, "insert_order: reverse spawn slot2 failed");
+    ITEST_CHECK_MSG(b2 != L4_NILTHREAD,
+                    "insert_order: reverse spawn slot2 failed");
     if (b2 != L4_NILTHREAD)
     {
-        ITEST_CHECK_MSG(ping_echo_child(b2, 33), "insert_order: reverse ping failed");
-        ITEST_CHECK_MSG(cleanup_echo_child(2, b2), "insert_order: reverse cleanup failed");
+        ITEST_CHECK_MSG(ping_echo_child(b2, 33),
+                        "insert_order: reverse ping failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(2, b2),
+                        "insert_order: reverse cleanup failed");
     }
     for (unsigned round = 0; round < 2; ++round)
     {
-        const L4_thread_id b1 = itest_thread_spawn(1, echo_child_fn, (void *)me);
+        const L4_thread_id b1 =
+            itest_thread_spawn(1, echo_child_fn, (void *)me);
         ITEST_CHECK_MSG(b1 != L4_NILTHREAD, "insert_order: cycle spawn failed");
         if (b1 == L4_NILTHREAD)
             break;
-        ITEST_CHECK_MSG(ping_echo_child(b1, 44 + round), "insert_order: cycle ping failed");
-        ITEST_CHECK_MSG(cleanup_echo_child(1, b1), "insert_order: cycle cleanup failed");
+        ITEST_CHECK_MSG(ping_echo_child(b1, 44 + round),
+                        "insert_order: cycle ping failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(1, b1),
+                        "insert_order: cycle cleanup failed");
     }
     ITEST_CHECK_MSG(child_ipc_error == 0, "insert_order: child protocol error");
 }
@@ -449,28 +471,36 @@ static void case_delete_middle(void)
 
     if (c1 != L4_NILTHREAD && c2 != L4_NILTHREAD)
     {
-        ITEST_CHECK_MSG(ping_echo_child(c1, 51), "delete_middle: ping slot1 failed");
-        ITEST_CHECK_MSG(ping_echo_child(c2, 52), "delete_middle: ping slot2 failed");
+        ITEST_CHECK_MSG(ping_echo_child(c1, 51),
+                        "delete_middle: ping slot1 failed");
+        ITEST_CHECK_MSG(ping_echo_child(c2, 52),
+                        "delete_middle: ping slot2 failed");
 
         /* Mid-list delete: slot1's id (own+0x40) sits between the suite
          * main and slot2 (own+0x80) in the sorted thread list. The old
          * thread_list_delete incremented the successor entries instead of
          * shifting them left, corrupting the list on every mid-list
          * delete. */
-        ITEST_CHECK_MSG(stop_echo_child(c1), "delete_middle: stop slot1 failed");
-        ITEST_CHECK_MSG(join_child_bounded(c1) == 0, "delete_middle: join slot1 failed");
-        ITEST_CHECK_MSG(itest_thread_delete(1), "delete_middle: delete slot1 failed");
+        ITEST_CHECK_MSG(stop_echo_child(c1),
+                        "delete_middle: stop slot1 failed");
+        ITEST_CHECK_MSG(join_child_bounded(c1) == 0,
+                        "delete_middle: join slot1 failed");
+        ITEST_CHECK_MSG(itest_thread_delete(1),
+                        "delete_middle: delete slot1 failed");
 
         /* Slot2 must still be reachable by its global id after the
          * mid-list delete ... */
         ITEST_CHECK_MSG(ping_echo_child(c2, 53),
                         "delete_middle: slot2 unreachable after delete");
-        ITEST_CHECK_MSG(child_recv_blocked(c2), "delete_middle: slot2 not recv-blocked");
+        ITEST_CHECK_MSG(child_recv_blocked(c2),
+                        "delete_middle: slot2 not recv-blocked");
 
         /* ... and a freshly spawned child (same id re-inserted mid-list)
          * must be pingable too. */
-        const L4_thread_id c1b = itest_thread_spawn(1, echo_child_fn, (void *)me);
-        ITEST_CHECK_MSG(c1b != L4_NILTHREAD, "delete_middle: re-spawn slot1 failed");
+        const L4_thread_id c1b =
+            itest_thread_spawn(1, echo_child_fn, (void *)me);
+        ITEST_CHECK_MSG(c1b != L4_NILTHREAD,
+                        "delete_middle: re-spawn slot1 failed");
         if (c1b != L4_NILTHREAD)
         {
             ITEST_CHECK_MSG(ping_echo_child(c1b, 54),
@@ -478,16 +508,20 @@ static void case_delete_middle(void)
             ITEST_CHECK_MSG(cleanup_echo_child(1, c1b),
                             "delete_middle: cleanup re-spawned failed");
         }
-        ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "delete_middle: cleanup slot2 failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(2, c2),
+                        "delete_middle: cleanup slot2 failed");
     }
     else
     {
         if (c1 != L4_NILTHREAD)
-            ITEST_CHECK_MSG(cleanup_echo_child(1, c1), "delete_middle: cleanup slot1 failed");
+            ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                            "delete_middle: cleanup slot1 failed");
         if (c2 != L4_NILTHREAD)
-            ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "delete_middle: cleanup slot2 failed");
+            ITEST_CHECK_MSG(cleanup_echo_child(2, c2),
+                            "delete_middle: cleanup slot2 failed");
     }
-    ITEST_CHECK_MSG(child_ipc_error == 0, "delete_middle: child protocol error");
+    ITEST_CHECK_MSG(child_ipc_error == 0,
+                    "delete_middle: child protocol error");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -568,7 +602,8 @@ static void case_sibling_unlink(void)
     /* Slot2 parked after its send completed; a raw delete retires it. */
     ITEST_CHECK_MSG(itest_thread_delete(2),
                     "sibling_unlink: delete slot2 failed");
-    ITEST_CHECK_MSG(child_ipc_error == 0, "sibling_unlink: child protocol error");
+    ITEST_CHECK_MSG(child_ipc_error == 0,
+                    "sibling_unlink: child protocol error");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -605,7 +640,8 @@ static void case_tcb_exhaustion(void)
         exhaustion_seen = no_memory;
         break;
     }
-    ITEST_CHECK_MSG(exhaustion_seen, "tcb_exhaustion: no exhaustion in 24 creates");
+    ITEST_CHECK_MSG(exhaustion_seen,
+                    "tcb_exhaustion: no exhaustion in 24 creates");
 
     /* Every created thread must be findable while it exists ... */
     for (unsigned i = 0; i < n_created; ++i)
@@ -615,12 +651,14 @@ static void case_tcb_exhaustion(void)
     /* ... the kernel must still be alive after the refused create (clock
      * advances; term IPC keeps working -- proven by this suite's own TEST
      * lines reaching the host runner) ... */
-    ITEST_CHECK_MSG(clock_advances(), "tcb_exhaustion: clock stuck after exhaustion");
+    ITEST_CHECK_MSG(clock_advances(),
+                    "tcb_exhaustion: clock stuck after exhaustion");
 
     /* ... and all created threads must be deletable and really gone
      * afterwards. */
     for (unsigned i = 0; i < n_created; ++i)
-        ITEST_CHECK_MSG(raw_delete(created[i]), "tcb_exhaustion: delete failed");
+        ITEST_CHECK_MSG(raw_delete(created[i]),
+                        "tcb_exhaustion: delete failed");
     for (unsigned i = 0; i < n_created; ++i)
         ITEST_CHECK_MSG(!raw_thread_findable(created[i]),
                         "tcb_exhaustion: deleted thread still findable");
@@ -643,8 +681,10 @@ static void case_create_delete_churn(void)
         ITEST_CHECK_MSG(c != L4_NILTHREAD, "churn: seq1 spawn failed");
         if (c == L4_NILTHREAD)
             break;
-        ITEST_CHECK_MSG(ping_echo_child(c, 61 + round), "churn: seq1 ping failed");
-        ITEST_CHECK_MSG(child_recv_blocked(c), "churn: seq1 child not recv-blocked");
+        ITEST_CHECK_MSG(ping_echo_child(c, 61 + round),
+                        "churn: seq1 ping failed");
+        ITEST_CHECK_MSG(child_recv_blocked(c),
+                        "churn: seq1 child not recv-blocked");
         ITEST_CHECK_MSG(cleanup_echo_child(1, c), "churn: seq1 cleanup failed");
     }
 
@@ -652,28 +692,39 @@ static void case_create_delete_churn(void)
      * first -- slot2 must survive and stay pingable, and L4_schedule must
      * keep reporting sensible states. */
     {
-        const L4_thread_id c1 = itest_thread_spawn(1, echo_child_fn, (void *)me);
-        const L4_thread_id c2 = itest_thread_spawn(2, echo_child_fn, (void *)me);
+        const L4_thread_id c1 =
+            itest_thread_spawn(1, echo_child_fn, (void *)me);
+        const L4_thread_id c2 =
+            itest_thread_spawn(2, echo_child_fn, (void *)me);
         ITEST_CHECK_MSG(c1 != L4_NILTHREAD, "churn: seq2 spawn slot1 failed");
         ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "churn: seq2 spawn slot2 failed");
         if (c1 != L4_NILTHREAD && c2 != L4_NILTHREAD)
         {
-            ITEST_CHECK_MSG(ping_echo_child(c1, 71), "churn: seq2 ping slot1 failed");
-            ITEST_CHECK_MSG(ping_echo_child(c2, 72), "churn: seq2 ping slot2 failed");
-            ITEST_CHECK_MSG(stop_echo_child(c1), "churn: seq2 stop slot1 failed");
-            ITEST_CHECK_MSG(join_child_bounded(c1) == 0, "churn: seq2 join slot1 failed");
-            ITEST_CHECK_MSG(itest_thread_delete(1), "churn: seq2 delete slot1 failed");
+            ITEST_CHECK_MSG(ping_echo_child(c1, 71),
+                            "churn: seq2 ping slot1 failed");
+            ITEST_CHECK_MSG(ping_echo_child(c2, 72),
+                            "churn: seq2 ping slot2 failed");
+            ITEST_CHECK_MSG(stop_echo_child(c1),
+                            "churn: seq2 stop slot1 failed");
+            ITEST_CHECK_MSG(join_child_bounded(c1) == 0,
+                            "churn: seq2 join slot1 failed");
+            ITEST_CHECK_MSG(itest_thread_delete(1),
+                            "churn: seq2 delete slot1 failed");
             ITEST_CHECK_MSG(ping_echo_child(c2, 73),
                             "churn: seq2 slot2 lost after delete");
-            ITEST_CHECK_MSG(child_recv_blocked(c2), "churn: seq2 slot2 bad tstate");
-            ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "churn: seq2 cleanup slot2 failed");
+            ITEST_CHECK_MSG(child_recv_blocked(c2),
+                            "churn: seq2 slot2 bad tstate");
+            ITEST_CHECK_MSG(cleanup_echo_child(2, c2),
+                            "churn: seq2 cleanup slot2 failed");
         }
         else
         {
             if (c1 != L4_NILTHREAD)
-                ITEST_CHECK_MSG(cleanup_echo_child(1, c1), "churn: seq2 cleanup slot1 failed");
+                ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                                "churn: seq2 cleanup slot1 failed");
             if (c2 != L4_NILTHREAD)
-                ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "churn: seq2 cleanup slot2 failed");
+                ITEST_CHECK_MSG(cleanup_echo_child(2, c2),
+                                "churn: seq2 cleanup slot2 failed");
         }
     }
 
@@ -681,26 +732,35 @@ static void case_create_delete_churn(void)
      * it is receive-blocked in its echo loop (no stop/join) -- slot1 must
      * survive and stay pingable. */
     {
-        const L4_thread_id c2 = itest_thread_spawn(2, echo_child_fn, (void *)me);
-        const L4_thread_id c1 = itest_thread_spawn(1, echo_child_fn, (void *)me);
+        const L4_thread_id c2 =
+            itest_thread_spawn(2, echo_child_fn, (void *)me);
+        const L4_thread_id c1 =
+            itest_thread_spawn(1, echo_child_fn, (void *)me);
         ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "churn: seq3 spawn slot2 failed");
         ITEST_CHECK_MSG(c1 != L4_NILTHREAD, "churn: seq3 spawn slot1 failed");
         if (c2 != L4_NILTHREAD && c1 != L4_NILTHREAD)
         {
-            ITEST_CHECK_MSG(ping_echo_child(c2, 81), "churn: seq3 ping slot2 failed");
-            ITEST_CHECK_MSG(ping_echo_child(c1, 82), "churn: seq3 ping slot1 failed");
-            ITEST_CHECK_MSG(itest_thread_delete(2), "churn: seq3 direct delete failed");
+            ITEST_CHECK_MSG(ping_echo_child(c2, 81),
+                            "churn: seq3 ping slot2 failed");
+            ITEST_CHECK_MSG(ping_echo_child(c1, 82),
+                            "churn: seq3 ping slot1 failed");
+            ITEST_CHECK_MSG(itest_thread_delete(2),
+                            "churn: seq3 direct delete failed");
             ITEST_CHECK_MSG(ping_echo_child(c1, 83),
                             "churn: seq3 slot1 lost after delete");
-            ITEST_CHECK_MSG(child_recv_blocked(c1), "churn: seq3 slot1 bad tstate");
-            ITEST_CHECK_MSG(cleanup_echo_child(1, c1), "churn: seq3 cleanup slot1 failed");
+            ITEST_CHECK_MSG(child_recv_blocked(c1),
+                            "churn: seq3 slot1 bad tstate");
+            ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                            "churn: seq3 cleanup slot1 failed");
         }
         else
         {
             if (c2 != L4_NILTHREAD)
-                ITEST_CHECK_MSG(cleanup_echo_child(2, c2), "churn: seq3 cleanup slot2 failed");
+                ITEST_CHECK_MSG(cleanup_echo_child(2, c2),
+                                "churn: seq3 cleanup slot2 failed");
             if (c1 != L4_NILTHREAD)
-                ITEST_CHECK_MSG(cleanup_echo_child(1, c1), "churn: seq3 cleanup slot1 failed");
+                ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                                "churn: seq3 cleanup slot1 failed");
         }
     }
 
@@ -712,13 +772,17 @@ static void case_create_delete_churn(void)
         if (c != L4_NILTHREAD)
         {
             ITEST_CHECK_MSG(ping_echo_child(c, 91), "churn: seq4 ping failed");
-            ITEST_CHECK_MSG(itest_thread_delete(1), "churn: seq4 direct delete failed");
-            const L4_thread_id c2 = itest_thread_spawn(1, echo_child_fn, (void *)me);
+            ITEST_CHECK_MSG(itest_thread_delete(1),
+                            "churn: seq4 direct delete failed");
+            const L4_thread_id c2 =
+                itest_thread_spawn(1, echo_child_fn, (void *)me);
             ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "churn: seq4 re-spawn failed");
             if (c2 != L4_NILTHREAD)
             {
-                ITEST_CHECK_MSG(ping_echo_child(c2, 92), "churn: seq4 re-ping failed");
-                ITEST_CHECK_MSG(cleanup_echo_child(1, c2), "churn: seq4 cleanup failed");
+                ITEST_CHECK_MSG(ping_echo_child(c2, 92),
+                                "churn: seq4 re-ping failed");
+                ITEST_CHECK_MSG(cleanup_echo_child(1, c2),
+                                "churn: seq4 cleanup failed");
             }
         }
     }
@@ -788,10 +852,13 @@ static void case_hardfault_kill(void)
                         "hardfault_kill: re-create after kill failed");
         ITEST_CHECK_MSG(itest_thread_delete(1),
                         "hardfault_kill: slot cleanup after kill failed");
-        ITEST_CHECK_MSG(clock_advances(), "hardfault_kill: clock stuck after kill");
+        ITEST_CHECK_MSG(clock_advances(),
+                        "hardfault_kill: clock stuck after kill");
         /* A new child can be spawned, pinged, joined and deleted. */
-        const L4_thread_id c2 = itest_thread_spawn(2, echo_child_fn, (void *)me);
-        ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "hardfault_kill: spawn after kill failed");
+        const L4_thread_id c2 =
+            itest_thread_spawn(2, echo_child_fn, (void *)me);
+        ITEST_CHECK_MSG(c2 != L4_NILTHREAD,
+                        "hardfault_kill: spawn after kill failed");
         if (c2 != L4_NILTHREAD)
         {
             ITEST_CHECK_MSG(ping_echo_child(c2, 77),
@@ -810,7 +877,8 @@ static void case_hardfault_kill(void)
                     "hardfault_kill: join of survived child failed");
     ITEST_CHECK_MSG(itest_thread_delete(1),
                     "hardfault_kill: delete of survived child failed");
-    itest_print_line("NOTE itest_kthread.hardfault_kill skip: no fault trigger in emulator");
+    itest_print_line(
+        "NOTE itest_kthread.hardfault_kill skip: no fault trigger in emulator");
 }
 
 /* ------------------------------------------------------------------------- */
