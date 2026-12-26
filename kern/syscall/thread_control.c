@@ -11,9 +11,20 @@
 bool fpage_contains_object(L4_fpage_t page, void *object_base,
                            size_t object_size)
 {
-    return L4_address(page) <= (unsigned)object_base &&
-           L4_address(page) + L4_size(page) >
-               (unsigned)object_base + object_size;
+    /* Overflow-safe containment check: the object must lie entirely
+     * inside the fpage. Written without ever forming page_base +
+     * page_size or obj_base + object_size, so a wraparound cannot make
+     * an out-of-range object pass. A nil fpage contains nothing. */
+    if (L4_is_nil_fpage(page))
+        return false;
+    const unsigned page_base = L4_address(page);
+    const unsigned page_size = L4_size(page);
+    const unsigned obj_base = (unsigned)object_base;
+    if (obj_base < page_base)
+        return false;
+    if (object_size > page_size)
+        return false;
+    return obj_base - page_base <= page_size - object_size;
 }
 
 static void syscall_thread_control_delete(unsigned *sp, struct tcb_t *dest_tcb)
@@ -41,7 +52,7 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     struct tcb_t *space_specifier_tcb =
         find_thread_by_global_id(space_specifier);
     struct tcb_t *scheduler_tcb = NULL;
-    if (!space_specifier_tcb)
+    if (!space_specifier_tcb || space_specifier_tcb->as == NULL)
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_invalid_space;
@@ -59,10 +70,17 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
         }
     }
 
-    // Make sure to check whether the UTCB location is valid in the potentially
-    // new address space, not in the current one
-    L4_fpage_t utcb_fpage = space_specifier_tcb->as->utcb_page;
-    if (!fpage_contains_object(utcb_fpage, utcb_location, L4_UTCB_SIZE))
+    /* utcb_location == (void *)-1 means "keep the current UTCB"; any
+     * other value must be a writable, word-aligned address inside the
+     * (possibly new) address space's UTCB area. Without an MMU these are
+     * the only checks that are sound: alignment (the kernel writes word
+     * fields through the pointer), non-NULL, and containment in the UTCB
+     * fpage. Anything beyond that (actual writability, aliasing) cannot
+     * be validated on this platform. */
+    if ((unsigned)utcb_location != (unsigned)-1 &&
+        (((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0 ||
+         !fpage_contains_object(space_specifier_tcb->as->utcb_page,
+                                utcb_location, L4_UTCB_SIZE)))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;
@@ -78,7 +96,14 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
 
     // All checks have passed, modify the tcb
     dest_tcb->global_id = dest;
-    dest_tcb->as = space_specifier_tcb->as;
+    if (dest_tcb->as != space_specifier_tcb->as)
+    {
+        /* Address-space change: move the reference. */
+        if (dest_tcb->as != NULL && --dest_tcb->as->ref_count == 0)
+            free_as(dest_tcb->as);
+        dest_tcb->as = space_specifier_tcb->as;
+        dest_tcb->as->ref_count++;
+    }
     if (scheduler_tcb)
         dest_tcb->scheduler = scheduler;
     if (!L4_same_threads(pager, L4_NILTHREAD))
@@ -102,7 +127,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         caller->utcb->error = L4_error_invalid_space;
         return;
     }
-    if (space_control_tcb != NULL && space_control_tcb->as == NULL)
+    if (space_control_tcb && space_control_tcb->as == NULL)
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_invalid_space;
@@ -119,12 +144,29 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
             return;
         }
     }
+    /* UTCB location validation. Without an MMU the sound checks are:
+     * non-NULL, word alignment (the kernel writes word fields through
+     * the pointer), and -- when the space specifier names an existing
+     * thread whose address space already has a UTCB area -- containment
+     * in that fpage. When dest == space_specifier (a new address space
+     * is being created) no UTCB area exists yet; containment is then
+     * validated by syscall_space_control() before it calls
+     * write_utcb(), so no kernel write through an unvalidated pointer
+     * can happen in between (the thread stays TS_INACTIVE until then and
+     * TS_INACTIVE threads are never IPC partners). */
+    if (utcb_location == NULL ||
+        ((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0)
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_utcb_area;
+        return;
+    }
     if (space_control_tcb &&
         !fpage_contains_object(space_control_tcb->as->utcb_page, utcb_location,
                                L4_UTCB_SIZE))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
-        caller->utcb->error = L4_error_kip_area;
+        caller->utcb->error = L4_error_utcb_area;
         return;
     }
 
@@ -144,6 +186,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     if (space_control_tcb)
     {
         tcb->as = space_control_tcb->as;
+        tcb->as->ref_count++;
         tcb->next_sibling = space_control_tcb->next_sibling;
         tcb->prev_sibling = space_control_tcb;
         if (tcb->next_sibling)
