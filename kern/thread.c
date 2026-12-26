@@ -270,8 +270,10 @@ void schedule_next_thread()
      * not in the ISR. The external-IRQ ISR itself performs no heap
      * mutations at all (see the concurrency note in
      * kern/include/kern/irq.h). This also keeps schedule_target from
-     * being changed under our feet. */
-    disable_interrupts();
+     * being changed under our feet. The nestable save/restore pair is
+     * used so this critical section composes safely with any other
+     * (plain cpsid/cpsie pairs do not nest). */
+    const unsigned primask = save_and_disable_interrupts();
     if (current_thread_idx != THREAD_IDX_INVALID &&
         tcb_store[current_thread_idx].state == TS_RUNNABLE)
         sched_enqueue(current_thread_idx);
@@ -292,7 +294,7 @@ void schedule_next_thread()
 
     // TODO: Actual quota management
     update_kalarm_event(&reschedule_event, get_current_time() + 10);
-    enable_interrupts();
+    restore_interrupts(primask);
     current_thread_idx = idx;
 }
 
