@@ -101,6 +101,7 @@
 #include <l4/thread.h>
 #include <l4/time.h>
 #include <stddef.h>
+#include <string.h>
 
 /* Message labels for the echo protocol between the suite main and its
  * children. Must not collide with the framework's completion label
@@ -882,6 +883,227 @@ static void case_hardfault_kill(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Case: spawn_frame_write -- copy_payload() wild write through stale ctx.sp */
+/* ------------------------------------------------------------------------- */
+
+/* Stack for the raw probe threads of case_spawn_frame_write. Static so
+ * the parent can fill it with a canary and inspect it directly (all
+ * threads of a test binary share one address space). */
+#define PROBE_STACK_SIZE 1024
+static unsigned char probe_stack[PROBE_STACK_SIZE] __attribute__((aligned(16)));
+
+/* UTCBs for the probe threads, carved out of this binary's 512-byte
+ * __utcb page at the same 160-byte-stride offsets the framework uses for
+ * its child slots (sizeof(L4_utcb_t) = 140 <= 160). This case uses no
+ * framework children, so both slot areas are free; cases run
+ * sequentially and every other case deletes its children. */
+extern L4_utcb_t __utcb;
+#define PROBE_UTCB_1 ((L4_utcb_t *)((unsigned char *)&__utcb + 160))
+#define PROBE_UTCB_2 ((L4_utcb_t *)((unsigned char *)&__utcb + 320))
+
+/* Probe thread numbers, far above any framework child number
+ * (main_no + 0x40 * slot with slot <= 2) so they cannot collide with a
+ * live thread of this or a concurrently running suite. */
+#define PROBE_T1_NO_OFFSET 0x200
+#define PROBE_T2_NO_OFFSET 0x240
+
+/* Set to the parent's global id before probe thread 1 is started. */
+static L4_thread_id probe_parent;
+
+static unsigned probe_get_got(void)
+{
+    unsigned got;
+    asm volatile("mov %0, r9" : "=r"(got));
+    return got;
+}
+
+static void probe_child_main(void);
+
+/* Entry trampoline for probe thread 1: pop {utcb, got} exactly like
+ * every in-tree entry point (crt0, bsh, pl011, itest_driver), then run
+ * probe_child_main. */
+__attribute__((naked)) static void probe_child_trampoline(void)
+{
+    asm volatile("pop {r0, r1}\n\t"
+                 "movs r9, r1\n\t"
+                 "bl %c[main]\n\t" ::[main] ""(probe_child_main));
+}
+
+/* IPC for the probe thread, using ITS OWN utcb explicitly. The generic
+ * L4_ipc()/L4_load_mr() wrappers go through L4_my_utcb(), which the
+ * framework overrides to resolve the UTCB from the stack pointer -- it
+ * only knows the framework's child stacks, so a thread running on
+ * probe_stack would accidentally use the MAIN thread's UTCB. The kernel
+ * itself always uses tcb->utcb, so hand-rolling the syscall with the
+ * probe thread's own utcb is correct. */
+static L4_msg_tag_t probe_ipc(L4_utcb_t *utcb, L4_thread_id to,
+                              L4_thread_id from_specifier, unsigned timeouts,
+                              L4_thread_id *from)
+{
+    register L4_thread_id r0 asm("r0") = to;
+    register L4_thread_id r1 asm("r1") = from_specifier;
+    register unsigned r2 asm("r2") = timeouts;
+    register L4_thread_id result asm("r0");
+    asm volatile("movs r7, %[SYS_IPC]\n\t"
+                 "svc #0\n\t"
+                 : "=l"(result)
+                 : [SYS_IPC] "i"(SYS_IPC), "0"(r0), "l"(r1), "l"(r2)
+                 : "r7", "memory");
+    *from = result;
+    L4_msg_tag_t tag;
+    tag.raw = utcb->mr[0];
+    return tag;
+}
+
+/* Probe thread 1 body: send one ping to the parent (proving the thread
+ * ran, and giving the kernel a chance to save its context with SP inside
+ * probe_stack), then park receive-blocked from the parent forever. */
+static void probe_child_main(void)
+{
+    L4_thread_id from;
+    PROBE_UTCB_1->mr[0] =
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_PING}.raw;
+    PROBE_UTCB_1->mr[1] = 0xBEEF01u;
+    probe_ipc(PROBE_UTCB_1, probe_parent, L4_NILTHREAD,
+              L4_timeouts(IPC_TIMEOUT, L4_zero_time), &from);
+    while (1)
+        probe_ipc(PROBE_UTCB_1, L4_NILTHREAD, probe_parent,
+                  L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* Create a raw probe thread in our own address space with us as pager
+ * and scheduler (=> TS_ACTIVE, never started until we send the pager
+ * start message). Returns the thread id or L4_NILTHREAD. */
+static L4_thread_id probe_create(unsigned no_offset, L4_utcb_t *utcb)
+{
+    const L4_thread_id me = L4_my_global_id();
+    const L4_thread_id id = L4_global_id(L4_thread_no(me) + no_offset, 1);
+    /* The id must not exist yet: with an existing dest the call would
+     * take the modify path and silently reconfigure a live thread. */
+    unsigned old_ctrl;
+    if (L4_schedule(id, (unsigned)-1, (unsigned)-1, (unsigned)-1, (unsigned)-1,
+                    &old_ctrl) != L4_tstate_error)
+        return L4_NILTHREAD;
+    if (L4_thread_control(id, me, me, me, utcb) != 1)
+        return L4_NILTHREAD;
+    return id;
+}
+
+static bool probe_delete(L4_thread_id id)
+{
+    return L4_thread_control(id, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
+                             (void *)-1) == 1;
+}
+
+static void case_spawn_frame_write(void)
+{
+    const L4_thread_id me = L4_my_global_id();
+    probe_parent = me;
+    L4_thread_id from;
+
+    /* --- Phase 1: run a probe thread on probe_stack, then delete it.
+     * Its TCB slot is freed while ctx.sp still points at the thread's
+     * saved exception frame inside probe_stack. --- */
+    memset(PROBE_UTCB_1, 0, sizeof(L4_utcb_t));
+    const L4_thread_id t1 = probe_create(PROBE_T1_NO_OFFSET, PROBE_UTCB_1);
+    ITEST_CHECK_MSG(t1 != L4_NILTHREAD, "spawn_frame_write: create t1 failed");
+    if (t1 == L4_NILTHREAD)
+        return;
+    /* Second thread_control call takes the modify path and makes the
+     * kernel write the UTCB (global_id, pager, ...) -- same pattern as
+     * itest_thread_spawn(). */
+    ITEST_CHECK_MSG(L4_thread_control(t1, me, me, me, PROBE_UTCB_1) == 1,
+                    "spawn_frame_write: modify t1 failed");
+    /* Pager start protocol, same layout as itest_thread_spawn(): the
+     * thread starts with SP = mr[2]; the kernel places the exception
+     * frame below mr[2]; the trampoline pops {utcb, got} from
+     * [mr[2], mr[2] + 8). */
+    unsigned *const top = (unsigned *)(probe_stack + PROBE_STACK_SIZE);
+    unsigned *const start_sp = top - 4;
+    start_sp[0] = (unsigned)PROBE_UTCB_1;
+    start_sp[1] = probe_get_got();
+    L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
+    L4_load_mr(1, (unsigned)&probe_child_trampoline);
+    L4_load_mr(2, (unsigned)start_sp);
+    L4_msg_tag_t tag = L4_ipc(t1, L4_NILTHREAD,
+                              L4_timeouts(L4_zero_time, L4_zero_time), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "spawn_frame_write: start message t1 failed");
+    /* Receive the child's ping (bounded): proves the thread ran and
+     * blocked inside probe_stack, so its saved ctx.sp points there. */
+    tag =
+        L4_ipc(L4_NILTHREAD, t1, L4_timeouts(L4_zero_time, IPC_TIMEOUT), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag) && tag.label == LABEL_PING,
+                    "spawn_frame_write: t1 ping not received");
+    ITEST_CHECK_MSG(probe_delete(t1), "spawn_frame_write: delete t1 failed");
+
+    /* Fill probe_stack with a canary. On a kernel without the
+     * copy_payload() frame-write guard (kern/syscall/ipc.c), the next
+     * steps write the sender id through the recycled TCB slot's stale
+     * ctx.sp -- which still points into this canary. (On a fresh,
+     * never-used TCB slot ctx.sp is 0 and the write hits the boot ROM
+     * area, which the rp2040js emulator silently ignores -- which is
+     * why this case forces TCB slot reuse.) */
+    for (unsigned i = 0; i < PROBE_STACK_SIZE / sizeof(unsigned); ++i)
+        ((unsigned *)probe_stack)[i] = 0xC0FFEE00u + i;
+
+    /* --- Phase 2: create probe thread 2 WITHOUT starting it. It
+     * recycles probe thread 1's TCB slot (it is the lowest free slot:
+     * everything below is occupied by longer-lived threads and nothing
+     * allocates in between), so on an unfixed kernel its ctx.sp is
+     * probe thread 1's stale stack pointer. It stays TS_ACTIVE. --- */
+    memset(PROBE_UTCB_2, 0, sizeof(L4_utcb_t));
+    const L4_thread_id t2 = probe_create(PROBE_T2_NO_OFFSET, PROBE_UTCB_2);
+    ITEST_CHECK_MSG(t2 != L4_NILTHREAD, "spawn_frame_write: create t2 failed");
+    if (t2 == L4_NILTHREAD)
+        return;
+
+    /* Send t2 a message that is NOT a pager start message (label != 0).
+     * As t2's pager and inside its address space, the kernel takes the
+     * pager-message path in ipc_send(); the start-tag check fails and
+     * it falls through to copy_payload() with a TS_ACTIVE,
+     * never-started receiver -- the exact path root's map-item message
+     * hits on every spawn (usr/root/exec.c sends it before the start
+     * message). On an unfixed kernel copy_payload() writes the sender
+     * id through the receiver's uninitialized/stale ctx.sp. */
+    L4_set_msg_tag((L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = 0xE5u});
+    L4_load_mr(1, 0xCAFE02u);
+    tag = L4_ipc(t2, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
+                 &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "spawn_frame_write: probe message to t2 failed");
+
+    /* The payload must still be delivered to the never-started thread's
+     * UTCB -- only the exception-frame write is guarded, payload
+     * delivery is not. Readable directly: same address space. */
+    ITEST_CHECK_MSG(PROBE_UTCB_2->mr[1] == 0xCAFE02u,
+                    "spawn_frame_write: payload not delivered to t2 UTCB");
+    {
+        L4_msg_tag_t delivered;
+        delivered.raw = PROBE_UTCB_2->mr[0];
+        ITEST_CHECK_MSG(delivered.label == 0xE5u && delivered.u == 1,
+                        "spawn_frame_write: wrong tag delivered to t2 UTCB");
+    }
+
+    /* The canary must be intact: no wild write through the recycled
+     * TCB's stale ctx.sp happened. */
+    bool canary_ok = true;
+    for (unsigned i = 0; i < PROBE_STACK_SIZE / sizeof(unsigned); ++i)
+    {
+        if (((unsigned *)probe_stack)[i] != 0xC0FFEE00u + i)
+        {
+            canary_ok = false;
+            break;
+        }
+    }
+    ITEST_CHECK_MSG(canary_ok,
+                    "spawn_frame_write: wild write through stale ctx.sp "
+                    "clobbered probe_stack");
+
+    ITEST_CHECK_MSG(probe_delete(t2), "spawn_frame_write: delete t2 failed");
+}
+
+/* ------------------------------------------------------------------------- */
 /* Suite entry point                                                         */
 /* ------------------------------------------------------------------------- */
 
@@ -900,6 +1122,7 @@ void itest_suite_main(void)
         {"tcb_exhaustion", case_tcb_exhaustion},
         {"create_delete_churn", case_create_delete_churn},
         {"hardfault_kill", case_hardfault_kill},
+        {"spawn_frame_write", case_spawn_frame_write},
     };
     itest_run("itest_kthread", cases, sizeof(cases) / sizeof(cases[0]));
 }
