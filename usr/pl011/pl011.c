@@ -570,9 +570,15 @@ int main()
      * the PL011 (uart_init). */
     if (L4_irq_attach(PL011_UART0_IRQ) != L4_IRQ_OK)
     {
-        /* Without the IRQ registration the driver could not idle
-         * correctly; nothing sensible to fall back to (no polling
-         * allowed), so park. */
+        /* Fatal: without the IRQ registration the driver cannot idle
+         * correctly and there is no polling fallback. Make the failure
+         * visible on the console before parking: this driver owns
+         * UART0 and the term service is dead on this path anyway.
+         * (Kernel dbg_log is kernel-only and semihosting-based --
+         * dropped entirely in emulator builds -- so it is not usable
+         * from userspace here.) */
+        static const char msg[] = "pl011: IRQ attach failed, driver halted\n";
+        uart_write_nonblocking(msg, sizeof(msg) - 1);
         while (1)
             L4_yield();
     }

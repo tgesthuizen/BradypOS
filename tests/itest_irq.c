@@ -302,6 +302,165 @@ static void case_no_delivery_to_wrong_thread(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Case: IRQ storm stress (scheduler-heap integrity under IRQ load)    */
+/* ------------------------------------------------------------------ */
+
+/* Rounds of {feed burst + IPC ping-pong + periodic thread churn}. Each
+ * round issues STORM_FEEDS_PER_ROUND UART0 RX feeds (each one raises
+ * IRQ 20 while pl011 has the line armed) plus a request/response IPC
+ * roundtrip with the echo child; every STORM_CHURN_EVERY rounds a
+ * slot-2 thread is spawned, joined and deleted. This hammers exactly
+ * the interleavings the ISR/PendSV concurrency fix is about: external
+ * IRQs preempting PendSV context and kernel-thread IPC processing
+ * while the scheduler heap is being mutated.
+ *
+ * The feeds use varied DELAYS (in executed instructions, counted from
+ * when the runner parses the magic line) so that they land at
+ * arbitrary points of the following IPC activity -- including inside
+ * SVC, PendSV and kernel-thread context, where an ISR-side scheduler
+ * heap mutation would interleave with a half-finished heap op of the
+ * suspended context. Immediate feeds always fire during pl011's TX
+ * write (thread mode) and cannot reach those windows. */
+#define STORM_ROUNDS 160
+#define STORM_FEEDS_PER_ROUND 6
+#define STORM_CHURN_EVERY 4
+
+#define LABEL_PING 0x9A1u
+#define LABEL_PONG 0x9A2u
+
+static void storm_echo_child_fn(void *arg)
+{
+    const L4_thread_id parent = (L4_thread_id)arg;
+    for (int i = 0; i < STORM_ROUNDS; ++i)
+    {
+        L4_thread_id from;
+        const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, parent,
+                                        L4_timeouts(L4_never, L4_never), &from);
+        if (L4_ipc_failed(tag) || tag.label != LABEL_PING)
+            itest_thread_exit(1);
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_PONG});
+        L4_ipc(parent, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
+    }
+    itest_thread_exit(0);
+}
+
+static void storm_churn_child_fn(void *arg)
+{
+    (void)arg;
+    itest_thread_exit(0);
+}
+
+/* Formats "ITEST-FEED 53 <delay>" into buf (delay decimal). */
+static void storm_feed_line(char *buf, unsigned delay)
+{
+    const char prefix[] = "ITEST-FEED 53 ";
+    unsigned pos = 0;
+    for (unsigned i = 0; i < sizeof(prefix) - 1; ++i)
+        buf[pos++] = prefix[i];
+    char digits[10];
+    unsigned n = 0;
+    if (delay == 0)
+        digits[n++] = '0';
+    while (delay != 0)
+    {
+        digits[n++] = (char)('0' + delay % 10);
+        delay /= 10;
+    }
+    while (n != 0)
+        buf[pos++] = digits[--n];
+    buf[pos] = '\0';
+}
+
+static void case_irq_storm_stress(void)
+{
+    /* Start from a known RX-ring state (earlier cases may have left
+     * bytes behind). */
+    unsigned char drain[16];
+    while (itest_term_read(drain, sizeof drain) > 0)
+        ;
+
+    const L4_thread_id echo =
+        itest_thread_spawn(1, storm_echo_child_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(echo != L4_NILTHREAD,
+                    "irq_storm_stress: echo spawn failed");
+    if (echo == L4_NILTHREAD)
+        return;
+
+    int ipc_failures = 0;
+    int churn_failures = 0;
+    for (int round = 0; round < STORM_ROUNDS; ++round)
+    {
+        /* IRQ feed storm burst: each line makes the host runner feed
+         * one byte into UART0 RX, raising IRQ 20 (while pl011 has the
+         * line armed). The varied delays spread the feeds across the
+         * following IPC activity so some land inside SVC/PendSV/
+         * kernel-thread context. */
+        for (int f = 0; f < STORM_FEEDS_PER_ROUND; ++f)
+        {
+            char line[24];
+            const unsigned delay =
+                100 + (unsigned)(round * 977 + f * 6151) % 30000;
+            storm_feed_line(line, delay);
+            itest_print_line(line);
+        }
+
+        /* Heavy IPC: request/response roundtrip with the echo child. */
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_PING});
+        L4_thread_id from;
+        const L4_msg_tag_t tag =
+            L4_ipc(echo, echo, L4_timeouts(L4_never, L4_never), &from);
+        if (L4_ipc_failed(tag) || tag.label != LABEL_PONG)
+            ++ipc_failures;
+
+        /* Thread churn: spawn, join, delete a slot-2 thread. */
+        if (round % STORM_CHURN_EVERY == 0)
+        {
+            const L4_thread_id churn =
+                itest_thread_spawn(2, storm_churn_child_fn, NULL);
+            if (churn == L4_NILTHREAD || itest_thread_join(2) != 0 ||
+                !itest_thread_delete(2))
+                ++churn_failures;
+        }
+    }
+
+    const int echo_code = itest_thread_join(1);
+    ITEST_CHECK_MSG(echo_code == 0, "irq_storm_stress: echo child failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "irq_storm_stress: echo delete failed");
+    ITEST_CHECK_MSG(ipc_failures == 0,
+                    "irq_storm_stress: IPC failures during storm");
+    ITEST_CHECK_MSG(churn_failures == 0,
+                    "irq_storm_stress: thread churn failures during storm");
+
+    /* Scheduler-heap integrity sanity after the storm: thread
+     * spawn/join/delete, IPC and the clock must all still work. (The
+     * suites that run after this one in the distribution are the
+     * broader check -- heap corruption would wedge or mis-schedule
+     * them.) */
+    const L4_thread_id probe =
+        itest_thread_spawn(2, storm_churn_child_fn, NULL);
+    ITEST_CHECK_MSG(probe != L4_NILTHREAD,
+                    "irq_storm_stress: post-storm spawn failed");
+    if (probe != L4_NILTHREAD)
+    {
+        ITEST_CHECK_MSG(itest_thread_join(2) == 0,
+                        "irq_storm_stress: post-storm join failed");
+        ITEST_CHECK_MSG(itest_thread_delete(2),
+                        "irq_storm_stress: post-storm delete failed");
+    }
+    const unsigned long t0 = itest_clock();
+    L4_yield();
+    ITEST_CHECK_MSG(itest_clock() > t0,
+                    "irq_storm_stress: clock stuck after storm");
+
+    /* Leave the RX ring empty for any later TERM_READ consumers. */
+    while (itest_term_read(drain, sizeof drain) > 0)
+        ;
+}
+
+/* ------------------------------------------------------------------ */
 /* Suite entry point                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -313,6 +472,7 @@ void itest_suite_main(void)
         {"deliver_to_handler", case_deliver_to_handler},
         {"deliver_while_blocked", case_deliver_while_blocked},
         {"no_delivery_to_wrong_thread", case_no_delivery_to_wrong_thread},
+        {"irq_storm_stress", case_irq_storm_stress},
     };
     itest_run("itest_irq", cases, sizeof(cases) / sizeof(cases[0]));
 }
