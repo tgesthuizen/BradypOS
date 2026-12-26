@@ -20,21 +20,57 @@ static struct tcb_t tcb_store[THREAD_MAX_COUNT];
 static unsigned tcb_store_allocated;
 static unsigned thread_count;
 static unsigned char thread_list[THREAD_MAX_COUNT];
-static inline bool compare_thread_by_prio(unsigned char lhs, unsigned char rhs)
+/* Monotonic counter stamping every scheduler-heap enqueue; breaks
+ * priority ties in FIFO order (see compare_thread_schedule_order). */
+static unsigned sched_seq_counter;
+/* Ordering for the scheduler heap: lower priority values compare higher
+ * (the kernel thread at 0 preempts users at 42, which preempt idle at
+ * 0xff). Priority ties are broken by enqueue sequence: the thread that
+ * has waited longest (oldest seq) compares higher.
+ *
+ * The tie-break is what makes scheduling fair among equal-priority
+ * threads. With a plain priority comparison, equal elements never swap
+ * during swim/sink, while insert appends at the array end and pop
+ * promotes the last element to the front: the two most recently active
+ * equal-priority threads then rotate between the front and the end of
+ * the array forever, and every further runnable thread buried at an
+ * internal node starves indefinitely -- a spinning program could wedge
+ * the whole system. The sequence number turns the ordering into a total
+ * order, so the heap behaves as a proper priority queue with FIFO
+ * round-robin inside each priority class: a re-enqueued (just-run)
+ * thread receives the newest sequence number and drops to the back of
+ * its class. The counter wraps after 2^32 enqueues (years of continuous
+ * context switching); a wrap only disturbs the tie order once. */
+static inline bool compare_thread_schedule_order(unsigned char lhs,
+                                                 unsigned char rhs)
 {
-    return tcb_store[lhs].priority < tcb_store[rhs].priority;
+    const struct tcb_t *const l = &tcb_store[lhs];
+    const struct tcb_t *const r = &tcb_store[rhs];
+    if (l->priority != r->priority)
+        return l->priority < r->priority;
+    return l->sched_seq < r->sched_seq;
 }
 static struct kalarm_event reschedule_event;
 
 #define HEAP_VALUE_TYPE unsigned char
 #define HEAP_SIZE THREAD_MAX_COUNT
-#define HEAP_COMPARE(l, r) compare_thread_by_prio((l), (r))
+#define HEAP_COMPARE(l, r) compare_thread_schedule_order((l), (r))
 #define HEAP_PREFIX thread_schedule
 #include <heap.inc>
 #undef HEAP_PREFIX
 #undef HEAP_COMPARE
 #undef HEAP_SIZE
 #undef HEAP_VALUE_TYPE
+
+/* Enqueue a thread into the scheduler heap, stamping it with the current
+ * schedule sequence number so that equal-priority threads are served in
+ * FIFO order of their enqueue time. */
+static void sched_enqueue(unsigned idx)
+{
+    tcb_store[idx].sched_seq = sched_seq_counter++;
+    thread_schedule_insert(idx);
+}
+
 static unsigned current_thread_idx;
 
 enum icsr_bits_t
@@ -55,6 +91,7 @@ void init_thread_system()
     tcb_store_allocated = 0;
     thread_count = 0;
     current_thread_idx = THREAD_IDX_INVALID;
+    sched_seq_counter = 0;
     reschedule_event.type = KALARM_RESCHEDULE;
     reschedule_event.when = 0;
 }
@@ -167,6 +204,7 @@ struct tcb_t *create_thread(L4_thread_id global_id)
     tcb->scheduler = L4_NILTHREAD;
     tcb->as = NULL;
     tcb->priority = 42; // TODO
+    tcb->sched_seq = 0;
     tcb->state = TS_INACTIVE;
     tcb->utcb = NULL;
     thread_list_insert(tcb - tcb_store, global_id);
@@ -215,7 +253,7 @@ void schedule_next_thread()
 {
     if (current_thread_idx != THREAD_IDX_INVALID &&
         tcb_store[current_thread_idx].state == TS_RUNNABLE)
-        thread_schedule_insert(current_thread_idx);
+        sched_enqueue(current_thread_idx);
 
     // Disable interrupts so that systick cannot read the kalarm heap with a
     // race condition. Also make sure that schedule_target is not changed under
@@ -246,7 +284,7 @@ void set_thread_state(struct tcb_t *thread, enum thread_state_t state)
     const unsigned idx = thread - tcb_store;
     if (state == TS_RUNNABLE && thread->state != TS_RUNNABLE)
     {
-        thread_schedule_insert(idx);
+        sched_enqueue(idx);
         /* Leaving a blocked or paused state: drop a still-registered kalarm
          * event (IPC timeout or unpause). An IPC that completes before its
          * timeout would otherwise leave the event behind, and registering
