@@ -1,4 +1,5 @@
 #include <kern/memory.h>
+#include <kern/platform.h>
 #include <kern/syscall.h>
 #include <kern/thread.h>
 #include <l4/errors.h>
@@ -64,7 +65,12 @@ void syscall_space_control()
         !L4_is_nil_thread(target_thread->pager))
     {
         write_utcb(target_thread);
+        /* Thread-mode heap mutation (kernel-thread context): wrap like
+         * the sites in kern/syscall/ipc.c do_ipc_receive_phase() -- see
+         * the concurrency note there and in kern/include/kern/irq.h. */
+        const unsigned primask = save_and_disable_interrupts();
         set_thread_state(target_thread, TS_ACTIVE);
+        restore_interrupts(primask);
     }
 
     sp[THREAD_CTX_STACK_R0] = 1;

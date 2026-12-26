@@ -51,15 +51,33 @@ struct tcb_t;
  *   anything but are fatal anyway.)
  * - SysTick-ISR heap mutations (unpause_thread, do_ipc_timeout) are
  *   PRIMASK-wrapped.
+ * - Kernel-thread (thread-mode) heap mutations -- every syscall
+ *   handler that softirq_svc() dispatches to (ipc, space_control,
+ *   thread_control, schedule, processor_control), unblock_caller(),
+ *   softirq_execute()'s tail and irq_deliver() -- run in thread mode,
+ *   where PendSV (priority 3, pended every 10 ticks by the reschedule
+ *   kalarm event) and SysTick/external IRQs (priority 2) can preempt
+ *   at ANY instruction. Each such mutation site is wrapped in a
+ *   PRIMASK save/disable/restore critical section (helpers in
+ *   kern/platform.h), which makes the read-modify-write atomic against
+ *   preemption. The preemptor's own PRIMASK would NOT make a
+ *   suspended context's half-finished op atomic -- which is why the
+ *   window is closed on the thread-mode side, at the mutation sites
+ *   themselves (first documented at do_ipc_receive_phase() in
+ *   kern/syscall/ipc.c). The save/restore pair nests safely, unlike
+ *   plain cpsid i / cpsie i pairs (an inner cpsie i would re-enable
+ *   interrupts inside an outer critical section).
  * - The softirq-pending bit RMW is atomic in practice: its writers
  *   are SVC context and the external-IRQ ISR, which cannot preempt
  *   each other, and softirq_execute() clears bits under PRIMASK.
  *
- * Known remaining gap (tracked as a separate audit finding, not fixed
- * here): unprotected heap mutations on the kernel thread in thread
- * mode (e.g. do_ipc's done-case set_thread_state in kern/syscall/
- * ipc.c) can be suspended mid-op by SysTick/PendSV preemption; the
- * preemptor's own PRIMASK does not make the suspended op atomic.
+ * Contexts that deliberately remain unwrapped: boot (interrupts are
+ * disabled until start_scheduling()), SVC entry (__isr_svcall: safe
+ * by priority, see above), the HardFault handler's delete_thread()
+ * (HardFault is synchronous to the faulting context, so it only ever
+ * suspends the faulting thread itself -- userspace code, never a
+ * half-finished kernel heap op -- and a fault in kernel context
+ * panics instead), and the external-IRQ ISR (no heap mutations).
  */
 struct irq_state_t
 {

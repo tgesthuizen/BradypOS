@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/memory.h>
+#include <kern/platform.h>
 #include <kern/syscall.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
@@ -33,7 +34,20 @@ static void syscall_thread_control_delete(unsigned *sp, struct tcb_t *dest_tcb)
     {
         panic("The root thread exited!\n");
     }
+    /* Thread-mode heap mutation (kernel-thread context): delete_thread()
+     * unlinks kalarm events, the scheduler heap, the thread list and the
+     * sibling list -- a multi-op sequence that must be atomic as a unit
+     * against PendSV/SysTick preemption. Wrapped like the sites in
+     * kern/syscall/ipc.c do_ipc_receive_phase(); see the concurrency
+     * note there and in kern/include/kern/irq.h. (The other
+     * delete_thread() caller, the HardFault handler in kern/memory.c,
+     * needs no wrap: HardFault is synchronous to the faulting context,
+     * so it only ever suspends the faulting thread itself -- userspace
+     * code, never a half-finished kernel heap op -- and a fault inside
+     * kernel context panics instead of deleting.) */
+    const unsigned primask = save_and_disable_interrupts();
     delete_thread(dest_tcb);
+    restore_interrupts(primask);
     sp[THREAD_CTX_STACK_R0] = 1;
     // Only unblock caller if they haven't deleted themself right now
     if (dest_tcb != caller)
@@ -170,9 +184,19 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         return;
     }
 
+    /* Thread-mode heap mutation (kernel-thread context): create_thread()
+     * inserts into the thread list, which the SysTick ISR reads
+     * (find_thread_by_global_id() in the kalarm event handlers), so the
+     * insert must be atomic against preemption. The whole
+     * create+initialize sequence is wrapped as one unit so that no
+     * context ever observes a half-initialized thread. Wrapped like the
+     * sites in kern/syscall/ipc.c do_ipc_receive_phase(); see the
+     * concurrency note there and in kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     struct tcb_t *tcb = create_thread(dest);
     if (tcb == NULL)
     {
+        restore_interrupts(primask);
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_no_memory;
         return;
@@ -195,6 +219,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     }
     tcb->pager = pager;
     tcb->scheduler = scheduler;
+    restore_interrupts(primask);
 
     sp[THREAD_CTX_STACK_R0] = 1;
 }
