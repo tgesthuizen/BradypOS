@@ -36,6 +36,8 @@ components:
     - itest_pctrl
     - itest_presvd
     - itest_libc
+    - itest_kthread
+    - itest_kipc
 init:
   - pl011
   - itest_driver
@@ -50,3 +52,5 @@ suites:
   - itest_pctrl
   - itest_presvd
   - itest_libc
+  - itest_kthread
+  - itest_kipc

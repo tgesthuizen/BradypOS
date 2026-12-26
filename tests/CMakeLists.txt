@@ -87,7 +87,9 @@ set(ITEST_BINARIES
   itest_pgrant
   itest_pctrl
   itest_presvd
-  itest_pcomp)
+  itest_pcomp
+  itest_kthread
+  itest_kipc)
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()

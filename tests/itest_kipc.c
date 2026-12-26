@@ -1,0 +1,850 @@
+/*
+ * Integration test for the kernel's kalarm event list and kevent
+ * lifecycle (kern/kalarm.c, kern/thread.c, kern/syscall/ipc.c).
+ *
+ * Regression tests for the kernel bugfixes on this branch:
+ *
+ * 1. kalarm list corruption (kern/kalarm.c, fixed in 43af74bb6): the old
+ *    register_kalarm_event treated the insertion-point successor as the
+ *    predecessor (dropping the list tail from forward traversal and
+ *    creating backward cycles), and update_kalarm_event computed the
+ *    insertion point before unlinking. The reschedule event is
+ *    re-registered via update_kalarm_event on EVERY context switch, so
+ *    the list practically always has >= 1 event and new events insert
+ *    mid-list; on the old kernel such inserts orphan pending events and
+ *    threads never wake. Cases: timeout_wakeup, multi_event_calendar,
+ *    timeout_early_wakeup_pause.
+ *
+ * 2. kevent lifecycle (kern/thread.c set_thread_state/delete_thread,
+ *    kern/syscall/ipc.c set_thread_timeout, fixed in b33e39264): a
+ *    thread's kevent is shared between pause (KALARM_UNPAUSE) and IPC
+ *    timeouts (KALARM_TIMEOUT); the old code never unregistered it when
+ *    a blocked thread was woken before its timeout fired, so
+ *    re-registering the same event corrupted the kalarm list, and
+ *    pause_thread kasserts kevent.prev/next == NULL on the stale event
+ *    (kernel panic in debug builds). Cases:
+ *    timeout_early_wakeup_reblock, timeout_early_wakeup_pause,
+ *    pause_after_early_timeout.
+ *
+ * 3. find_ipc_partner_local double-advance (kern/syscall/ipc.c, fixed in
+ *    9caa4136f): NOT covered by this suite -- see the local-id finding
+ *    below. The local_id_ipc case substitutes a find_ipc_partner_anylocal
+ *    test with three siblings.
+ *
+ * Local-id finding (research result, why no case addresses children by
+ * local id): tcb->local_id is set to the UTCB location at create
+ * (kern/syscall/thread_control.c: local_id = utcb_location). The
+ * framework passes &__utcb + 160 * slot as utcb_location
+ * (tests/framework/itest.c, ITEST_UTCB_STRIDE = 160) and __utcb is
+ * 512-byte aligned (tests/framework/data.s, .align 9), so the children's
+ * genuine local ids are &__utcb+160 and &__utcb+320, whose low 7 bits are
+ * 0x20/0x40. L4_is_local_id() (include/l4/thread.h) requires low 7 bits
+ * == 0, so a child's genuine local id never dispatches to
+ * find_ipc_partner_local -- find_ipc_partner falls through to the global
+ * id lookup and reports nonexistent_partner, on any kernel. Moreover
+ * L4_local_id_of() is declared in include/l4/thread.h but defined nowhere
+ * in lib/l4, so there is no public API to derive a local id from a global
+ * id; L4_my_local_id() only yields the caller's own id. The one genuine
+ * local id that IS constructible from userspace (the main thread's own,
+ * via L4_my_local_id()) belongs to the thread at sibling index 0
+ * (as->first_thread, kern/memory.c create_as), which the old
+ * double-advance loop examined first -- so it cannot regression-test the
+ * double-advance fix either. Per the suite instructions no masked/fake id
+ * is forced; local_id_ipc therefore exercises find_ipc_partner_anylocal
+ * (L4_ANYLOCALTHREAD) with main + 2 children and the
+ * find_ipc_partner_local happy path via the genuine local id the kernel
+ * hands to a receiver (in the same address space the `from` out parameter
+ * is the sender's UTCB address, and children reply to it).
+ *
+ * Finite timeout encoding (include/l4/time.h): L4_time_t is
+ * { m:10, e:5, point:1 }; the kernel converts a relative timeout to
+ * systick ticks as (m << e) / 10 (kern/syscall/ipc.c set_thread_timeout;
+ * one systick tick = 10 ms, kern/systick.c). L4_never (raw 0) registers
+ * no event, and L4_is_time_equal() (lib/l4/schedule.c) treats any m == 0
+ * value as equal to L4_never, so every finite timeout here uses m > 0 and
+ * point == 0 (the kernel panics on timepoints). Encodings used (m << e is
+ * always an exact multiple of 10):
+ *   50 ticks:  m = 500,  e = 0   (raw 500)
+ *   100 ticks: m = 1000, e = 0   (raw 1000)
+ *   200 ticks: m = 1000, e = 1   (raw 2024)
+ *   300 ticks: m = 750,  e = 2   (raw 2798)
+ *
+ * Timeout error reporting (kern/syscall/ipc.c do_ipc_timeout): the woken
+ * thread's mr[0] gets the L4_ipc_flag_error_indicator flag and
+ * utcb->error = { err = L4_ipc_error_timeout, p = (state ==
+ * TS_RECV_BLOCKED) }, i.e. L4_error_code() == p | (err << 1); for a
+ * receive-phase timeout p == 1.
+ *
+ * Bounding: every main-thread IPC wait runs with a finite recv timeout
+ * and is additionally backstopped by a rescuer child that busy-polls
+ * itest_clock() (it never blocks, so a broken kalarm list cannot wedge
+ * it) and sends a LABEL_RESCUE message when a wait's deadline plus
+ * RESCUE_SLACK ticks passes without main waking. A rescue turns a
+ * dropped-event regression into a case FAIL instead of an infinite hang.
+ * All flag waits use bounded clock-polling loops. Waits that verify a
+ * child's own kalarm event (unpause/timeout) are verified by main via
+ * bounded clock polling of shared flags, never by unbounded joins.
+ */
+
+#include "itest.h"
+
+#include <l4/ipc.h>
+#include <l4/schedule.h>
+#include <stddef.h>
+
+/* Message labels used between main and its children. Must not collide
+ * with ITEST_LABEL_THREAD_DONE (0xD0E, tests/framework/itest.c). */
+#define LABEL_RESCUE 0x5C1u
+#define LABEL_EARLY 0xEA1u
+#define LABEL_REQ 0x2A1u
+#define LABEL_REP 0x2A2u
+#define LABEL_LOCALID 0x1D1u
+
+/* Finite relative timeouts, see the header comment for the encoding. */
+#define TIMEOUT_50T ((L4_time_t){.m = 500, .e = 0, .point = 0})
+#define TIMEOUT_100T ((L4_time_t){.m = 1000, .e = 0, .point = 0})
+#define TIMEOUT_200T ((L4_time_t){.m = 1000, .e = 1, .point = 0})
+#define TIMEOUT_300T ((L4_time_t){.m = 750, .e = 2, .point = 0})
+
+/* Systick ticks represented by the encodings above ((m << e) / 10). */
+#define TICKS_50 50u
+#define TICKS_100 100u
+#define TICKS_200 200u
+#define TICKS_300 300u
+
+/* Accepted wake latency after a timeout deadline, and the extra margin
+ * the rescuer backstop waits before intervening. RESCUE_SLACK must be
+ * larger than WAKE_SLACK so a valid-but-late wake still beats the
+ * rescue. */
+#define WAKE_SLACK 100u
+#define RESCUE_SLACK 200u
+
+/* Ticks between arming an early-sender cycle and its message. */
+#define EARLY_DELTA 20u
+
+/* Bounds for flag-polling loops, in ticks. */
+#define POLL_BOUND 300u
+#define GO_BOUND 3000u
+
+/* ------------------------------------------------------------------------- */
+/* Rescuer backstop (slot 2)                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* Shared with the rescuer child. Main publishes a wait by writing
+ * rsc_deadline, then rsc_main_woke = 0, then rsc_cycle (last, so the
+ * rescuer never sees a new cycle with a stale deadline). */
+static volatile unsigned rsc_cycle;
+static volatile unsigned rsc_deadline;
+static volatile unsigned rsc_main_woke;
+static volatile unsigned rsc_done;
+static volatile unsigned rsc_rescued;
+
+static unsigned wait_id_counter;
+
+static void reset_ctl(void)
+{
+    rsc_cycle = 0;
+    rsc_deadline = 0;
+    rsc_main_woke = 0;
+    rsc_done = 0;
+    rsc_rescued = 0;
+    wait_id_counter = 0;
+}
+
+/* Backstop thread: busy-polls the clock and the shared control block. It
+ * never blocks on anything kalarm-based, so it stays runnable even when
+ * the kalarm list is corrupted. If a wait's deadline passes while main is
+ * still blocked, it sends LABEL_RESCUE so the case fails cleanly instead
+ * of hanging, then parks forever (recv-block on self; L4_never registers
+ * no kalarm event). */
+static void rescuer_fn(void *arg)
+{
+    const L4_thread_id main_id = (L4_thread_id)arg;
+    L4_thread_id from;
+
+    for (;;)
+    {
+        if (rsc_done)
+            return;
+        const unsigned c = rsc_cycle;
+        if (c == 0)
+            continue;
+        const unsigned dl = rsc_deadline;
+        while (itest_clock() < dl && !rsc_main_woke && rsc_cycle == c)
+            ;
+        /* Re-check after the poll: main may have woken (or re-armed)
+         * while this thread was preempted. */
+        if (rsc_cycle != c || rsc_main_woke)
+            continue;
+        if (rsc_done)
+            return;
+        rsc_rescued = c;
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 0, .t = 0, .flags = 0, .label = LABEL_RESCUE});
+        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
+               &from);
+        for (;;)
+            L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+                   L4_timeouts(L4_never, L4_never), &from);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Main-thread wait helpers                                                   */
+/* ------------------------------------------------------------------------- */
+
+struct wait_result
+{
+    L4_msg_tag_t tag;
+    unsigned long delta;
+    int rescued;
+};
+
+/* Arms the rescuer backstop for a wait of `ticks` ticks and returns the
+ * start time for delta measurement. */
+static unsigned long arm_wait(unsigned ticks)
+{
+    const unsigned long t0 = itest_clock();
+    rsc_deadline = (unsigned)(t0 + ticks + RESCUE_SLACK);
+    rsc_main_woke = 0;
+    rsc_cycle = ++wait_id_counter;
+    return t0;
+}
+
+static struct wait_result end_wait(L4_msg_tag_t tag, unsigned long t0)
+{
+    struct wait_result r;
+    rsc_main_woke = 1;
+    rsc_cycle = 0;
+    r.tag = tag;
+    r.delta = itest_clock() - t0;
+    r.rescued = (tag.label == LABEL_RESCUE) && !L4_ipc_failed(tag);
+    return r;
+}
+
+/* Recv-block (send phase skipped) from `from_spec` with a finite recv
+ * timeout of `ticks` ticks, backstopped by the rescuer. */
+static struct wait_result main_wait(L4_thread_id from_spec,
+                                    L4_time_t recv_timeout, unsigned ticks)
+{
+    const unsigned long t0 = arm_wait(ticks);
+    L4_thread_id from;
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, from_spec,
+               L4_timeouts(L4_never, recv_timeout), &from);
+    return end_wait(tag, t0);
+}
+
+/* Checks that a wait woke via the IPC timeout path: error flag set,
+ * L4_ipc_error_timeout in the receive phase, and the clock delta inside
+ * a sane window around the deadline. */
+static void check_timeout_wake(const struct wait_result *r, unsigned ticks)
+{
+    ITEST_CHECK_MSG(!r->rescued, "backstopped: event never fired");
+    ITEST_CHECK_MSG(L4_ipc_failed(r->tag), "timeout wake without error");
+    const unsigned err = L4_error_code();
+    ITEST_CHECK_MSG(((err >> 1) & 7) == L4_ipc_error_timeout,
+                    "wrong IPC error code");
+    ITEST_CHECK_MSG((err & 1) == 1, "timeout in wrong IPC phase");
+    ITEST_CHECK_MSG(r->delta + 1 >= ticks, "woke before its deadline");
+    ITEST_CHECK_MSG(r->delta <= ticks + WAKE_SLACK,
+                    "woke long after deadline");
+}
+
+/* Ends the rescuer: if it ever delivered a backstop message it parked
+ * itself (delete without join); otherwise signal done, join its
+ * completion message and delete it. */
+static void finish_rescuer(void)
+{
+    if (rsc_rescued != 0)
+    {
+        ITEST_CHECK_MSG(itest_thread_delete(2), "rescuer delete failed");
+        return;
+    }
+    rsc_done = 1;
+    const int code = itest_thread_join(2);
+    ITEST_CHECK_MSG(code == 0, "rescuer exit code != 0");
+    ITEST_CHECK_MSG(itest_thread_delete(2), "rescuer delete failed");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Actor children (slot 1)                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* Early sender control: main publishes es_send_time, then es_go = cycle. */
+static volatile unsigned es_go;
+static volatile unsigned es_send_time;
+static volatile unsigned es_cycles;
+static volatile unsigned es_done;
+
+/* Sends LABEL_EARLY (mr[1] = cycle) to main once per cycle after
+ * busy-waiting until es_send_time, then parks. The send blocks until main
+ * recv-blocks, so it self-synchronizes with main's wait. */
+static void early_sender_busy_fn(void *arg)
+{
+    const L4_thread_id main_id = (L4_thread_id)arg;
+    L4_thread_id from;
+
+    for (unsigned c = 1; c <= es_cycles; ++c)
+    {
+        const unsigned long start = itest_clock();
+        while (es_go < c && itest_clock() - start < GO_BOUND)
+            ;
+        if (es_go < c)
+            break;
+        while (itest_clock() < es_send_time)
+            ;
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
+        L4_load_mr(1, c);
+        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
+               &from);
+    }
+    es_done = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* Same as early_sender_busy_fn, but passes the time by pausing itself
+ * via L4_thread_switch (registers an UNPAUSE kalarm event at now+1)
+ * instead of busy-waiting. */
+static void early_sender_pause_fn(void *arg)
+{
+    const L4_thread_id main_id = (L4_thread_id)arg;
+    L4_thread_id from;
+
+    for (unsigned c = 1; c <= es_cycles; ++c)
+    {
+        const unsigned long start = itest_clock();
+        while (es_go < c && itest_clock() - start < GO_BOUND)
+            ;
+        if (es_go < c)
+            break;
+        L4_yield();
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
+        L4_load_mr(1, c);
+        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
+               &from);
+    }
+    es_done = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* Pause actor control (multi_event_calendar phases b and c). */
+static volatile unsigned pa_go;
+static volatile unsigned pa_woke;
+static volatile unsigned long pa_woke_at;
+
+/* Waits for pa_go, pauses itself once via L4_thread_switch (UNPAUSE
+ * kalarm event at now+1), records the wake, then parks. */
+static void pause_actor_fn(void *arg)
+{
+    (void)arg;
+    L4_thread_id from;
+    const unsigned long start = itest_clock();
+    while (!pa_go && itest_clock() - start < GO_BOUND)
+        ;
+    if (pa_go)
+    {
+        pa_go = 0;
+        L4_yield();
+        pa_woke_at = itest_clock();
+        pa_woke = 1;
+    }
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* Timeout actor control (multi_event_calendar phase a). */
+static volatile unsigned ta_go;
+static volatile unsigned ta_woke;
+static volatile unsigned ta_err;
+static volatile unsigned long ta_woke_at;
+
+/* Waits for ta_go, recv-blocks from itself with a finite 100-tick
+ * timeout (nobody ever sends, so it must wake with the timeout error),
+ * records the result, then parks. */
+static void timeout_actor_fn(void *arg)
+{
+    (void)arg;
+    L4_thread_id from;
+    const unsigned long start = itest_clock();
+    while (!ta_go && itest_clock() - start < GO_BOUND)
+        ;
+    if (ta_go)
+    {
+        const L4_msg_tag_t tag =
+            L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+                   L4_timeouts(L4_never, TIMEOUT_100T), &from);
+        ta_err = L4_error_code();
+        ta_woke_at = itest_clock();
+        ta_woke = L4_ipc_failed(tag) ? 1u : 2u;
+    }
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Cases                                                                      */
+/* ------------------------------------------------------------------------- */
+
+/* Plain single finite recv timeout to a partner that exists but never
+ * sends (the rescuer). Targets bug 1 (mid-list insert drops the event)
+ * and the basic IPC timeout path. */
+static void case_timeout_wakeup(void)
+{
+    reset_ctl();
+    const L4_thread_id rescuer =
+        itest_thread_spawn(2, rescuer_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(rescuer != L4_NILTHREAD, "rescuer spawn failed");
+    if (rescuer == L4_NILTHREAD)
+        return;
+
+    const struct wait_result r = main_wait(rescuer, TIMEOUT_200T, TICKS_200);
+    check_timeout_wake(&r, TICKS_200);
+
+    finish_rescuer();
+}
+
+/* Several pending kalarm events with distinct deadlines must each fire:
+ * (a) main's 300-tick recv timeout while an actor's own 100-tick timeout
+ *     is pending (plus the ever-pending reschedule event);
+ * (b) a child pauses itself via L4_thread_switch (UNPAUSE event at
+ *     now+1) and must wake -- verified by main via bounded clock polling;
+ * (c) combined: the child pauses while main has a pending 200-tick
+ *     timeout; both must wake, the child long before main's deadline.
+ * Targets bug 1. */
+static void case_multi_event_calendar(void)
+{
+    reset_ctl();
+    const L4_thread_id rescuer =
+        itest_thread_spawn(2, rescuer_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(rescuer != L4_NILTHREAD, "rescuer spawn failed");
+    if (rescuer == L4_NILTHREAD)
+        return;
+
+    /* --- phase (a): two pending timeouts with distinct deadlines --- */
+    ta_go = 0;
+    ta_woke = 0;
+    ta_err = 0;
+    ta_woke_at = 0;
+    const L4_thread_id actor = itest_thread_spawn(1, timeout_actor_fn, NULL);
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "actor spawn failed");
+    if (actor == L4_NILTHREAD)
+    {
+        finish_rescuer();
+        return;
+    }
+    const unsigned long t0 = itest_clock();
+    ta_go = 1;
+    const struct wait_result r = main_wait(rescuer, TIMEOUT_300T, TICKS_300);
+    check_timeout_wake(&r, TICKS_300);
+    /* The actor's 100-tick timeout must have fired well before main's
+     * 300-tick deadline. */
+    ITEST_CHECK_MSG(ta_woke == 1, "actor timeout never fired");
+    if (ta_woke == 1)
+    {
+        ITEST_CHECK_MSG(((ta_err >> 1) & 7) == L4_ipc_error_timeout,
+                        "actor wrong error code");
+        ITEST_CHECK_MSG(ta_woke_at - t0 + 1 >= TICKS_100,
+                        "actor woke before deadline");
+        ITEST_CHECK_MSG(ta_woke_at - t0 <= TICKS_300 - 50,
+                        "actor woke too late");
+    }
+    ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
+
+    /* --- phase (b): child pauses via thread_switch and must wake --- */
+    pa_go = 0;
+    pa_woke = 0;
+    pa_woke_at = 0;
+    const L4_thread_id pa1 = itest_thread_spawn(1, pause_actor_fn, NULL);
+    ITEST_CHECK_MSG(pa1 != L4_NILTHREAD, "pause actor spawn failed");
+    if (pa1 != L4_NILTHREAD)
+    {
+        const unsigned long pb0 = itest_clock();
+        pa_go = 1;
+        unsigned long waited = 0;
+        while (!pa_woke && waited < POLL_BOUND)
+            waited = itest_clock() - pb0;
+        ITEST_CHECK_MSG(pa_woke == 1, "paused child never woke");
+        if (pa_woke)
+            ITEST_CHECK_MSG(pa_woke_at - pb0 <= POLL_BOUND,
+                            "child wake too late");
+        ITEST_CHECK_MSG(itest_thread_delete(1), "pause actor delete failed");
+    }
+
+    /* --- phase (c): child paused while main has a pending timeout --- */
+    pa_go = 0;
+    pa_woke = 0;
+    pa_woke_at = 0;
+    const L4_thread_id pa2 = itest_thread_spawn(1, pause_actor_fn, NULL);
+    ITEST_CHECK_MSG(pa2 != L4_NILTHREAD, "pause actor spawn failed");
+    if (pa2 != L4_NILTHREAD)
+    {
+        /* Arm main's timeout wait first, then release the actor: the
+         * actor's UNPAUSE event (now+1) and main's 200-tick timeout event
+         * are pending in the kalarm list at the same time. */
+        const unsigned long pc0 = arm_wait(TICKS_200);
+        pa_go = 1;
+        L4_thread_id from;
+        const L4_msg_tag_t tag =
+            L4_ipc(L4_NILTHREAD, rescuer,
+                   L4_timeouts(L4_never, TIMEOUT_200T), &from);
+        const struct wait_result rc = end_wait(tag, pc0);
+        check_timeout_wake(&rc, TICKS_200);
+        ITEST_CHECK_MSG(pa_woke == 1, "combo child never woke");
+        if (pa_woke)
+        {
+            ITEST_CHECK_MSG(pa_woke_at - pc0 <= TICKS_200 - 50,
+                            "combo child woke too late");
+            ITEST_CHECK_MSG(pa_woke_at <= pc0 + rc.delta,
+                            "combo child woke after main");
+        }
+        ITEST_CHECK_MSG(itest_thread_delete(1), "pause actor delete failed");
+    }
+
+    finish_rescuer();
+}
+
+/* Shared driver for the early-wakeup/reblock cases. Each cycle:
+ *  wait A: main recv-blocks from any local thread with a 200-tick
+ *          timeout; the actor sends LABEL_EARLY after ~EARLY_DELTA ticks
+ *          (busy-wait variant) or after pausing via L4_thread_switch
+ *          (pause variant) -- main must wake EARLY with the message.
+ *  wait B: main immediately recv-blocks again with a new 100-tick timeout
+ *          from a partner that never sends (the rescuer) -- this must
+ *          time out correctly. On the old kernel the kevent from wait A
+ *          is still linked (never unregistered at the early wake), so
+ *          re-registering it in wait B corrupts the kalarm list and the
+ *          timeout never fires.
+ * Targets bug 2 (and bug 1 for the pause variant's UNPAUSE events). */
+static void run_early_wakeup_reblock(unsigned cycles, int pause_variant)
+{
+    reset_ctl();
+    const L4_thread_id rescuer =
+        itest_thread_spawn(2, rescuer_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(rescuer != L4_NILTHREAD, "rescuer spawn failed");
+    if (rescuer == L4_NILTHREAD)
+        return;
+
+    es_go = 0;
+    es_done = 0;
+    es_cycles = cycles;
+    const L4_thread_id actor = itest_thread_spawn(
+        1, pause_variant ? early_sender_pause_fn : early_sender_busy_fn,
+        (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "actor spawn failed");
+    if (actor == L4_NILTHREAD)
+    {
+        finish_rescuer();
+        return;
+    }
+
+    int aborted = 0;
+    for (unsigned c = 1; c <= cycles && !aborted; ++c)
+    {
+        /* --- wait A: early wake via the actor's message --- */
+        es_send_time = (unsigned)(itest_clock() + EARLY_DELTA);
+        es_go = c;
+        const struct wait_result ra =
+            main_wait(L4_ANYLOCALTHREAD, TIMEOUT_200T, TICKS_200);
+        if (ra.rescued)
+        {
+            ITEST_CHECK_MSG(0, "early wait backstopped");
+            aborted = 1;
+            break;
+        }
+        ITEST_CHECK_MSG(!L4_ipc_failed(ra.tag), "early wait woke with error");
+        ITEST_CHECK_MSG(ra.tag.label == LABEL_EARLY, "early wait wrong label");
+        unsigned v = 0;
+        L4_store_mr(1, &v);
+        ITEST_CHECK_MSG(v == c, "early wait wrong payload");
+        ITEST_CHECK_MSG(ra.delta < TICKS_200, "early wait was not early");
+        if (L4_ipc_failed(ra.tag) || ra.tag.label != LABEL_EARLY)
+        {
+            aborted = 1;
+            break;
+        }
+
+        /* --- wait B: immediate reblock must time out correctly --- */
+        const struct wait_result rb =
+            main_wait(rescuer, TIMEOUT_100T, TICKS_100);
+        if (rb.rescued)
+        {
+            ITEST_CHECK_MSG(0, "reblock backstopped: stale kevent");
+            aborted = 1;
+            break;
+        }
+        check_timeout_wake(&rb, TICKS_100);
+        if (!L4_ipc_failed(rb.tag))
+        {
+            ITEST_CHECK_MSG(0, "reblock woke without timeout");
+            aborted = 1;
+            break;
+        }
+    }
+
+    ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
+    finish_rescuer();
+}
+
+static void case_timeout_early_wakeup_reblock(void)
+{
+    run_early_wakeup_reblock(4, 0);
+}
+
+static void case_timeout_early_wakeup_pause(void)
+{
+    run_early_wakeup_reblock(3, 1);
+}
+
+/* After a timed IPC completes early (woken by a message long before its
+ * timeout), main pauses itself via L4_thread_switch. On the fixed kernel
+ * the kevent was unregistered at the early wake, so pause_thread's
+ * kassert(kevent.prev/next == NULL) holds and the UNPAUSE event fires one
+ * tick later; on the old kernel the stale timeout event is still linked
+ * and the kassert panics (debug builds) or the re-registration corrupts
+ * the kalarm list. Afterwards a fresh finite timeout must still work.
+ * Targets bug 2. */
+static void case_pause_after_early_timeout(void)
+{
+    reset_ctl();
+    const L4_thread_id rescuer =
+        itest_thread_spawn(2, rescuer_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(rescuer != L4_NILTHREAD, "rescuer spawn failed");
+    if (rescuer == L4_NILTHREAD)
+        return;
+
+    es_go = 0;
+    es_done = 0;
+    es_cycles = 1;
+    const L4_thread_id actor =
+        itest_thread_spawn(1, early_sender_busy_fn,
+                           (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "actor spawn failed");
+    if (actor == L4_NILTHREAD)
+    {
+        finish_rescuer();
+        return;
+    }
+
+    /* Timed IPC that completes early: 200-tick timeout, message after
+     * ~EARLY_DELTA ticks. */
+    es_send_time = (unsigned)(itest_clock() + EARLY_DELTA);
+    es_go = 1;
+    const struct wait_result ra =
+        main_wait(L4_ANYLOCALTHREAD, TIMEOUT_200T, TICKS_200);
+    ITEST_CHECK_MSG(!ra.rescued, "early wait backstopped");
+    ITEST_CHECK_MSG(!L4_ipc_failed(ra.tag), "early wait woke with error");
+    ITEST_CHECK_MSG(ra.tag.label == LABEL_EARLY, "early wait wrong label");
+    ITEST_CHECK_MSG(ra.delta < TICKS_200, "early wait was not early");
+    if (ra.rescued || L4_ipc_failed(ra.tag) ||
+        ra.tag.label != LABEL_EARLY)
+    {
+        ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
+        finish_rescuer();
+        return;
+    }
+
+    /* Pause via L4_thread_switch; the UNPAUSE event fires at now+1. */
+    const unsigned long y0 = itest_clock();
+    L4_yield();
+    const unsigned long ydelta = itest_clock() - y0;
+    ITEST_CHECK_MSG(ydelta <= 60, "unpause after early IPC too slow");
+
+    /* Main must still be fully functional: a fresh finite timeout to a
+     * partner that never sends must time out correctly. */
+    const struct wait_result rb = main_wait(rescuer, TIMEOUT_50T, TICKS_50);
+    check_timeout_wake(&rb, TICKS_50);
+
+    ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
+    finish_rescuer();
+}
+
+/* ------------------------------------------------------------------------- */
+/* local_id_ipc: substituted anylocal test (see the header comment)          */
+/* ------------------------------------------------------------------------- */
+
+static volatile L4_thread_id peer_main_id;
+static volatile unsigned peer_err[3];
+static volatile unsigned peer_served[3];
+
+/* Anylocal peer: reports its genuine local id (its UTCB address) to main,
+ * then serves one request received via L4_ANYLOCALTHREAD and replies to
+ * the sender's local id (the `from` value the kernel handed over -- in
+ * the same address space this is main's UTCB address, a genuine local id
+ * that satisfies L4_is_local_id), then parks. */
+static void anylocal_peer_fn(void *arg)
+{
+    const unsigned slot = (unsigned)arg;
+    L4_thread_id from;
+    L4_thread_id reply_to;
+    unsigned v = 0;
+    L4_msg_tag_t tag;
+
+    L4_set_msg_tag((L4_msg_tag_t){
+        .u = 1, .t = 0, .flags = 0, .label = LABEL_LOCALID});
+    L4_load_mr(1, (unsigned)L4_my_local_id());
+    L4_ipc(peer_main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
+           &from);
+
+    tag = L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+                 L4_timeouts(L4_never, TIMEOUT_300T), &from);
+    if (!L4_ipc_failed(tag) && tag.label == LABEL_REQ && tag.u >= 1)
+    {
+        L4_store_mr(1, &v);
+        if (v == 41)
+        {
+            peer_served[slot] = 1;
+            reply_to = from;
+            L4_set_msg_tag((L4_msg_tag_t){
+                .u = 2, .t = 0, .flags = 0, .label = LABEL_REP});
+            L4_load_mr(1, v + 1);
+            L4_load_mr(2, slot);
+            L4_ipc(reply_to, L4_NILTHREAD, L4_timeouts(L4_never, L4_never),
+                   &from);
+        }
+        else
+        {
+            peer_err[slot] = 3;
+        }
+    }
+    else
+    {
+        peer_err[slot] = L4_ipc_failed(tag) ? 1u : 2u;
+    }
+
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &from);
+}
+
+/* Substitute for the assigned local-id test (see the header comment for
+ * the research finding): with main + 2 children (3 siblings in one
+ * address space), exchange request/reply IPC via L4_ANYLOCALTHREAD
+ * (find_ipc_partner_anylocal) with each child, where the children reply
+ * to the genuine local id the kernel handed them (find_ipc_partner_local
+ * happy path). Phase 0 documents at runtime why children cannot be
+ * addressed by their genuine local ids. This case does NOT cover the
+ * find_ipc_partner_local double-advance fix. */
+static void case_local_id_ipc(void)
+{
+    peer_err[1] = 0;
+    peer_err[2] = 0;
+    peer_served[1] = 0;
+    peer_served[2] = 0;
+    peer_main_id = L4_my_global_id();
+
+    const L4_thread_id child_a =
+        itest_thread_spawn(1, anylocal_peer_fn, (void *)1);
+    ITEST_CHECK_MSG(child_a != L4_NILTHREAD, "child A spawn failed");
+    const L4_thread_id child_b =
+        itest_thread_spawn(2, anylocal_peer_fn, (void *)2);
+    ITEST_CHECK_MSG(child_b != L4_NILTHREAD, "child B spawn failed");
+    if (child_a == L4_NILTHREAD || child_b == L4_NILTHREAD)
+    {
+        if (child_a != L4_NILTHREAD)
+            ITEST_CHECK_MSG(itest_thread_delete(1), "child A delete failed");
+        if (child_b != L4_NILTHREAD)
+            ITEST_CHECK_MSG(itest_thread_delete(2), "child B delete failed");
+        return;
+    }
+
+    /* Phase 0: collect each child's genuine local id and document the
+     * finding -- it is the child's UTCB address (L4_global_id_of resolves
+     * it in the shared address space) but fails L4_is_local_id(), so it
+     * cannot be used as an IPC specifier (nonexistent_partner). */
+    for (unsigned slot = 1; slot <= 2; ++slot)
+    {
+        const L4_thread_id child = slot == 1 ? child_a : child_b;
+        L4_thread_id from;
+        const L4_msg_tag_t tag =
+            L4_ipc(L4_NILTHREAD, child,
+                   L4_timeouts(L4_never, TIMEOUT_100T), &from);
+        ITEST_CHECK_MSG(!L4_ipc_failed(tag), "localid report failed");
+        ITEST_CHECK_MSG(tag.label == LABEL_LOCALID, "localid wrong label");
+        if (L4_ipc_failed(tag) || tag.label != LABEL_LOCALID)
+            continue;
+        unsigned lid = 0;
+        L4_store_mr(1, &lid);
+        ITEST_CHECK_MSG(L4_global_id_of(lid) == child,
+                        "reported id not sender UTCB");
+        ITEST_CHECK_MSG(!L4_is_local_id(lid),
+                        "child local id passes L4_is_local_id");
+        L4_thread_id from2;
+        const L4_msg_tag_t t2 =
+            L4_ipc(L4_NILTHREAD, lid,
+                   L4_timeouts(L4_never, TIMEOUT_50T), &from2);
+        ITEST_CHECK_MSG(L4_ipc_failed(t2),
+                        "child local id accepted as specifier");
+        const unsigned err = L4_error_code();
+        ITEST_CHECK_MSG(((err >> 1) & 7) == L4_ipc_error_nonexistent_partner,
+                        "wrong error for child local id");
+    }
+
+    /* Rounds 1+2: request/reply with each child via L4_ANYLOCALTHREAD.
+     * Whichever child is first viable in the sibling list serves a round;
+     * a child that already served parks (recv-blocked on itself, not
+     * viable), so the second round must reach the other child. */
+    unsigned served_mask = 0;
+    for (unsigned round = 0; round < 2; ++round)
+    {
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 1, .t = 0, .flags = 0, .label = LABEL_REQ});
+        L4_load_mr(1, 41);
+        L4_thread_id from;
+        const L4_msg_tag_t tag =
+            L4_ipc(L4_ANYLOCALTHREAD, L4_ANYLOCALTHREAD,
+                   L4_timeouts(TIMEOUT_100T, TIMEOUT_100T), &from);
+        ITEST_CHECK_MSG(!L4_ipc_failed(tag), "anylocal round failed");
+        ITEST_CHECK_MSG(tag.label == LABEL_REP, "anylocal wrong reply label");
+        if (L4_ipc_failed(tag) || tag.label != LABEL_REP)
+            break;
+        unsigned v = 0;
+        unsigned who = 0;
+        L4_store_mr(1, &v);
+        L4_store_mr(2, &who);
+        ITEST_CHECK_MSG(v == 42, "anylocal wrong payload");
+        ITEST_CHECK_MSG(who == 1 || who == 2, "anylocal bad slot");
+        if (who != 1 && who != 2)
+            break;
+        ITEST_CHECK_MSG((served_mask & (1u << who)) == 0,
+                        "anylocal same child twice");
+        served_mask |= 1u << who;
+        /* `from` is the replying child's local id (its UTCB address). */
+        ITEST_CHECK_MSG(L4_global_id_of(from) ==
+                            (who == 1 ? child_a : child_b),
+                        "anylocal wrong sender");
+    }
+    ITEST_CHECK_MSG(served_mask == 0x6, "anylocal missed a child");
+    ITEST_CHECK_MSG(peer_err[1] == 0 && peer_err[2] == 0,
+                    "peer reported error");
+    ITEST_CHECK_MSG(peer_served[1] == 1 && peer_served[2] == 1,
+                    "peer not served");
+
+    ITEST_CHECK_MSG(itest_thread_delete(1), "child A delete failed");
+    ITEST_CHECK_MSG(itest_thread_delete(2), "child B delete failed");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Suite                                                                      */
+/* ------------------------------------------------------------------------- */
+
+void itest_suite_main(void)
+{
+    static const struct itest_case cases[] = {
+        {"timeout_wakeup", case_timeout_wakeup},
+        {"multi_event_calendar", case_multi_event_calendar},
+        {"timeout_early_wakeup_reblock", case_timeout_early_wakeup_reblock},
+        {"timeout_early_wakeup_pause", case_timeout_early_wakeup_pause},
+        {"pause_after_early_timeout", case_pause_after_early_timeout},
+        {"local_id_ipc", case_local_id_ipc},
+    };
+    itest_run("itest_kipc", cases, sizeof(cases) / sizeof(cases[0]));
+}
