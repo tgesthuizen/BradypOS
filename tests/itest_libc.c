@@ -23,13 +23,11 @@
  *     telldir/fdopendir/..., on top of the VFS readdir operation with
  *     a static DIR pool): these PASS today and need no malloc.
  *   - Memory allocation (malloc/calloc/realloc/free, stdio fopen): these
- *     check the behavior required by the C standard and currently FAIL
- *     because malloc maps memory with root's ROOT_ALLOC_MEM grant-item
- *     reply, which the kernel's copy_payload does not deliver yet (known
- *     kernel conformance gap, see lib/newlib-bradypos/memory.c). The
- *     failure is clean (malloc returns NULL), so the suite reports red
- *     memory cases instead of hanging; they turn green once the kernel
- *     implements grant-item delivery. Run with:
+ *     check the behavior required by the C standard and PASS: malloc maps
+ *     memory with root's ROOT_ALLOC_MEM grant-item reply, which the
+ *     kernel's copy_payload delivers as two MR words (no MMU, so item-word
+ *     delivery is the entire implementable semantics; see
+ *     lib/newlib-bradypos/memory.c). Run with:
  *         tests/run-integration-tests.sh --libc
  */
 
@@ -454,7 +452,8 @@ static const char *case_stat_path(void)
     return NULL;
 }
 
-/* ----- memory cases (FAIL today: kernel grant-item gap, see header) ----- */
+/* ----- memory cases (malloc works: grant items are delivered, see header)
+ * ----- */
 
 static const char *case_free_null_noop(void)
 {
@@ -468,7 +467,7 @@ static const char *case_malloc_free(void)
 {
     char *const p = malloc(64);
     if (p == NULL)
-        return "malloc(64) returned NULL (kernel grant-item gap)";
+        return "malloc(64) returned NULL";
     memset(p, 0xAB, 64);
     for (unsigned i = 0; i < 64; ++i)
     {
@@ -486,7 +485,7 @@ static const char *case_calloc_zeroed(void)
 {
     unsigned char *const p = calloc(16, 4);
     if (p == NULL)
-        return "calloc(16,4) returned NULL (kernel grant-item gap)";
+        return "calloc(16,4) returned NULL";
     for (unsigned i = 0; i < 64; ++i)
     {
         if (p[i] != 0)
@@ -503,13 +502,13 @@ static const char *case_realloc_grows(void)
 {
     char *p = malloc(32);
     if (p == NULL)
-        return "malloc(32) returned NULL (kernel grant-item gap)";
+        return "malloc(32) returned NULL";
     memset(p, 0x5A, 32);
     char *const q = realloc(p, 200);
     if (q == NULL)
     {
         free(p);
-        return "realloc to 200 returned NULL (kernel grant-item gap)";
+        return "realloc to 200 returned NULL";
     }
     for (unsigned i = 0; i < 32; ++i)
     {
@@ -1001,7 +1000,7 @@ static const struct libc_case cases[] = {
     {"dirent_pool_exhaustion", case_dirent_pool_exhaustion},
     {"dirent_readdir_r", case_dirent_readdir_r},
     {"dirent_bad_args", case_dirent_bad_args},
-    /* Memory: fail today (kernel grant-item gap), pass once fixed. */
+    /* Memory: malloc works (grant items delivered), see header. */
     {"free_null_noop", case_free_null_noop},
     {"malloc_free", case_malloc_free},
     {"calloc_zeroed", case_calloc_zeroed},
