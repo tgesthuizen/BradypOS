@@ -477,11 +477,12 @@ static const char *case_stat_path(void)
 static const char *case_my_global_id(void)
 {
     const L4_thread_id id = L4_my_global_id();
-    /* Valid global ids are L4_global_id(number, 1): version field 1,
-     * number >= L4_USER_THREAD_START (0x40). The clobbered value is the
-     * UTCB address: 512-aligned, so its version field (low 15 bits) is
-     * a multiple of 512 and can never be 1. */
-    if ((id & 0x7fff) != 1)
+    /* Valid global ids are L4_global_id(number, 1) = (number << 14) | 1:
+     * the version occupies the low 14 bits (bit 14 already belongs to
+     * the thread number), so the low 14 bits must be exactly 1. The
+     * clobbered value is the UTCB address: 512-aligned, so its low 14
+     * bits are a multiple of 512 and can never be 1. */
+    if ((id & 0x3fff) != 1)
         return "global_id version field != 1 (UTCB global_id clobbered?)";
     if ((id >> 14) < 0x40)
         return "global_id thread number below L4_USER_THREAD_START";
