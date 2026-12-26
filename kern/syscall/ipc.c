@@ -7,7 +7,6 @@
 #include <kern/thread.h>
 #include <l4/errors.h>
 #include <l4/ipc.h>
-#include <l4/schedule.h>
 #include <l4/thread.h>
 #include <l4/utcb.h>
 #include <stdbool.h>
@@ -239,18 +238,23 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
                                enum thread_state_t target_state)
 {
     (void)thread;
-    if (L4_is_time_equal(timeout, L4_never))
+    /* L4_never (raw 0) waits forever without registering an event. Any
+     * other zero-mantissa encoding is a zero duration and must poll: the
+     * phase either completes immediately or fails right away.
+     * L4_is_time_equal() cannot distinguish the two encodings -- both
+     * adjust to value 0 -- so compare the raw encoding instead. */
+    if (timeout.raw == L4_never.raw)
     {
         return true;
-    }
-    if (L4_is_time_equal(timeout, L4_zero_time))
-    {
-        return false;
     }
     if (timeout.point)
     {
         panic("IPC does not yet support timepoints as timeout: %#04x\n",
               timeout.raw);
+    }
+    if (timeout.m == 0)
+    {
+        return false;
     }
 
     disable_interrupts();
@@ -382,8 +386,11 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
         }
         else
         {
+            /* Zero send timeout and no ready partner: the poll fails
+             * immediately, reported as a timeout in the send phase (the
+             * same error an expired finite send timeout would raise). */
             target->utcb->error = (L4_ipc_error_t){.p = 0,
-                                                   .err = L4_ipc_error_aborted,
+                                                   .err = L4_ipc_error_timeout,
                                                    .offset = 0}
                                       .raw;
             return ipc_phase_error;
@@ -456,8 +463,10 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
         }
         else
         {
+            /* Zero receive timeout and no ready sender: the poll fails
+             * immediately, reported as a timeout in the receive phase. */
             target->utcb->error = (L4_ipc_error_t){.p = 1,
-                                                   .err = L4_ipc_error_aborted,
+                                                   .err = L4_ipc_error_timeout,
                                                    .offset = 0}
                                       .raw;
             return ipc_phase_error;
