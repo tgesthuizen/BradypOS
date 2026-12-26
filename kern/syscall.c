@@ -31,13 +31,15 @@ static const char *const syscall_names[] = {
     "SYS_SCHEDULE",
 };
 
-static __attribute__((used)) void __isr_svcall()
+/* The syscall number arrives as the first argument: the naked ISR wrapper
+ * (DECLARE_ISR_R7_ARG) captures the interrupted context's r7 in
+ * hand-written asm and passes it in r0. Reading r7 here through a register
+ * asm variable instead is miscompiled by GCC at -O3+LTO (the prologue
+ * clobbers r7 before the read is scheduled), which made the ISR switch on
+ * garbage and defer SYS_THREAD_SWITCH/SYS_SYSTEM_CLOCK to the kernel
+ * thread, where softirq_svc() panics. See interrupts.h. */
+static __attribute__((used)) void __isr_svcall(unsigned syscall_number)
 {
-    // BUG: GCC has generated code before that has overwritten the value in r7,
-    // meaning that this little stunt is not guaranteed to preserve the pre-call
-    // r7 value.
-    register unsigned rsyscall_number asm("r7");
-    unsigned syscall_number = rsyscall_number;
     dbg_log(DBG_INTERRUPT, "Executing SVCall\n");
     unsigned *const psp = get_psp();
     struct tcb_t *const current_thread = get_current_thread();
@@ -80,7 +82,7 @@ static __attribute__((used)) void __isr_svcall()
     }
 }
 
-DECLARE_ISR(isr_svcall, __isr_svcall)
+DECLARE_ISR_R7_ARG(isr_svcall, __isr_svcall)
 
 static void unblock_svc_caller()
 {

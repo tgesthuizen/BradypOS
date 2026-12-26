@@ -81,4 +81,55 @@ void pend_pendsv();
     }
 
 #endif
+
+/* Variant of DECLARE_ISR for handlers that need the interrupted context's
+ * r7. The L4 syscall wrappers (include/l4/*.h) pass the syscall number in
+ * r7 ("movs r7, #id; svc #0"), and the SVC handler must see the value the
+ * interrupted context had. That read cannot be done from C through a
+ * register asm variable: GCC may clobber r7 in the handler's prologue
+ * before the read is scheduled. Thumb-1 cannot push r8-r11 directly, so
+ * -O3/LTO builds shuffle them through low registers (e.g. `mov r7, sl`);
+ * that destroyed the syscall number, made the SVC ISR switch on garbage,
+ * defer SYS_THREAD_SWITCH/SYS_SYSTEM_CLOCK to the kernel thread and panic
+ * there. Hand-written asm in this naked wrapper runs before any
+ * compiler-generated code, so it captures r7 reliably and passes it in r0:
+ * the handler receives the syscall number as its first argument, which the
+ * ABI guarantees to be intact when the C code reads it. */
+#ifndef NDEBUG
+#define DECLARE_ISR_R7_ARG(isr, func)                                          \
+    __attribute__((naked)) void isr()                                          \
+    {                                                                          \
+        asm("movs r0, r9\n\t"                                                  \
+            "push {r0, lr}\n\t"                                                \
+            ".cfi_def_cfa_offset 8\n\t"                                        \
+            ".cfi_offset 9, -8\n\t"                                            \
+            ".cfi_offset 14, -4\n\t"                                           \
+            "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t"                      \
+            "ldr r0, [r0]\n\t"                                                 \
+            "mov r9, r0\n\t"                                                   \
+            "movs r0, r7\n\t"                                                  \
+            "bl " #func "\n\t"                                                 \
+            "pop {r0}\n\t"                                                     \
+            "movs r9, r0\n\t"                                                  \
+            "pop {pc}\n\t"                                                     \
+            ".pool\n\t");                                                      \
+    }
+#else
+#define DECLARE_ISR_R7_ARG(isr, func)                                          \
+    __attribute__((naked)) void isr()                                          \
+    {                                                                          \
+        asm("movs r0, r9\n\t"                                                  \
+            "push {r0, lr}\n\t"                                                \
+            "ldr r0, =" KERN_STACK_REGION_BASE_STR "\n\t"                      \
+            "ldr r0, [r0]\n\t"                                                 \
+            "mov r9, r0\n\t"                                                   \
+            "movs r0, r7\n\t"                                                  \
+            "bl " #func "\n\t"                                                 \
+            "pop {r0}\n\t"                                                     \
+            "movs r9, r0\n\t"                                                  \
+            "pop {pc}\n\t"                                                     \
+            ".pool\n\t");                                                      \
+    }
+#endif
+
 #endif
