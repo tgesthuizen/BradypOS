@@ -198,16 +198,21 @@ sends it; the child receives and reports back what the kernel actually
 delivered as 8 untyped reply words (observed tag, error word, MR1..4,
 BR0 after recv, string-bytes match).
 
-**The kernel schedules fully cooperatively** — the systick ISR
-(`kern/kalarm.c`, `__isr_systick`) never reschedules; `request_reschedule()`
-is only called from syscall entry and kalarm events. A thread that
-busy-spins without syscalls starves the ENTIRE machine (verified
-empirically: an early version of this protocol spun on a shared flag and
-produced zero UART output). The protocol therefore uses **no busy
-waiting and no shared-memory handshake flags**: every wait is a blocking
-`L4_ipc` with `L4_never` timeouts (which register no kalarm event), in a
-strict request-response alternation (parent: send-only, recv-only;
-child: recv-only, send-only reply). This cannot desync: every send is
+**Scheduling note (updated after the scheduler fairness fix):** the
+systick ISR (`kern/kalarm.c`, `__isr_systick`) never reschedules
+directly; a reschedule kalarm event re-registered on every context
+switch fires about every 10 ticks, and equal-priority threads are
+scheduled FIFO round-robin (enqueue-sequence tie-break in
+`kern/thread.c`). A busy-spinning thread therefore no longer starves
+the other threads -- before that fix, the scheduler heap ordered equal
+priorities so that two spinners could rotate forever and starve
+everything else (observed empirically: an early version of this
+protocol spun on a shared flag and produced zero UART output). The
+protocol still uses **no busy waiting and no shared-memory handshake
+flags** by design: every wait is a blocking `L4_ipc` with `L4_never`
+timeouts (which register no kalarm event), in a strict
+request-response alternation (parent: send-only, recv-only; child:
+recv-only, send-only reply). This cannot desync: every send is
 matched by exactly one recv, and on a `copy_payload()` error the kernel
 wakes BOTH threads with E=1, after which the child still sends its reply
 and the parent still collects it. The acceptor race is safe because the
