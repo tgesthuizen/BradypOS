@@ -172,6 +172,11 @@ const expectedFailureLog: string[] = [];
  * reaches `at`. */
 const pendingFeeds: { byte: number; at: number }[] = [];
 
+/* Delayed IRQ pends scheduled via the ITEST-PEND magic line (see
+ * handleLine): processed in the main loop once `executed` reaches
+ * `at`. */
+const pendingPends: { irq: number; at: number }[] = [];
+
 function getSuite(name: string): SuiteState {
   let st = suites.get(name);
   if (!st) {
@@ -205,6 +210,38 @@ function handleLine(line: string) {
       pendingFeeds.push({ byte, at: executed + delay });
     } else {
       mcu.uart[0].feedByte(byte);
+    }
+  } else if ((m = line.match(/^ITEST-PEND (\d+)(?: (\d+))?$/))) {
+    // Host-side test trigger (used by itest_irq): pend an arbitrary
+    // external IRQ (0..31) via the emulator core, simulating a
+    // peripheral raising its interrupt line. This is the interrupt
+    // counterpart of ITEST-FEED: guest test binaries never touch
+    // hardware themselves, so the host raises the line for them.
+    //
+    // rp2040js interrupt model notes (src/cortex-m0-core.ts,
+    // src/peripherals/ppb.ts):
+    // - A pended IRQ only fires while its NVIC line is ENABLED
+    //   (pendingInterrupts & enabledInterrupts), exactly like real
+    //   hardware -- pending a masked line is inert.
+    // - On exception entry the pending bit is NOT cleared for IRQs
+    //   0..25 (level-triggered semantics: an enabled+pending line
+    //   re-enters the ISR immediately after the exception return),
+    //   while IRQs 26..31 self-clear (no peripheral exists for them).
+    //   Tests that want the masking behavior to be observable must
+    //   therefore use an IRQ <= 25 that no peripheral model drives
+    //   (IRQ 12 is reserved on the RP2040 and unused by rp2040js).
+    // - setInterrupt() also wakes a CPU waiting in WFI when the pend
+    //   is taken, like real hardware.
+    // The optional second argument delays the pend by that many
+    // executed instructions (same semantics as ITEST-FEED's delay).
+    const irq = parseInt(m[1], 10);
+    const delay = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+    if (irq < 0 || irq > 31) {
+      problems.push(`ITEST-PEND irq ${irq} out of range 0..31`);
+    } else if (delay > 0) {
+      pendingPends.push({ irq, at: executed + delay });
+    } else {
+      mcu.core.setInterrupt(irq, true);
     }
   } else if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
     const suite = m[1];
@@ -441,6 +478,14 @@ while (true) {
     if (executed >= pendingFeeds[i].at) {
       mcu.uart[0].feedByte(pendingFeeds[i].byte);
       pendingFeeds.splice(i, 1);
+    }
+  }
+  // Fire delayed IRQ pends whose time has come (ITEST-PEND with a
+  // delay argument).
+  for (let i = pendingPends.length - 1; i >= 0; i--) {
+    if (executed >= pendingPends[i].at) {
+      mcu.core.setInterrupt(pendingPends[i].irq, true);
+      pendingPends.splice(i, 1);
     }
   }
   if (allSuitesDone()) {
