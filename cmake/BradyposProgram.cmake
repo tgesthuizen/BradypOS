@@ -21,7 +21,10 @@
 #   * applies the exact standard userspace link recipe (rom_app.ld via
 #     BRADYPOS_ROM_APP_LINKER_SCRIPT, usr/version.ld version script,
 #     -pie, -Wl,-E,-z,text,-z,common-page-size=512,-z,max-page-size=512)
-#     -- the same recipe tests/CMakeLists.txt add_itest_binary uses,
+#     -- the same recipe tests/CMakeLists.txt add_itest_binary uses --
+#     plus --undefined= for the block-memory functions so that LTO
+#     links resolve references ltrans materializes late (see the
+#     comment at the link options below),
 #   * registers the component in the dist manifest
 #     (cmake/DistManifest.cmake) so the program can ship in YAML
 #     distributions via tools/mkdist.py.
@@ -72,6 +75,40 @@ function(bradypos_add_standard_program target)
 
   # Same link recipe as the native userspace programs (usr/*) and the
   # integration tests (tests/CMakeLists.txt add_itest_binary).
+  #
+  # LTO + fully static archives hazard: when a program is linked with
+  # LTO (CMAKE_INTERPROCEDURAL_OPTIMIZATION=ON), GCC's ltrans codegen
+  # materializes NEW references to memcpy/memset/memmove (block
+  # copies and loop idioms lowered during whole-program optimization)
+  # only AFTER ld has finished scanning the archives -- they show up as
+  # undefined references from <artificial> ltrans objects and can never
+  # be satisfied from libc.a.  (With a shared libc this is invisible:
+  # late references resolve against the .so at runtime.  BradypOS links
+  # everything statically, so the references die.  A second rescan
+  # group does not help either: ltrans runs after all input
+  # processing.)  --undefined=sym forces the archive member to be
+  # pulled during the initial archive scan, so the symbol is already
+  # defined when ltrans runs.  Without these flags the optimized LTO
+  # CI configs fail to link standard programs with
+  # "undefined reference to `memcpy'".
+  #
+  # The set is memcpy/memmove/memset -- the block copy/fill functions
+  # GCC lowers to, and the only late references observed (locally and
+  # in CI).  memcmp is deliberately NOT forced: --undefined roots the
+  # member against --gc-sections, and forcing memcmp costs +152 B text
+  # on programs that never compare memory (measured on usr/hello,
+  # Debug).  memcpy/memmove/memset are already referenced by every
+  # newlib program, so forcing them is free (verified byte-identical
+  # binaries with and without the flags).  Should ltrans ever emit
+  # another late reference, the linker names the symbol and it can be
+  # added here.
+  target_link_options(
+    ${target}
+    PRIVATE
+    -Wl,--undefined=memcpy
+    -Wl,--undefined=memmove
+    -Wl,--undefined=memset
+  )
   target_link_options(
     ${target}
     PRIVATE
