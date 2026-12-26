@@ -1453,8 +1453,12 @@ void itest_suite_main(void)
         {"zero_send_timeout_poll", case_zero_send_timeout_poll},
         {"zero_recv_timeout_poll", case_zero_recv_timeout_poll},
         {"zero_timeout_poll_success", case_zero_timeout_poll_success},
-        {"timepoint_timeout_error", case_timepoint_timeout_error},
+        /* ipc_resched_stress runs before timepoint_timeout_error so
+         * that a fail-before run on an unpatched kernel (where the
+         * timepoint case panics and wedges the machine) still
+         * observes the stress case's result first. */
         {"ipc_resched_stress", case_ipc_resched_stress},
+        {"timepoint_timeout_error", case_timepoint_timeout_error},
         {"anylocal_send_cycle", case_anylocal_send_cycle},
     };
     itest_run("itest_kipc", cases, sizeof(cases) / sizeof(cases[0]));
