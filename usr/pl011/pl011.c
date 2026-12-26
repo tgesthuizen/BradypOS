@@ -13,6 +13,11 @@
 
 enum
 {
+    /* Size of the IPC buffer and the string-item acceptor posted to
+     * clients; the kernel rejects string items larger than the posted
+     * acceptor length. Clients must keep each TERM_WRITE message within
+     * this size -- the integration-test framework wraps its protocol
+     * lines to fit (tests/framework/itest.c, ITEST_LINE_MAX). */
     IPC_BUFFER_SIZE = 128,
 };
 
@@ -122,7 +127,9 @@ enum
     UART_BAUD = 115200,
 };
 
-#define RX_RING_CAP IPC_BUFFER_SIZE
+/* UART RX ring capacity. Deliberately independent of IPC_BUFFER_SIZE: the
+ * ring buffers bytes received from the wire, not IPC payloads. */
+#define RX_RING_CAP 128
 
 struct rx_ring
 {
@@ -510,6 +517,11 @@ static void pl011_handle_read(L4_msg_tag_t tag, L4_thread_id from)
         L4_load_string_item(TERM_READ_RET_STR, &empty_item);
         return;
     }
+
+    /* Clamp the client-requested length to the buffer size: req_len comes
+     * from the client's message and must not overflow ipc_buffer. */
+    if (req_len > IPC_BUFFER_SIZE)
+        req_len = IPC_BUFFER_SIZE;
 
     /* Perform the non-blocking read (copies into ipc_buffer) */
     const unsigned copied = pl011_handle_read_impl(&ipc_buffer, req_len);

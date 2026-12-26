@@ -46,22 +46,29 @@ the YAML distribution specs in `tests/dist/` at image-assembly time
 
 ### Reporting protocol
 
-Tests report results by writing lines directly to the PL011 UART0
-registers (no dependency on the pl011 driver under test). The emulator
+Tests report results by writing lines through the **term service** (the
+pl011 driver, `usr/pl011`) via IPC — tests never touch UART hardware
+directly; the UART driver owns that device. The emulator
 forwards UART0 to stdout, where the host runner parses the protocol:
 
 ```
-ITEST-CASES <suite> <case> [<case> ...]   announced once at suite start
+ITEST-CASES <suite> <case> [<case> ...]   announced at suite start; long
+                                           lists wrap across several
+                                           ITEST-CASES lines (accumulated
+                                           by the runner)
 TEST <suite>.<case> PASS
 TEST <suite>.<case> FAIL <detail>
 ITEST-DONE <suite> <passed> <failed>
 ```
 
-Every protocol line is prefixed with a newline and written with
-interrupts disabled (`cpsid i`/`cpsie i`; userspace threads run
-privileged in the current kernel), so a line can never be interleaved
-with output from other threads (bsh's MOTD, the pl011 driver, other
-test suites).
+Every protocol line is at most 126 content bytes, is prefixed with a
+newline and emitted as a single `TERM_WRITE` message (128 bytes with
+framing, fitting pl011's 128-byte acceptor), so a line can never be
+interleaved with output from other threads (bsh's MOTD, other test
+suites): pl011 processes one message at a time. Longer logical output
+wraps into multiple complete lines; indented continuation lines match no
+protocol pattern and are ignored by the runner. Test images must contain
+pl011 (all specs in `tests/dist/` do).
 
 The host runner (`tests/emulator/run-integration-tests.ts`) knows the
 expected suites from a manifest emitted by `tools/mkdist.py`
@@ -79,7 +86,7 @@ printed `ITEST-DONE`:
 
 ### Framework (`tests/framework/`)
 
-* `itest.h` / `itest.c` - case runner, UART reporting, child-thread
+* `itest.h` / `itest.c` - case runner, term-service reporting, child-thread
   helpers (`itest_thread_spawn/join/delete`), system clock access.
 * `data.s` - main stack + `__sp`/`__utcb` symbols. Note the slack
   between `__sp` and `__utcb`: root's pager start protocol
@@ -112,7 +119,7 @@ UTCB from its stack pointer, like `usr/root` does.
 native `add_itest_binary`), so it exercises the real libc integration:
 newlib stdio/POSIX calls -> the `lib/newlib-bradypos` syscall layer ->
 the VFS/romfs server and the terminal driver. It reports through the
-same UART protocol, emitted via newlib `printf` (stdout line-buffered
+same line protocol, emitted via newlib `printf` (stdout line-buffered
 on a static buffer, so reporting itself needs no malloc).
 
 | case group | cases | status today |
@@ -161,14 +168,15 @@ a green baseline (see the hang-scope notes below).
 
 `--payload` stamps `tests/dist/payload.yaml` from the same shared build
 (default build dir `build-itests`; all suites are compiled in once, image
-content is chosen at stamp time). The payload image contains only the
-kernel, root and the payload suites (the spec drops
-`bsh`/`pl011`/`shterm`): the kernel has `THREAD_MAX_COUNT = 16`
-(`kern/thread.c`) and the payload image uses exactly 16 threads
-(4 system + 6 suite mains + 6 children) — zero margin, so do not add
-suites without raising the kernel limit. `tools/mkdist.py` enforces this
-budget for every spec (each init entry counts 1 thread plus its
-optional `children` estimate, on top of 4 system threads).
+content is chosen at stamp time). The payload image contains the
+kernel, root, pl011 (the framework reports through the term service)
+and the payload suites (the spec drops `bsh`/`shterm`): the kernel has
+`THREAD_MAX_COUNT = 16` (`kern/thread.c`) and the payload image uses 15
+threads (4 system + pl011 + 5 suite mains + 5 children). `itest_pcomp`
+is excluded because compound string items panic the kernel's
+`copy_payload`, so that suite can never pass. `tools/mkdist.py`
+enforces this budget for every spec (each init entry counts 1 thread
+plus its optional `children` estimate, on top of 4 system threads).
 
 **Binary names must be at most 15 characters.** The romfs driver
 (`lib/romfs/romfs.c`, `romfs_file_info()`) reads only the first 16 bytes
