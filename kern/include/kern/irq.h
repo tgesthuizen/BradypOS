@@ -22,11 +22,44 @@ struct tcb_t;
  *
  * Concurrency: irq_states[] is written by the external-IRQ ISR (latch
  * bit only), by the kernel thread (softirq delivery, syscall
- * attach/detach) and by delete_thread. All scheduler-heap mutations in
- * this kernel happen either with interrupts disabled or in SVC context,
- * which external IRQs (priority 2) cannot preempt (SVCall runs at
- * priority 1); the ISR therefore never races a half-finished heap
- * operation, and the single-word latch store is atomic.
+ * attach/detach) and by delete_thread.
+ *
+ * Interrupt priorities (configured in interrupts_init(), kern/
+ * interrupts.c, before interrupts are enabled): all 32 external IRQs
+ * are programmed to priority 2 via NVIC_IPR -- the same as SysTick --
+ * SVCall runs at priority 1 (SHPR2) and PendSV at priority 3 (SHPR3).
+ * Lower number = higher urgency; an exception can only be preempted by
+ * a strictly higher-priority one.
+ *
+ * Scheduler-heap mutation discipline (why the ISR does none):
+ * - The external-IRQ ISR (external_irq_handler) only masks the NVIC
+ *   line, stores the latch bit, sets the softirq-pending bit and pends
+ *   PendSV (ICSR.PENDSVSET). It performs NO scheduler-heap mutation
+ *   and does not wake the kernel thread itself.
+ * - The kernel thread is woken in schedule_next_thread() (kern/
+ *   thread.c), which runs in PendSV context with interrupts disabled
+ *   (PRIMASK) around every heap/kalarm mutation, so those
+ *   read-modify-writes are atomic against SysTick (priority 2)
+ *   preemption of PendSV (priority 3). PRIMASK in the preemptor would
+ *   NOT make a suspended context's half-finished op atomic -- which is
+ *   why the window is closed on the PendSV side.
+ * - SVC-context heap mutations (__isr_svcall's set_thread_state and
+ *   softirq_schedule) are intentionally unprotected but safe by
+ *   priority: SVCall (priority 1) cannot be preempted by SysTick or
+ *   external IRQs (priority 2) or PendSV (priority 3), and no svc
+ *   instruction executes in handler mode. (NMI/HardFault can preempt
+ *   anything but are fatal anyway.)
+ * - SysTick-ISR heap mutations (unpause_thread, do_ipc_timeout) are
+ *   PRIMASK-wrapped.
+ * - The softirq-pending bit RMW is atomic in practice: its writers
+ *   are SVC context and the external-IRQ ISR, which cannot preempt
+ *   each other, and softirq_execute() clears bits under PRIMASK.
+ *
+ * Known remaining gap (tracked as a separate audit finding, not fixed
+ * here): unprotected heap mutations on the kernel thread in thread
+ * mode (e.g. do_ipc's done-case set_thread_state in kern/syscall/
+ * ipc.c) can be suspended mid-op by SysTick/PendSV preemption; the
+ * preemptor's own PRIMASK does not make the suspended op atomic.
  */
 struct irq_state_t
 {

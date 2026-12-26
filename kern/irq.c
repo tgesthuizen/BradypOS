@@ -99,14 +99,16 @@ void external_irq_handler(unsigned irq)
      * exclusively by the registered handler thread via
      * L4_irq_unmask() after it serviced the hardware. */
     nvic_set_enabled(irq, false);
-    /* Latch the IRQ; delivery is deferred to the kernel thread (SIRQ_IRQ
-     * softirq) to keep this ISR body tiny -- it runs on the 512-byte
-     * main stack. */
+    /* Latch the IRQ, then defer EVERYTHING else to PendSV/kernel-thread
+     * context. This ISR performs no scheduler-heap mutation and no
+     * wake-up: the kernel thread is woken in schedule_next_thread()
+     * (kern/thread.c), which runs in PendSV context with interrupts
+     * disabled. See the concurrency note in kern/include/kern/irq.h.
+     * The ISR body stays tiny because ISRs run on the 512-byte main
+     * stack. */
     irq_states[irq].latched = true;
-    softirq_schedule(SIRQ_IRQ);
-    /* Run the kernel thread now rather than at the next scheduled
-     * context switch. */
-    request_reschedule(NULL);
+    softirq_pend(SIRQ_IRQ);
+    pend_pendsv();
 }
 
 static int irq_control(struct tcb_t *caller_tcb, unsigned op, unsigned irq,

@@ -12,12 +12,21 @@ struct softirq_entry_t
 
 extern void softirq_svc();
 
+/* Pending-softirq bitmask. Writers are SVC context (softirq_schedule)
+ * and the external-IRQ ISR (softirq_pend), which cannot preempt each
+ * other (SVC priority 1 vs IRQ priority 2; no svc instruction executes
+ * in handler mode), and softirq_execute() clears bits under PRIMASK --
+ * so the read-modify-writes on this word are atomic in practice. */
 static volatile int softirq_pending;
 static void (*const softirq_func[SIRQ_LAST])() = {softirq_svc, softirq_irq};
 
+void softirq_pend(enum softirq_type_t type) { softirq_pending |= 1 << type; }
+
+bool softirq_any_pending() { return softirq_pending != 0; }
+
 void softirq_schedule(enum softirq_type_t type)
 {
-    softirq_pending |= 1 << type;
+    softirq_pend(type);
     set_thread_state(get_kernel_tcb(), TS_RUNNABLE);
 }
 
