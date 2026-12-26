@@ -13,6 +13,15 @@ enum thread_state_t
     TS_SVC_BLOCKED,
     TS_RECV_BLOCKED,
     TS_SEND_BLOCKED,
+    /* Send phase of an IPC completed by a partner's receive; the
+     * thread's own receive phase still has to run. Kernel-internal
+     * transient state: invisible to IPC partner walks (they match
+     * TS_SEND_BLOCKED/TS_RECV_BLOCKED only) and never inserted into
+     * the scheduler heap, so the thread can neither be matched again
+     * nor scheduled while its receive phase is pending. Cleared
+     * within the same syscall by the iterative completion drain in
+     * syscall_ipc() (kern/syscall/ipc.c). */
+    TS_IPC_COMPLETING,
     TS_PAUSED,
 };
 
