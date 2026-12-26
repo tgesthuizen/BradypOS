@@ -896,11 +896,10 @@ static void zero_timeout_actor_fn(void *arg)
     {
         const unsigned long t0 = itest_clock();
         const L4_msg_tag_t tag =
-            phase == 0
-                ? L4_ipc(zt_main_id, L4_NILTHREAD,
-                         L4_timeouts(L4_zero_time, L4_zero_time), &from)
-                : L4_ipc(L4_NILTHREAD, zt_main_id,
-                         L4_timeouts(L4_zero_time, L4_zero_time), &from);
+            phase == 0 ? L4_ipc(zt_main_id, L4_NILTHREAD,
+                                L4_timeouts(L4_zero_time, L4_zero_time), &from)
+                       : L4_ipc(L4_NILTHREAD, zt_main_id,
+                                L4_timeouts(L4_zero_time, L4_zero_time), &from);
         zt_delta = itest_clock() - t0;
         zt_tag_raw = tag.raw;
         zt_err = L4_error_code();
@@ -962,8 +961,8 @@ static void zero_success_actor_fn(void *arg)
 {
     (void)arg;
     L4_thread_id from;
-    const L4_msg_tag_t tag =
-        L4_ipc(L4_NILTHREAD, zt_main_id, L4_timeouts(L4_never, L4_never), &from);
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, zt_main_id,
+                                    L4_timeouts(L4_never, L4_never), &from);
     zs_tag_raw = tag.raw;
     zs_done = 1;
     for (;;)
@@ -995,9 +994,8 @@ static void case_zero_timeout_poll_success(void)
     L4_load_mr(1, 77);
     L4_thread_id from;
     const unsigned long t0 = itest_clock();
-    const L4_msg_tag_t tag =
-        L4_ipc(actor, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
-               &from);
+    const L4_msg_tag_t tag = L4_ipc(
+        actor, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time), &from);
     const unsigned long delta = itest_clock() - t0;
     ITEST_CHECK_MSG(!L4_ipc_failed(tag),
                     "zero-timeout send failed although partner was ready");
@@ -1052,9 +1050,8 @@ static void cycle_child_fn(void *arg)
     L4_set_msg_tag(
         (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_CYCLE});
     L4_load_mr(1, slot);
-    const L4_msg_tag_t tag =
-        L4_ipc(L4_ANYLOCALTHREAD, L4_ANYLOCALTHREAD,
-               L4_timeouts(L4_never, L4_never), &from);
+    const L4_msg_tag_t tag = L4_ipc(L4_ANYLOCALTHREAD, L4_ANYLOCALTHREAD,
+                                    L4_timeouts(L4_never, L4_never), &from);
     unsigned v = 0;
     L4_store_mr(1, &v);
     cyc_tag_raw[slot] = tag.raw;
@@ -1107,9 +1104,8 @@ static void case_anylocal_send_cycle(void)
 
     L4_thread_id from;
     const unsigned long t0 = itest_clock();
-    const L4_msg_tag_t tag =
-        L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
-               L4_timeouts(L4_never, TIMEOUT_200T), &from);
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+                                    L4_timeouts(L4_never, TIMEOUT_200T), &from);
     const unsigned long delta = itest_clock() - t0;
     ITEST_CHECK_MSG(!L4_ipc_failed(tag), "cycle probe failed");
     ITEST_CHECK_MSG(delta <= TICKS_50, "cycle probe not immediate");
