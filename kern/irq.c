@@ -13,6 +13,49 @@
  * boot: handler == L4_NILTHREAD (unregistered), latched == false. */
 static struct irq_state_t irq_states[L4_IRQ_COUNT];
 
+/* Defined below; forward-declared so the naked wrapper's asm reference
+ * resolves within this translation unit. */
+static __attribute__((used)) void external_irq_handler(unsigned irq);
+
+/* Single entry point for all 32 external IRQs (referenced by the
+ * vector table in kern/vector.c): the IRQ number is read from IPSR.
+ *
+ * LTO note: this naked wrapper and its C body live in the SAME
+ * translation unit, with the body static __attribute__((used)) -- the
+ * proven DECLARE_ISR pattern (kern/include/kern/interrupts.h). When
+ * the wrapper lived in kern/vector.c, the asm-only cross-TU reference
+ * to external_irq_handler was invisible to the LTO plugin and the
+ * optimized (LTO) kernel link failed with "undefined reference to
+ * 'external_irq_handler'" / "dangerous relocation". The wrapper must
+ * stay global (the vector table references it from C); only the C
+ * body is TU-local. The body is tiny (mask + latch + softirq pend +
+ * PendSV pend) because ISRs run on the 512-byte main stack; delivery
+ * happens on the kernel thread. */
+__attribute__((naked)) void isr_external_irq()
+{
+    __asm__ volatile("mrs r0, ipsr\n\t"
+                     "sub r0, #16\n\t"
+                     ".global unhandled_user_irq_num_in_r0\n"
+                     ".hidden unhandled_user_irq_num_in_r0\n"
+                     "unhandled_user_irq_num_in_r0:\n\t"
+                     /* Save the user GOT base (r9) and lr, restore the
+                      * kernel GOT base, call the C handler with the IRQ
+                      * number in r0. */
+                     "movs r1, r9\n\t"
+                     "push {r1, lr}\n\t"
+                     "ldr r1, =" KERN_STACK_REGION_BASE_STR "\n\t"
+                     "ldr r1, [r1]\n\t"
+                     "mov r9, r1\n\t"
+                     "bl external_irq_handler\n\t"
+                     "pop {r1}\n\t"
+                     "movs r9, r1\n\t"
+                     "pop {pc}\n\t"
+                     ".pool\n\t"
+                     :
+                     :
+                     : "r0", "r1");
+}
+
 bool irq_registered_to(const struct tcb_t *thread, unsigned irq)
 {
     return irq_states[irq].handler == thread->global_id;
@@ -90,7 +133,7 @@ void softirq_irq()
     }
 }
 
-void external_irq_handler(unsigned irq)
+static __attribute__((used)) void external_irq_handler(unsigned irq)
 {
     /* Mask the line at the NVIC first: external IRQs are
      * level-triggered, so an unmasked line would re-enter this ISR

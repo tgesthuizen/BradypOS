@@ -73,12 +73,6 @@ struct irq_state_t
     bool latched;
 };
 
-/* C body of the external-IRQ ISR, called from isr_external_irq
- * (kern/vector.c) with the IRQ number in r0. Runs on the main stack:
- * masks the NVIC line, latches the IRQ and defers delivery to the
- * kernel thread via the SIRQ_IRQ softirq. */
-void external_irq_handler(unsigned irq);
-
 /* SIRQ_IRQ softirq handler (kernel thread context): delivers latched
  * IRQs whose registered handler is currently blocked in a compatible
  * receive. */
