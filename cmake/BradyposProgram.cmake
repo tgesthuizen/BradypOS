@@ -1,7 +1,7 @@
 # BradyposProgram.cmake -- helper for building standard C (newlib)
 # programs on BradypOS.
 #
-# bradypos_add_standard_program(target [DIST_DIR dir] sources...)
+# bradypos_add_standard_program(target [DIST_DIR dir] [LIBS lib...] sources...)
 #
 # Builds a standard C program against the pure-cmake newlib sysroot
 # (lib/newlib) with the BradypOS program ABI:
@@ -12,6 +12,10 @@
 #   * links the newlib syscall layer (lib/newlib-bradypos: terminal I/O
 #     on fds 0/1/2, VFS file I/O on the other fds, mmap/malloc via
 #     root's page allocator),
+#   * links any extra libraries named in LIBS (placed INSIDE the rescan
+#     group, before newlib_bradypos, so their references to malloc &
+#     friends resolve -- a plain target_link_libraries() call appends
+#     after the group and would leave them undefined),
 #   * links newlib libc/libm from the build-tree sysroot (headers from
 #     sysroot/include),
 #   * applies the exact standard userspace link recipe (rom_app.ld via
@@ -31,7 +35,7 @@
 # needed.
 
 function(bradypos_add_standard_program target)
-  cmake_parse_arguments(PROG "" "DIST_DIR" "" ${ARGN})
+  cmake_parse_arguments(PROG "" "DIST_DIR" "LIBS" ${ARGN})
   set(sources ${PROG_UNPARSED_ARGUMENTS})
   if(NOT DEFINED PROG_DIST_DIR)
     set(PROG_DIST_DIR "bin")
@@ -53,12 +57,17 @@ function(bradypos_add_standard_program target)
   # other, so the linker must rescan the group until it stabilizes.
   # newlib_sysroot only carries the sysroot include directories; the
   # archive targets are listed directly so they land inside the group.
+  # Extra LIBS go first inside the group (see the header comment).
+  set(_bradypos_group_libs newlib_bradypos newlib_libc newlib_libm)
+  if(PROG_LIBS)
+    list(PREPEND _bradypos_group_libs ${PROG_LIBS})
+  endif()
   target_link_libraries(
     ${target}
     PRIVATE
     $<TARGET_OBJECTS:newlib_bradypos_crt0>
     newlib_sysroot
-    "$<LINK_GROUP:BRADYPOS_RESCAN,newlib_bradypos,newlib_libc,newlib_libm>"
+    "$<LINK_GROUP:BRADYPOS_RESCAN,${_bradypos_group_libs}>"
   )
 
   # Same link recipe as the native userspace programs (usr/*) and the
