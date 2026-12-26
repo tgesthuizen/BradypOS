@@ -31,6 +31,16 @@
  *    below. The local_id_ipc case substitutes a find_ipc_partner_anylocal
  *    test with three siblings.
  *
+ * 4. zero-timeout wedge (kern/syscall/ipc.c set_thread_timeout, fixed in
+ *    3de2b8024): L4_is_time_equal() compares time values and both
+ *    L4_never and L4_zero_time have mantissa 0, so the L4_never check
+ *    matched a zero timeout first and the IPC blocked forever with no
+ *    kalarm event registered. The kernel now compares the raw encoding:
+ *    raw 0 is L4_never, any other zero-mantissa duration polls and
+ *    fails immediately with a timeout error when the phase cannot
+ *    complete. Cases: zero_send_timeout_poll, zero_recv_timeout_poll,
+ *    zero_timeout_poll_success.
+ *
  * Local-id finding (research result, why no case addresses children by
  * local id): tcb->local_id is set to the UTCB location at create
  * (kern/syscall/thread_control.c: local_id = utcb_location). The
@@ -60,9 +70,13 @@
  * { m:10, e:5, point:1 }; the kernel converts a relative timeout to
  * systick ticks as (m << e) / 10 (kern/syscall/ipc.c set_thread_timeout;
  * one systick tick = 10 ms, kern/systick.c). L4_never (raw 0) registers
- * no event, and L4_is_time_equal() (lib/l4/schedule.c) treats any m == 0
- * value as equal to L4_never, so every finite timeout here uses m > 0 and
- * point == 0 (the kernel panics on timepoints). Encodings used (m << e is
+ * no event and waits forever; any other zero-mantissa encoding is a
+ * zero timeout and polls -- the kernel compares the raw encoding in
+ * set_thread_timeout() because L4_is_time_equal() (lib/l4/schedule.c)
+ * cannot distinguish the two (both adjust to value 0). Every finite
+ * timeout here uses m > 0 and point == 0 (the kernel panics on
+ * timepoints); the zero-timeout poll behavior itself is covered by the
+ * zero_*_timeout_poll cases. Encodings used (m << e is
  * always an exact multiple of 10):
  *   50 ticks:  m = 500,  e = 0   (raw 500)
  *   100 ticks: m = 1000, e = 0   (raw 1000)
@@ -821,6 +835,178 @@ static void case_local_id_ipc(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Zero-timeout polls (bug 4: a zero timeout wedged the caller forever)       */
+/* ------------------------------------------------------------------------- */
+
+/* Polls L4_schedule (bounded by POLL_BOUND ticks) until the child shows
+ * the wanted tstate. Returns true when the state was seen. */
+static bool child_tstate_is(L4_thread_id child, unsigned want)
+{
+    const unsigned long t0 = itest_clock();
+    unsigned long waited = 0;
+    while (waited < POLL_BOUND)
+    {
+        unsigned old_ctrl;
+        const unsigned st = L4_schedule(child, (unsigned)-1, (unsigned)-1,
+                                        (unsigned)-1, (unsigned)-1, &old_ctrl);
+        if (st == want)
+            return true;
+        if (st == L4_tstate_error)
+            return false;
+        waited = itest_clock() - t0;
+    }
+    return false;
+}
+
+/* Zero-timeout actor control (zero_*_timeout_poll cases). */
+static volatile L4_thread_id zt_main_id;
+static volatile unsigned zt_go;
+static volatile unsigned zt_done;
+static volatile unsigned zt_tag_raw;
+static volatile unsigned zt_err;
+static volatile unsigned long zt_delta;
+
+/* Zero-timeout poll actor: on zt_go, issues an IPC whose active phase
+ * uses L4_zero_time against main, which is busy-polling and therefore
+ * verifiably not ready, records the result, then parks. A correct
+ * kernel returns immediately with the error indicator and a timeout
+ * error in the active phase; the old kernel mistook the zero timeout
+ * for L4_never and blocked the actor forever (it never records, main's
+ * bounded poll expires and the case fails). arg: 0 = active send phase
+ * to main, 1 = active receive phase from main. */
+static void zero_timeout_actor_fn(void *arg)
+{
+    const unsigned phase = (unsigned)arg;
+    L4_thread_id from;
+    const unsigned long start = itest_clock();
+    while (!zt_go && itest_clock() - start < GO_BOUND)
+        ;
+    if (zt_go)
+    {
+        const unsigned long t0 = itest_clock();
+        const L4_msg_tag_t tag =
+            phase == 0
+                ? L4_ipc(zt_main_id, L4_NILTHREAD,
+                         L4_timeouts(L4_zero_time, L4_zero_time), &from)
+                : L4_ipc(L4_NILTHREAD, zt_main_id,
+                         L4_timeouts(L4_zero_time, L4_zero_time), &from);
+        zt_delta = itest_clock() - t0;
+        zt_tag_raw = tag.raw;
+        zt_err = L4_error_code();
+        zt_done = 1;
+    }
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+/* Shared driver for the zero-timeout poll-failure cases. */
+static void run_zero_timeout_poll(unsigned phase)
+{
+    zt_main_id = L4_my_global_id();
+    zt_go = 0;
+    zt_done = 0;
+    zt_tag_raw = 0;
+    zt_err = 0;
+    zt_delta = 0;
+    const L4_thread_id actor =
+        itest_thread_spawn(1, zero_timeout_actor_fn, (void *)phase);
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "zero-timeout actor spawn failed");
+    if (actor == L4_NILTHREAD)
+        return;
+
+    /* Release the actor; main keeps busy-polling (never blocked), so
+     * the actor's partner is verifiably not ready. */
+    const unsigned long t0 = itest_clock();
+    zt_go = 1;
+    unsigned long waited = 0;
+    while (!zt_done && waited < POLL_BOUND)
+        waited = itest_clock() - t0;
+    ITEST_CHECK_MSG(zt_done == 1, "zero timeout blocked the caller");
+    if (zt_done == 1)
+    {
+        const L4_msg_tag_t tag = {.raw = zt_tag_raw};
+        ITEST_CHECK_MSG(L4_ipc_failed(tag),
+                        "zero-timeout poll returned without error flag");
+        ITEST_CHECK_MSG(((zt_err >> 1) & 7) == L4_ipc_error_timeout,
+                        "zero-timeout poll wrong error code");
+        ITEST_CHECK_MSG((zt_err & 1) == phase,
+                        "zero-timeout poll reported wrong phase");
+        ITEST_CHECK_MSG(zt_delta <= TICKS_50,
+                        "zero-timeout poll did not return immediately");
+    }
+    ITEST_CHECK_MSG(itest_thread_delete(1), "zero-timeout actor delete failed");
+}
+
+static void case_zero_send_timeout_poll(void) { run_zero_timeout_poll(0); }
+
+static void case_zero_recv_timeout_poll(void) { run_zero_timeout_poll(1); }
+
+/* Poll-success actor: recv-blocks from main until main's zero-timeout
+ * send arrives, records the tag, then parks. */
+static volatile unsigned zs_done;
+static volatile unsigned zs_tag_raw;
+
+static void zero_success_actor_fn(void *arg)
+{
+    (void)arg;
+    L4_thread_id from;
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, zt_main_id, L4_timeouts(L4_never, L4_never), &from);
+    zs_tag_raw = tag.raw;
+    zs_done = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+/* A zero timeout must still succeed when the phase CAN complete
+ * immediately: the actor is verifiably recv-blocked from main, so
+ * main's zero-timeout send must deliver right away. Guards against a
+ * "fix" that rejects zero timeouts outright instead of polling.
+ * Targets bug 4. */
+static void case_zero_timeout_poll_success(void)
+{
+    zt_main_id = L4_my_global_id();
+    zs_done = 0;
+    zs_tag_raw = 0;
+    const L4_thread_id actor =
+        itest_thread_spawn(1, zero_success_actor_fn, NULL);
+    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "zero-success actor spawn failed");
+    if (actor == L4_NILTHREAD)
+        return;
+
+    ITEST_CHECK_MSG(child_tstate_is(actor, L4_tstate_pending_recv),
+                    "zero-success actor never recv-blocked");
+
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_REQ});
+    L4_load_mr(1, 77);
+    L4_thread_id from;
+    const unsigned long t0 = itest_clock();
+    const L4_msg_tag_t tag =
+        L4_ipc(actor, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
+               &from);
+    const unsigned long delta = itest_clock() - t0;
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "zero-timeout send failed although partner was ready");
+    ITEST_CHECK_MSG(delta <= TICKS_50, "zero-timeout send not immediate");
+
+    const unsigned long p0 = itest_clock();
+    unsigned long waited = 0;
+    while (!zs_done && waited < POLL_BOUND)
+        waited = itest_clock() - p0;
+    ITEST_CHECK_MSG(zs_done == 1, "zero-success actor never woke");
+    if (zs_done == 1)
+    {
+        const L4_msg_tag_t atag = {.raw = zs_tag_raw};
+        ITEST_CHECK_MSG(!L4_ipc_failed(atag) && atag.label == LABEL_REQ,
+                        "zero-success actor received wrong message");
+    }
+    ITEST_CHECK_MSG(itest_thread_delete(1), "zero-success actor delete failed");
+}
+
+/* ------------------------------------------------------------------------- */
 /* Suite                                                                      */
 /* ------------------------------------------------------------------------- */
 
@@ -833,6 +1019,9 @@ void itest_suite_main(void)
         {"timeout_early_wakeup_pause", case_timeout_early_wakeup_pause},
         {"pause_after_early_timeout", case_pause_after_early_timeout},
         {"local_id_ipc", case_local_id_ipc},
+        {"zero_send_timeout_poll", case_zero_send_timeout_poll},
+        {"zero_recv_timeout_poll", case_zero_recv_timeout_poll},
+        {"zero_timeout_poll_success", case_zero_timeout_poll_success},
     };
     itest_run("itest_kipc", cases, sizeof(cases) / sizeof(cases[0]));
 }
