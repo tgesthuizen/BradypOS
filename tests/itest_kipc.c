@@ -1189,8 +1189,19 @@ static void case_timepoint_timeout_error(void)
  * op lets the preemptor's own heap ops interleave and corrupts the
  * scheduler heap or kalarm list -- expected fail-before mode: wedge,
  * panic or mis-scheduling (runner timeout/fault or cascading case
- * failures), not a clean wrong result. Whether the race reproduces
- * within a bounded run is timing-dependent; see the case report. */
+ * failures), not a clean wrong result. Reproduction status (honest):
+ * NOT reproduced on the unpatched base kernel (588202a95) in the
+ * rp2040js emulator -- 4 runs, two workload designs (this ping-pong +
+ * churn at 400 and 3000 rounds; a timeout-firing variant where both
+ * sides block on 5-tick timeouts so do_ipc_timeout() mutates the heap
+ * from ISR context, at 300 and 2000 rounds). The emulator is
+ * deterministic, so each run is one sample; the mid-RMW window is
+ * small relative to the tick period and a hit only corrupts for
+ * specific interleavings. The fix is therefore verified by
+ * construction (the call-site audit and wraps, see
+ * kern/include/kern/irq.h) plus absence of regressions, not by an
+ * observed fail-before; reproducing the race likely needs real
+ * hardware or a fault-injection harness. */
 #define RESCHED_STRESS_ROUNDS 400
 #define RESCHED_STRESS_CHURN_EVERY 25
 
