@@ -386,6 +386,25 @@ struct tcb_t *get_current_thread()
     return &tcb_store[current_thread_idx];
 }
 
+/* Strong kernel definition of L4_my_utcb(). libl4's weak default
+ * (lib/l4/utcb.c) returns &__utcb, a symbol only userspace binaries
+ * provide. The kernel links libl4.a for helpers like L4_thread_no();
+ * extracting lib/l4/thread.c.obj drags in its L4_my_global_id, which
+ * references L4_my_utcb, which makes the linker extract utcb.c.obj and
+ * its undefined __utcb reference. Non-LTO links survive because
+ * --gc-sections drops that dead chain (per-function sections); the LTO
+ * backend emits monolithic .text in its ltrans objects, so GC cannot
+ * drop it and Debug+LTO fails to link. Defining L4_my_utcb here keeps
+ * utcb.c.obj out of the kernel link entirely. In kernel context "my
+ * UTCB" is the current thread's UTCB. Note: include/l4/utcb.h declares
+ * the function __attribute__((const)), which this definition does not
+ * honor (it reads scheduler state); no kernel code calls it today. */
+L4_utcb_t *L4_my_utcb()
+{
+    struct tcb_t *const current = get_current_thread();
+    return current ? current->utcb : NULL;
+}
+
 static __attribute__((used)) struct thread_context_t *get_current_ctx()
 {
     struct tcb_t *current_thread = get_current_thread();
