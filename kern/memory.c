@@ -61,6 +61,17 @@ struct as_t *create_as(struct tcb_t *owner)
     return result;
 }
 
+void free_as(struct as_t *as)
+{
+    const unsigned idx = as - as_pool;
+    kassert(idx < MAX_ADDRESS_SPACES);
+    kassert((as_allocated & (1u << idx)) != 0);
+    kassert(as->ref_count == 0);
+    as_allocated &= ~(1u << idx);
+    as->first_thread = NULL;
+    as->utcb_page = L4_nilpage;
+}
+
 static __attribute__((used)) void __isr_hardfault(unsigned lr)
 {
     dbg_log(DBG_INTERRUPT, "Executing HardFault\n");

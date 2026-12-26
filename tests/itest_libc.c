@@ -41,6 +41,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Minimal L4 declarations for case_my_global_id. The standard-program
+ * build deliberately does not add the l4 include path (the newlib
+ * sysroot must come first in the include order), and only these two
+ * symbols are needed; both are provided by lib/l4 sources compiled into
+ * newlib_bradypos. */
+typedef unsigned L4_thread_id;
+extern L4_thread_id L4_my_global_id(void);
+extern unsigned char __utcb[]; /* only the address is used */
+
 /* ----- mini reporting framework (same wire protocol as itest.h) -------- */
 
 #define SUITE "itest_libc"
@@ -449,6 +458,38 @@ static const char *case_stat_path(void)
     errno = 0;
     if (stat("/etc/no-such-file", &st) != -1 || errno != ENOENT)
         return "stat of nonexistent path did not return ENOENT";
+    return NULL;
+}
+
+/* ----- thread identity case (pager start protocol / UTCB hygiene) ------ */
+
+/* L4_my_global_id() reads the UTCB global_id word, which the kernel
+ * initializes via write_utcb() when the thread is created. Root's pager
+ * start protocol (usr/root/exec.c) used to write the loaded UTCB address
+ * at [&__sp] when starting a program; for standard C programs __sp ==
+ * __utcb (lib/newlib-bradypos/data.S places __utcb exactly at __sp), so
+ * that write clobbered the UTCB's first word -- global_id -- with the
+ * UTCB address itself. Every standard C program therefore saw a garbage
+ * L4_my_global_id(); its exit path then failed to delete its own thread
+ * (L4_thread_control targeted a nonexistent id), leaving a zombie thread
+ * spinning in the exit loop -- which is what wedged the sequential test
+ * distribution after this suite ran. */
+static const char *case_my_global_id(void)
+{
+    const L4_thread_id id = L4_my_global_id();
+    /* Valid global ids are L4_global_id(number, 1) = (number << 14) | 1:
+     * the version occupies the low 14 bits (bit 14 already belongs to
+     * the thread number), so the low 14 bits must be exactly 1. The
+     * clobbered value is the UTCB address: 512-aligned, so its low 14
+     * bits are a multiple of 512 and can never be 1. */
+    if ((id & 0x3fff) != 1)
+        return "global_id version field != 1 (UTCB global_id clobbered?)";
+    if ((id >> 14) < 0x40)
+        return "global_id thread number below L4_USER_THREAD_START";
+    if ((id >> 14) >= 0x1000)
+        return "global_id thread number implausibly large";
+    if (id == (L4_thread_id)(unsigned)&__utcb[0])
+        return "global_id equals the UTCB address (clobbered)";
     return NULL;
 }
 
@@ -1000,6 +1041,10 @@ static const struct libc_case cases[] = {
     {"dirent_pool_exhaustion", case_dirent_pool_exhaustion},
     {"dirent_readdir_r", case_dirent_readdir_r},
     {"dirent_bad_args", case_dirent_bad_args},
+    /* Thread identity: L4_my_global_id() must not be clobbered by the
+     * pager start protocol (regression test for the UTCB global_id
+     * clobber, see case_my_global_id). */
+    {"my_global_id", case_my_global_id},
     /* Memory: malloc works (grant items delivered), see header. */
     {"free_null_noop", case_free_null_noop},
     {"malloc_free", case_malloc_free},

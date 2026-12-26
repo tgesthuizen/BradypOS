@@ -377,16 +377,20 @@ by the regression suites `itest_kthread` and `itest_kipc`:
    current thread. Fixed; covered by `itest_kipc` and `itest_kthread`'s
    `hardfault_kill` case.
 
-**Still open:**
+**Fixed on branch fix/spawn-lifecycle:**
 
-- **Root's start protocol clobbers the UTCB** (`usr/root/exec.c`):
-  `*sp-- = utcb; *sp-- = got;` (post-decrement) writes the UTCB
-  address at `[__sp]`; for binaries whose `__sp` coincides with
-  `__utcb` (including `usr/bsh` and `usr/pl011`) this overwrites the
-  UTCB `global_id` field that `write_utcb()` initialized. Existing
-  programs never read `global_id`, so the bug is latent. The test
-  framework's `data.s` keeps slack between `__sp` and `__utcb` to
-  avoid it.
+- **Root's start protocol clobbered the UTCB** (`usr/root/exec.c`):
+  the old `*sp-- = utcb; *sp-- = got;` sequence wrote the UTCB address
+  at `[__sp]`; for binaries whose `__sp` coincides with `__utcb`
+  (all newlib programs, and `usr/bsh`/`usr/pl011` when their .bss
+  lands 512-aligned) this overwrote the UTCB `global_id` field that
+  `write_utcb()` initialized, so `L4_my_global_id()` returned garbage
+  and every newlib program's exit path failed to delete its own
+  thread (leaving a zombie that wedged the sequential distribution).
+  Fixed by placing the protocol words at `[__sp - 8]`/`[__sp - 4]`
+  (below `__sp`, inside the stack area) and by kernel/root-side
+  overlap validation; covered by `itest_libc.my_global_id` and
+  `itest_kthread.spawn_frame_write`.
 
 ## CI
 
