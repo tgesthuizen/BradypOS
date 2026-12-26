@@ -107,9 +107,25 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
                                      .flags = 0,
                                      .label = msg_tag.label}
                           .raw;
-    unsigned *const to_sp = (unsigned *)to->ctx.sp;
-    to_sp[THREAD_CTX_STACK_R0] =
-        (to->as == from->as) ? from->local_id : from->global_id;
+    /* Deliver the sender id in the receiver's saved exception frame (the
+     * r0 slot the receiver's syscall returns with) -- but ONLY when the
+     * receiver actually has a valid saved frame. ctx.sp is written by
+     * switch_context() on every switch-out and by pager_start_thread()
+     * when a thread is started; threads in TS_INACTIVE or TS_ACTIVE have
+     * never run, so their ctx.sp is uninitialized -- on a recycled TCB
+     * slot it still holds the previous tenant's stack pointer, and
+     * writing through it corrupts arbitrary memory. This path is reached
+     * with a TS_ACTIVE receiver on every spawn: root's map-item message
+     * (usr/root/exec.c) precedes the pager start message and fails the
+     * start-tag check below, falling through to copy_payload(). The
+     * payload delivery above still happens; only the frame write is
+     * skipped, because a never-started thread has no frame to update. */
+    if (to->state != TS_INACTIVE && to->state != TS_ACTIVE)
+    {
+        unsigned *const to_sp = (unsigned *)to->ctx.sp;
+        to_sp[THREAD_CTX_STACK_R0] =
+            (to->as == from->as) ? from->local_id : from->global_id;
+    }
     return L4_ipc_error_none;
 }
 
@@ -272,11 +288,37 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
     return true;
 }
 
-static void pager_start_thread(struct tcb_t *pager, struct tcb_t *target)
+/* Start a TS_ACTIVE thread on its pager's start message (tag u=2, t=0,
+ * label=0, mr[1]=entry point, mr[2]=stack pointer). The exception frame
+ * is placed at [mr[2] - 32, mr[2]) and the ABI's two protocol words live
+ * at [mr[2], mr[2] + 8) (popped as {utcb, got} by the entry point).
+ *
+ * Returns 0 on success, -1 when any of those writes would overlap the
+ * target's UTCB: starting the thread would then corrupt UTCB fields
+ * (e.g. global_id, which L4_my_global_id() reads) instead of failing
+ * cleanly. Without an MMU the kernel cannot prevent the pager from
+ * writing anywhere, but it can refuse to place its own frame there. */
+static int pager_start_thread(struct tcb_t *pager, struct tcb_t *target)
 {
+    const unsigned mr2 = pager->utcb->mr[2];
+    const unsigned write_lo =
+        mr2 - THREAD_CTX_STACK_WORD_COUNT * sizeof(unsigned);
+    const unsigned write_hi = mr2 + 2 * sizeof(unsigned);
+    if (target->utcb != NULL)
+    {
+        const unsigned utcb_lo = (unsigned)target->utcb;
+        const unsigned utcb_hi = utcb_lo + L4_UTCB_SIZE;
+        if (write_lo < utcb_hi && write_hi > utcb_lo)
+        {
+            dbg_log(DBG_IPC,
+                    "Refusing pager start of thread %#08x: start frame "
+                    "[%#08x, %#08x) overlaps its UTCB [%#08x, %#08x)\n",
+                    target->global_id, write_lo, write_hi, utcb_lo, utcb_hi);
+            return -1;
+        }
+    }
     // Thread start message
-    target->ctx.sp =
-        pager->utcb->mr[2] - THREAD_CTX_STACK_WORD_COUNT * sizeof(unsigned);
+    target->ctx.sp = mr2 - THREAD_CTX_STACK_WORD_COUNT * sizeof(unsigned);
     target->ctx.ret = EXCEPTION_RETURN_TO_THREAD_ON_PROCESS_STACK;
     unsigned *const sp = (unsigned *)target->ctx.sp;
     sp[THREAD_CTX_STACK_PC] = pager->utcb->mr[1];
@@ -284,6 +326,7 @@ static void pager_start_thread(struct tcb_t *pager, struct tcb_t *target)
     disable_interrupts();
     set_thread_state(target, TS_RUNNABLE);
     enable_interrupts();
+    return 0;
 }
 
 static inline void set_ipc_error(struct tcb_t *target)
@@ -343,7 +386,19 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
             const L4_msg_tag_t tag = {.raw = target->utcb->mr[0]};
             if (tag.flags == 0 && tag.label == 0 && tag.t == 0 && tag.u == 2)
             {
-                pager_start_thread(target, to_tcb);
+                if (pager_start_thread(target, to_tcb) != 0)
+                {
+                    /* The start frame would overlap the target's UTCB;
+                     * refuse the start and report an IPC error to the
+                     * pager instead of corrupting the UTCB. */
+                    target->utcb->error =
+                        (L4_ipc_error_t){.p = 0,
+                                         .err = L4_ipc_error_message_overflow,
+                                         .offset = 0}
+                            .raw;
+                    set_ipc_error(target);
+                    return ipc_phase_error;
+                }
                 return ipc_phase_done;
             }
             dbg_log(DBG_IPC, "Initiating IPC between thread %#08x and %#08x\n",
