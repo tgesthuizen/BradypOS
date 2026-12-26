@@ -1124,8 +1124,7 @@ static void case_timepoint_timeout_error(void)
     const L4_msg_tag_t stag = L4_ipc(partner, L4_NILTHREAD,
                                      L4_timeouts(TIMEPOINT_T, L4_never), &from);
     const unsigned long sdelta = itest_clock() - t0;
-    ITEST_CHECK_MSG(L4_ipc_failed(stag),
-                    "timepoint send did not fail cleanly");
+    ITEST_CHECK_MSG(L4_ipc_failed(stag), "timepoint send did not fail cleanly");
     ITEST_CHECK_MSG(((L4_error_code() >> 1) & 7) == L4_ipc_error_timeout &&
                         (L4_error_code() & 1) == 0,
                     "timepoint send reported wrong error code/phase");
@@ -1137,8 +1136,7 @@ static void case_timepoint_timeout_error(void)
     const L4_msg_tag_t rtag = L4_ipc(L4_NILTHREAD, partner,
                                      L4_timeouts(L4_never, TIMEPOINT_T), &from);
     const unsigned long rdelta = itest_clock() - t1;
-    ITEST_CHECK_MSG(L4_ipc_failed(rtag),
-                    "timepoint recv did not fail cleanly");
+    ITEST_CHECK_MSG(L4_ipc_failed(rtag), "timepoint recv did not fail cleanly");
     ITEST_CHECK_MSG(((L4_error_code() >> 1) & 7) == L4_ipc_error_timeout &&
                         (L4_error_code() & 1) == 1,
                     "timepoint recv reported wrong error code/phase");
@@ -1152,8 +1150,7 @@ static void case_timepoint_timeout_error(void)
     unsigned long waited = 0;
     while (itest_clock() == t2 && waited < POLL_BOUND)
         waited = itest_clock() - t2;
-    ITEST_CHECK_MSG(itest_clock() > t2,
-                    "timepoint IPCs wedged the machine");
+    ITEST_CHECK_MSG(itest_clock() > t2, "timepoint IPCs wedged the machine");
 
     tp_go = 1;
     waited = 0;
@@ -1163,8 +1160,7 @@ static void case_timepoint_timeout_error(void)
     ITEST_CHECK_MSG(tp_done == 1, "timepoint partner never released");
     ITEST_CHECK_MSG(itest_thread_delete(1), "timepoint partner delete failed");
 
-    const L4_thread_id probe =
-        itest_thread_spawn(2, timepoint_probe_fn, NULL);
+    const L4_thread_id probe = itest_thread_spawn(2, timepoint_probe_fn, NULL);
     ITEST_CHECK_MSG(probe != L4_NILTHREAD, "timepoint probe spawn failed");
     if (probe != L4_NILTHREAD)
     {
@@ -1207,16 +1203,14 @@ static void resched_echo_child_fn(void *arg)
     L4_thread_id from;
     for (int i = 0; i < RESCHED_STRESS_ROUNDS; ++i)
     {
-        const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, parent,
-                                        L4_timeouts(L4_never, TIMEOUT_100T),
-                                        &from);
+        const L4_msg_tag_t tag = L4_ipc(
+            L4_NILTHREAD, parent, L4_timeouts(L4_never, TIMEOUT_100T), &from);
         if (L4_ipc_failed(tag) || tag.label != LABEL_RSPING)
             itest_thread_exit(1);
-        L4_set_msg_tag((L4_msg_tag_t){.u = 0, .t = 0, .flags = 0,
-                                      .label = LABEL_RSPONG});
-        const L4_msg_tag_t stag = L4_ipc(parent, L4_NILTHREAD,
-                                         L4_timeouts(TIMEOUT_100T, L4_never),
-                                         &from);
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_RSPONG});
+        const L4_msg_tag_t stag = L4_ipc(
+            parent, L4_NILTHREAD, L4_timeouts(TIMEOUT_100T, L4_never), &from);
         if (L4_ipc_failed(stag))
             itest_thread_exit(2);
     }
@@ -1231,9 +1225,10 @@ static void resched_churn_child_fn(void *arg)
 
 static void case_ipc_resched_stress(void)
 {
-    const L4_thread_id echo = itest_thread_spawn(
-        1, resched_echo_child_fn, (void *)L4_my_global_id());
-    ITEST_CHECK_MSG(echo != L4_NILTHREAD, "ipc_resched_stress: echo spawn failed");
+    const L4_thread_id echo =
+        itest_thread_spawn(1, resched_echo_child_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(echo != L4_NILTHREAD,
+                    "ipc_resched_stress: echo spawn failed");
     if (echo == L4_NILTHREAD)
         return;
 
@@ -1248,9 +1243,8 @@ static void case_ipc_resched_stress(void)
         L4_set_msg_tag(
             (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_RSPING});
         L4_thread_id from;
-        const L4_msg_tag_t tag = L4_ipc(echo, echo,
-                                        L4_timeouts(TIMEOUT_100T, TIMEOUT_100T),
-                                        &from);
+        const L4_msg_tag_t tag =
+            L4_ipc(echo, echo, L4_timeouts(TIMEOUT_100T, TIMEOUT_100T), &from);
         if (L4_ipc_failed(tag) || tag.label != LABEL_RSPONG)
             ++ipc_failures;
 

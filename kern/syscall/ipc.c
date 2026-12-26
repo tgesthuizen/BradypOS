@@ -620,6 +620,31 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
     panic("Invalid case encountered in %s\n", __FUNCTION__);
 }
 
+/* CONCURRENCY -- thread-mode heap mutations: the syscall handlers run
+ * on the kernel thread in thread mode, where PendSV (priority 3,
+ * pended every 10 ticks by the reschedule kalarm event) and SysTick /
+ * the external IRQs (priority 2) can preempt at ANY instruction.
+ * set_thread_state() read-modify-writes the scheduler heap and the
+ * kalarm list; a preemption landing mid-RMW lets the preemptor's own
+ * heap ops interleave with this half-finished one, corrupting both.
+ * The preemptor's PRIMASK does NOT make the suspended context's op
+ * atomic, so the window must be closed here, on the thread-mode side.
+ * This helper wraps a thread-mode set_thread_state() call in the
+ * nestable PRIMASK save/restore pair (plain cpsid i / cpsie i pairs
+ * do not nest: an inner cpsie i would re-enable interrupts inside an
+ * outer critical section). Every thread-mode heap mutation follows
+ * this pattern; ISR-context mutations are wrapped the same way and
+ * SVC-context ones are safe by priority (SVCall runs at priority 1
+ * and cannot be preempted by any heap-mutating context). See the
+ * concurrency note in kern/include/kern/irq.h. */
+static void set_thread_state_threadmode(struct tcb_t *thread,
+                                        enum thread_state_t state)
+{
+    const unsigned primask = save_and_disable_interrupts();
+    set_thread_state(thread, state);
+    restore_interrupts(primask);
+}
+
 /* Runs the receive phase of a thread whose send phase has already
  * completed -- either the original caller after a successful send, or
  * a send-blocked thread whose send phase a partner's receive completed
@@ -634,45 +659,14 @@ static void do_ipc_receive_phase(struct tcb_t *target)
     switch (ipc_recv(target, from_specifier, L4_recv_timeout(timeout)))
     {
     case ipc_phase_done:
-        /* CONCURRENCY -- thread-mode heap mutations: this code runs on
-         * the kernel thread in thread mode, where PendSV (priority 3,
-         * pended every 10 ticks by the reschedule kalarm event) and
-         * SysTick / the external IRQs (priority 2) can preempt at ANY
-         * instruction. set_thread_state() read-modify-writes the
-         * scheduler heap and the kalarm list; a preemption landing
-         * mid-RMW lets the preemptor's own heap ops interleave with
-         * this half-finished one, corrupting both. The preemptor's
-         * PRIMASK does NOT make the suspended context's op atomic, so
-         * the window must be closed here, on the thread-mode side.
-         * The wrap uses the nestable PRIMASK save/restore helpers
-         * (plain cpsid i / cpsie i pairs do not nest: an inner cpsie i
-         * would re-enable interrupts inside an outer critical
-         * section). Every thread-mode heap mutation follows this
-         * pattern; ISR-context mutations are wrapped the same way and
-         * SVC-context ones are safe by priority (SVCall runs at
-         * priority 1 and cannot be preempted by any heap-mutating
-         * context). See the concurrency note in
-         * kern/include/kern/irq.h. */
-        {
-            const unsigned primask = save_and_disable_interrupts();
-            set_thread_state(target, TS_RUNNABLE);
-            restore_interrupts(primask);
-        }
+        set_thread_state_threadmode(target, TS_RUNNABLE);
         break;
     case ipc_phase_error:
         set_ipc_error(target);
-        {
-            const unsigned primask = save_and_disable_interrupts();
-            set_thread_state(target, TS_RUNNABLE);
-            restore_interrupts(primask);
-        }
+        set_thread_state_threadmode(target, TS_RUNNABLE);
         return;
     case ipc_phase_wait:
-        {
-            const unsigned primask = save_and_disable_interrupts();
-            set_thread_state(target, TS_RECV_BLOCKED);
-            restore_interrupts(primask);
-        }
+        set_thread_state_threadmode(target, TS_RECV_BLOCKED);
         return;
     }
 }
@@ -691,20 +685,10 @@ static void do_ipc(struct tcb_t *target)
         break;
     case ipc_phase_error:
         set_ipc_error(target);
-        /* Thread-mode heap mutation, wrapped like the sites in
-         * do_ipc_receive_phase() (see the concurrency note there). */
-        {
-            const unsigned primask = save_and_disable_interrupts();
-            set_thread_state(target, TS_RUNNABLE);
-            restore_interrupts(primask);
-        }
+        set_thread_state_threadmode(target, TS_RUNNABLE);
         return;
     case ipc_phase_wait:
-        {
-            const unsigned primask = save_and_disable_interrupts();
-            set_thread_state(target, TS_SEND_BLOCKED);
-            restore_interrupts(primask);
-        }
+        set_thread_state_threadmode(target, TS_SEND_BLOCKED);
         return;
     }
 

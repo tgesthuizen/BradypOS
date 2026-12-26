@@ -63,7 +63,7 @@ struct tcb_t;
  *   preemption. The preemptor's own PRIMASK would NOT make a
  *   suspended context's half-finished op atomic -- which is why the
  *   window is closed on the thread-mode side, at the mutation sites
- *   themselves (first documented at do_ipc_receive_phase() in
+ *   themselves (first documented at set_thread_state_threadmode() in
  *   kern/syscall/ipc.c). The save/restore pair nests safely, unlike
  *   plain cpsid i / cpsie i pairs (an inner cpsie i would re-enable
  *   interrupts inside an outer critical section).

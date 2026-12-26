@@ -38,7 +38,7 @@ static void syscall_thread_control_delete(unsigned *sp, struct tcb_t *dest_tcb)
      * unlinks kalarm events, the scheduler heap, the thread list and the
      * sibling list -- a multi-op sequence that must be atomic as a unit
      * against PendSV/SysTick preemption. Wrapped like the sites in
-     * kern/syscall/ipc.c do_ipc_receive_phase(); see the concurrency
+     * kern/syscall/ipc.c set_thread_state_threadmode(); see the concurrency
      * note there and in kern/include/kern/irq.h. (The other
      * delete_thread() caller, the HardFault handler in kern/memory.c,
      * needs no wrap: HardFault is synchronous to the faulting context,
@@ -190,7 +190,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
      * insert must be atomic against preemption. The whole
      * create+initialize sequence is wrapped as one unit so that no
      * context ever observes a half-initialized thread. Wrapped like the
-     * sites in kern/syscall/ipc.c do_ipc_receive_phase(); see the
+     * sites in kern/syscall/ipc.c set_thread_state_threadmode(); see the
      * concurrency note there and in kern/include/kern/irq.h. */
     const unsigned primask = save_and_disable_interrupts();
     struct tcb_t *tcb = create_thread(dest);
