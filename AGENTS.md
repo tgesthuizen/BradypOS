@@ -204,20 +204,22 @@ Program properties:
   malloc sources are excluded from the libc build to avoid duplicate
   symbols. `_sbrk` always fails with `ENOMEM` -- sbrk's contiguous
   growth cannot be provided; use malloc/mmap.
-- **Known kernel conformance gap (malloc/mmap)**: root's
-  `ROOT_ALLOC_MEM` reply is spec-correct (L4 X.2 p. 51: tag `u=0, t=2`,
-  two-word grant item at MR 1..2; §5.3 grant semantics), but the
-  kernel's `copy_payload` (`kern/syscall/ipc.c`) does not implement the
-  grant-item case (the item is skipped), so delivering the reply
-  terminates without handing the item over. This is tracked as a
-  kernel gap (see the IPC payload integration tests, PR #8); userspace
-  is written to the spec and does not work around it. Consequence:
-  anything that mallocs -- including `fopen` (newlib allocates a FILE)
-  and buffered printf (newlib allocates the stdio buffer) -- fails today
-  (the allocation comes back empty). Give stdout a user-provided buffer
-  with `setvbuf`
-  and use `open`/`read` instead of `fopen` to stay malloc-free (this is
-  what `usr/hello` does for its working phases).
+- **malloc works**: root's `ROOT_ALLOC_MEM` reply carries a two-word
+  grant item (L4 X.2 p. 51: tag `u=0, t=2`; §5.3 grant semantics) and
+  the kernel's `copy_payload` (`kern/syscall/ipc.c`) delivers map/grant
+  items as their two MR words (with the receiver-side C bit
+  regenerated). Since the RP2040 has no MMU, the §5.3 mapping side
+  effect is not observable — delivery of the item words is the entire
+  implementable semantics, and it is what root's page protocol needs.
+  Consequently `malloc`/`calloc`/`realloc`/`free`, `fopen` and buffered
+  printf all work in standard programs (verified by the `itest_libc`
+  memory cases). Caveats: allocation is page-granular (512-byte pages,
+  so small allocations round up), `_sbrk` always fails with `ENOMEM`,
+  and root's reclaim of a dead child's pages on exit is limited —
+  long spawn/exit cycles can accumulate SRAM pages (known issue,
+  see the sequential-distribution notes in `tests/README.md`).
+  `setvbuf` remains available when a program wants a fixed stdio
+  buffer.
 - Standard programs must **not** link `libstring` or the `l4` target
   (newlib provides its own string/memory functions and the L4 wrapper
   externals are compiled into `lib/newlib-bradypos` directly --
@@ -227,14 +229,14 @@ Program properties:
   `lib/newlib-bradypos/syscalls.c` on top of the VFS `readdir` op, with
   the platform `<sys/dirent.h>` overlaid onto the sysroot
   (`lib/newlib-bradypos/include/sys/dirent.h`). Directory streams come
-  from a **static pool of 4** (malloc-free, so listing works despite the
-  kernel grant-item gap); `opendir` fails with `EMFILE` when the pool is
+  from a **static pool of 4** (bounded and allocation-free by design);
+  `opendir` fails with `EMFILE` when the pool is
   exhausted. `MAXNAMLEN` is 64 (= `VFS_PATH_MAX`), `d_ino` carries the
   romfs offset, hardlinks report `DT_UNKNOWN` (genromfs emits `.` as the
   root header itself but as a hardlink in subdirectories, and `..`
   always as a hardlink; hardlinks are not resolved at readdir time).
   `scandir`/`alphasort`
-  are **not** provided (they need malloc).
+  are **not yet implemented**.
 - Further limitations: no
   wall clock (`_times`/`_gettimeofday` are `ENOSYS` stubs), single
   "C" locale (`lib/newlib-bradypos/locale.c` answers `_localeconv_r`),
