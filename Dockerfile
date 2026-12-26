@@ -1,8 +1,68 @@
+# syntax=docker/dockerfile:1
+#
+# BradypOS CI builder image (arm-none-eabi cross toolchain).
+#
+# The cross toolchain is BUILT FROM SOURCE with toolchain/build-toolchain.sh
+# (binutils 2.47 + GCC 16.2.0 release tarballs -- the versions of the
+# reference toolchain installed at ~/bradypos) instead of installing
+# Debian's gcc-arm-none-eabi package. Rationale:
+#
+#   * Debian's libgcc still carries absolute function-pointer tables in
+#     divdf3/divsf3 that become dynamic relocations against read-only
+#     segments in BradypOS's PIE link ("read-only segment has dynamic
+#     relocations"), which breaks linking any program that pulls in the
+#     float-enabled newlib vfprintf (float printf/scanf). The reference
+#     toolchain's libgcc has all R_ARM_ABS32 relocations in non-allocated
+#     .debug_* sections, so the link succeeds.
+#   * Building from source keeps CI on the same compiler generation as
+#     the reference toolchain the OS is developed and flashed with,
+#     instead of a distribution package that lags behind.
+#
+# Multi-stage build: the toolchain is compiled in the builder stage and
+# only the install prefix is copied into the final image (no build trees,
+# no source tarballs, no gdb -- CI only compiles and runs the rp2040js
+# emulator, it never debugs).
+
+FROM debian:stable AS toolchain-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential bison flex texinfo \
+       libgmp-dev libmpfr-dev libmpc-dev \
+       curl ca-certificates xz-utils \
+    && apt-get clean
+COPY toolchain/build-toolchain.sh /usr/local/bin/build-toolchain.sh
+# Versions match the reference toolchain at ~/bradypos (see
+# toolchain/README.md). No GDB_VERSION: CI never debugs. Sources are
+# downloaded from ftp.gnu.org by the script (ALLOW_DOWNLOAD defaults to 1).
+ARG TC_BINUTILS_VERSION=2.47
+ARG TC_GCC_VERSION=16.2.0
+ARG TC_JOBS=6
+RUN PREFIX=/opt/bradypos \
+    BINUTILS_VERSION="$TC_BINUTILS_VERSION" GCC_VERSION="$TC_GCC_VERSION" \
+    SRC_DIR=/tmp/tc-src BUILD_DIR=/tmp/tc-build JOBS="$TC_JOBS" \
+    bash /usr/local/bin/build-toolchain.sh \
+    && rm -rf /tmp/tc-src /tmp/tc-build \
+    && /opt/bradypos/bin/arm-none-eabi-gcc --version \
+    && /opt/bradypos/bin/arm-none-eabi-ld --version
+
 FROM debian:stable
 RUN apt-get update \
     && apt-get -y upgrade \
-    && apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi cmake ninja-build genromfs nodejs npm wget ccache python3 python3-yaml \
+    && apt-get install -y --no-install-recommends cmake ninja-build genromfs nodejs npm wget ccache python3 python3-yaml \
+       libgmp10 libmpfr6 libmpc3 \
     && apt-get clean
+
+# Cross toolchain built in the builder stage (see the header comment).
+# arm-gcc.tc locates the compiler via find_program(), so putting the
+# prefix on PATH covers cmake, the ccache launcher and objcopy.
+# libgmp10/libmpfr6/libmpc3 above are the runtime libraries cc1 links
+# against (same host-library dependency as the reference toolchain).
+COPY --from=toolchain-builder /opt/bradypos /opt/bradypos
+ENV PATH="/opt/bradypos/bin:${PATH}"
+# Smoke test: the cross compiler must actually compile for the RP2040.
+RUN echo 'int main(void){return 0;}' | arm-none-eabi-gcc -xc - -c -o /tmp/smoke.o -mcpu=cortex-m0plus -mthumb \
+    && rm /tmp/smoke.o \
+    && arm-none-eabi-gcc --version
 
 # ccache configuration: compressed cache, 2G max size. The CI workflows
 # set CCACHE_DIR to a actions/cache-persisted directory; these defaults
