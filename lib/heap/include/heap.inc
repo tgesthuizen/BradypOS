@@ -64,21 +64,24 @@ static unsigned HEAP_CONCAT(HEAP_PREFIX, _sink)(unsigned idx)
     {
         const unsigned left_child = idx * 2 + 1;
         const unsigned right_child = idx * 2 + 2;
-        // Check the right child first to keep the operation "semi-stable".
-        // Note that there's a corner case where right_child is not within the
-        // heap anymore.
+        /* Sift down towards the higher-priority child. The right child
+         * may be outside the heap; the left child always exists here
+         * (idx <= last_parent_idx). Comparing the right child against
+         * the sifted element first and swapping with it whenever it
+         * compares higher -- without comparing the two children against
+         * each other -- can swap with the right child even though the
+         * left child has higher priority, which leaves the heap property
+         * violated (the left child stays below a lower-priority parent).
+         * Among equal elements no swap happens, keeping the operation
+         * "semi-stable". */
+        unsigned child = left_child;
         if (right_child < v->size &&
-            HEAP_COMPARE(v->data[right_child], v->data[idx]))
+            HEAP_COMPARE(v->data[right_child], v->data[left_child]))
+            child = right_child;
+        if (HEAP_COMPARE(v->data[child], v->data[idx]))
         {
-            HEAP_CONCAT(HEAP_PREFIX, _swap)
-            (&v->data[right_child], &v->data[idx]);
-            idx = right_child;
-        }
-        else if (HEAP_COMPARE(v->data[left_child], v->data[idx]))
-        {
-            HEAP_CONCAT(HEAP_PREFIX, _swap)
-            (&v->data[left_child], &v->data[idx]);
-            idx = left_child;
+            HEAP_CONCAT(HEAP_PREFIX, _swap)(&v->data[child], &v->data[idx]);
+            idx = child;
         }
         else
             break;

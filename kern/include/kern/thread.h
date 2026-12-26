@@ -59,6 +59,10 @@ struct tcb_t
     struct as_t *as;
     L4_utcb_t *utcb;
     unsigned priority;
+    /* Enqueue sequence number for the scheduler heap: stamps when the
+     * thread last became runnable, used to break priority ties in FIFO
+     * order (see compare_thread_schedule_order in kern/thread.c). */
+    unsigned sched_seq;
     L4_thread_id pager;
     L4_thread_id scheduler;
 
