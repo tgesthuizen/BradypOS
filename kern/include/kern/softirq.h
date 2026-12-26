@@ -4,6 +4,7 @@
 enum softirq_type_t
 {
     SIRQ_SVC_CALL,
+    SIRQ_IRQ,
 
     SIRQ_LAST
 };

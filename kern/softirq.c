@@ -1,3 +1,4 @@
+#include <kern/irq.h>
 #include <kern/platform.h>
 #include <kern/softirq.h>
 #include <kern/systhread.h>
@@ -12,7 +13,7 @@ struct softirq_entry_t
 extern void softirq_svc();
 
 static volatile int softirq_pending;
-static void (*const softirq_func[SIRQ_LAST])() = {softirq_svc};
+static void (*const softirq_func[SIRQ_LAST])() = {softirq_svc, softirq_irq};
 
 void softirq_schedule(enum softirq_type_t type)
 {

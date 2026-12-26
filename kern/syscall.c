@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/interrupts.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/platform.h>
 #include <kern/softirq.h>
@@ -123,6 +124,9 @@ void softirq_svc()
         unblock_svc_caller();
         break;
     case SYS_PROCESSOR_CONTROL:
+        /* IRQ attach/detach/unmask (include/l4/irq.h). */
+        syscall_processor_control();
+        break;
     case SYS_MEMORY_CONTROL:
     case SYS_LIPC:
     case SYS_EXCHANGE_REGISTERS:

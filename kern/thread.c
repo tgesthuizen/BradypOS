@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/hardware.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/memory.h>
 #include <kern/platform.h>
@@ -326,6 +327,9 @@ void delete_thread(struct tcb_t *tcb)
 {
     // Remove a pending kalarm event (unpause or IPC timeout), if any
     remove_kalarm_event(&tcb->kevent);
+    /* Drop the thread's IRQ registrations (kern/irq.c). Latched IRQs
+     * stay latched and are delivered to a future attacher. */
+    irq_on_thread_delete(tcb->global_id);
     // Remove thread from scheduler heap, if present
     if (tcb->state == TS_RUNNABLE)
     {
