@@ -46,12 +46,11 @@
  *   thread numbers sequentially starting at 0x42, so with the stride of 0x40
  *   children never collide with program threads as long as fewer than 0x40
  *   programs are spawned.
- * - KERNEL LIMITATION: only one child thread may exist at a time. The
- *   kernel's thread-control create path links a new thread into the address
- *   space sibling list without fixing up the previous next sibling's
- *   prev_sibling pointer (kern/syscall/thread_control.c), which corrupts the
- *   list when a second child is created and later deleted. Tests must
- *   therefore spawn -> join -> delete children strictly sequentially.
+ * - Child threads may be alive concurrently (slots 1 and 2): the kernel
+ *   bug that previously corrupted the address-space sibling list when a
+ *   second child was created (missing prev_sibling fixup in
+ *   kern/syscall/thread_control.c) is fixed, and thread_list
+ *   insert/delete corruption in kern/thread.c is fixed as well.
  * - The kernel has THREAD_MAX_COUNT = 16 thread slots in total; tests must
  *   delete their children when done.
  */

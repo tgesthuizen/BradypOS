@@ -443,6 +443,18 @@ while (true) {
     }
     clock.tick(nanosToNextAlarm);
     executed += Math.floor(nanosToNextAlarm / cycleNanos);
+    /* The fast-forward above fires the alarms that fall due (e.g. the
+     * systick alarm), which pends interrupts in the core. Real hardware
+     * services a pended interrupt when it wakes from WFI; rp2040js only
+     * checks for pended interrupts inside executeInstruction(), which the
+     * waiting branch never calls -- without this the CPU would sleep
+     * through its own systick forever and virtual time would freeze (all
+     * timeouts would never fire). Execute one instruction so the core
+     * takes the pended exception and wakes up, like real hardware. */
+    if (mcu.core.interruptsUpdated) {
+      mcu.core.executeInstruction();
+      executed++;
+    }
   } else {
     const cycles = mcu.core.executeInstruction();
     clock.tick(cycles * cycleNanos);

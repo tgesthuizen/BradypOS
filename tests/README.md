@@ -198,16 +198,21 @@ sends it; the child receives and reports back what the kernel actually
 delivered as 8 untyped reply words (observed tag, error word, MR1..4,
 BR0 after recv, string-bytes match).
 
-**The kernel schedules fully cooperatively** — the systick ISR
-(`kern/kalarm.c`, `__isr_systick`) never reschedules; `request_reschedule()`
-is only called from syscall entry and kalarm events. A thread that
-busy-spins without syscalls starves the ENTIRE machine (verified
-empirically: an early version of this protocol spun on a shared flag and
-produced zero UART output). The protocol therefore uses **no busy
-waiting and no shared-memory handshake flags**: every wait is a blocking
-`L4_ipc` with `L4_never` timeouts (which register no kalarm event), in a
-strict request-response alternation (parent: send-only, recv-only;
-child: recv-only, send-only reply). This cannot desync: every send is
+**Scheduling note (updated after the scheduler fairness fix):** the
+systick ISR (`kern/kalarm.c`, `__isr_systick`) never reschedules
+directly; a reschedule kalarm event re-registered on every context
+switch fires about every 10 ticks, and equal-priority threads are
+scheduled FIFO round-robin (enqueue-sequence tie-break in
+`kern/thread.c`). A busy-spinning thread therefore no longer starves
+the other threads -- before that fix, the scheduler heap ordered equal
+priorities so that two spinners could rotate forever and starve
+everything else (observed empirically: an early version of this
+protocol spun on a shared flag and produced zero UART output). The
+protocol still uses **no busy waiting and no shared-memory handshake
+flags** by design: every wait is a blocking `L4_ipc` with `L4_never`
+timeouts (which register no kalarm event), in a strict
+request-response alternation (parent: send-only, recv-only; child:
+recv-only, send-only reply). This cannot desync: every send is
 matched by exactly one recv, and on a `copy_payload()` error the kernel
 wakes BOTH threads with E=1, after which the child still sends its reply
 and the parent still collects it. The acceptor race is safe because the
@@ -305,51 +310,50 @@ error codes: 6a, 6b, 7, 8a, 8b, 9.**
   table's "current kernel" column); the aggregate exit code is the worst
   per-suite code.
 
-## Known kernel bugs found while writing these tests
+## Kernel bugs found while writing these tests
 
-These are **not** fixed here (kernel changes are out of scope for this
-branch); the tests are designed to avoid the broken paths so that CI
-stays green, and the limitations are documented here so they can be
-fixed and the tests strengthened afterwards.
+Most bugs found while writing these tests are **fixed on this branch**
+(kernel changes in `kern/thread.c`, `kern/kalarm.c`,
+`kern/syscall/ipc.c`, `kern/syscall/thread_control.c`) and are covered
+by the regression suites `itest_kthread` and `itest_kipc`:
 
-1. **kalarm event list corruption** (`kern/kalarm.c`):
-   `register_kalarm_event()` never links `ev->next` and assigns
-   `prev`/`next` swapped, so inserting an event that is not a pure
-   append orphans the rest of the list; `update_kalarm_event()`
-   computes the insertion point before unlinking and can self-loop.
-   Consequence: `KALARM_TIMEOUT` (IPC receive timeouts) events get
-   orphaned and never fire - a thread receiving with a finite timeout
-   blocks forever - and yield-based pausing (`KALARM_UNPAUSE`) wedges
-   the scheduler once several threads yield concurrently (the orphaned
-   event keeps stale links, and the next `pause_thread()` hits its
-   `kassert`, panicking the kernel thread, which then starves all other
-   threads at priority 0). The timing tests therefore only use the
-   system clock, and the framework deliberately does not sleep via IPC
-   timeouts or yield loops.
-2. **Thread deletion leaves stale entries** (`kern/thread.c`):
-   `thread_list_delete()` "shifts" entries by incrementing them
-   (`thread_list[i] = thread_list[i] + 1`) instead of moving them, and
-   `delete_thread()` never clears `tcb->global_id`. Deleted threads
-   remain findable via `find_thread_by_global_id()`, so
-   "schedule on a deleted thread fails" cannot be asserted yet.
-3. **Root's start protocol clobbers the UTCB** (`usr/root/exec.c`):
-   `*sp-- = utcb; *sp-- = got;` (post-decrement) writes the UTCB
-   address at `[__sp]`; for binaries whose `__sp` coincides with
-   `__utcb` (including `usr/bsh` and `usr/pl011`) this overwrites the
-   UTCB `global_id` field that `write_utcb()` initialized. Existing
-   programs never read `global_id`, so the bug is latent. The test
-   framework's `data.s` keeps slack between `__sp` and `__utcb` to
-   avoid it.
+1. **kalarm event list corruption** (`kern/kalarm.c`): fixed by the
+   register/remove/update rewrite. IPC receive timeouts and yield-based
+   pausing work now; `itest_kipc` covers multi-event calendars, early
+   wakeup + re-block, and pause after an early-completed timeout.
+2. **Thread deletion left stale entries** (`kern/thread.c`):
+   `thread_list_delete()` incremented entries instead of shifting them
+   and `delete_thread()` never cleared `tcb->global_id`. Fixed;
+   `itest_kthread` covers mid-list deletes, post-delete reachability
+   and create/delete churn.
+3. **Thread-list insert corruption** (`kern/thread.c`):
+   `thread_list_find()` returned wrong insertion points for mid-list
+   inserts, leaving the list unsorted so existing threads became
+   unfindable. Fixed with a lower-bound search; `itest_kthread`'s
+   `insert_order` case covers out-of-order child creation.
 4. **Sibling list corruption with multiple children**
-   (`kern/syscall/thread_control.c`): creating a thread links it after
-   the space specifier without fixing the previous next sibling's
-   `prev_sibling`, so creating and deleting several children corrupts
-   the address-space sibling list. The framework therefore spawns at
-   most one child at a time (spawn -> join -> delete).
-5. **`find_ipc_partner_local()`** (`kern/syscall/ipc.c`) advances the
-   sibling list twice per iteration (skipping elements and eventually
-   dereferencing NULL). Only reachable with local (version-0) thread
-   ids, which well-formed globals ids never are.
+   (`kern/syscall/thread_control.c`): fixed with the `prev_sibling`
+   fixup; children may now be alive concurrently and `itest_kthread`'s
+   churn cases cover create/delete sequences.
+5. **`find_ipc_partner_local()`** (`kern/syscall/ipc.c`) advanced the
+   sibling list twice per iteration. Fixed; covered by `itest_kipc`'s
+   local-id cases where constructible.
+6. **kevent lifecycle** (`kern/thread.c`, `kern/syscall/ipc.c`): a
+   blocked thread's kalarm event was never unregistered when woken
+   early, and `delete_thread` left events behind and did not detach the
+   current thread. Fixed; covered by `itest_kipc` and `itest_kthread`'s
+   `hardfault_kill` case.
+
+**Still open:**
+
+- **Root's start protocol clobbers the UTCB** (`usr/root/exec.c`):
+  `*sp-- = utcb; *sp-- = got;` (post-decrement) writes the UTCB
+  address at `[__sp]`; for binaries whose `__sp` coincides with
+  `__utcb` (including `usr/bsh` and `usr/pl011`) this overwrites the
+  UTCB `global_id` field that `write_utcb()` initialized. Existing
+  programs never read `global_id`, so the bug is latent. The test
+  framework's `data.s` keeps slack between `__sp` and `__utcb` to
+  avoid it.
 
 ## CI
 
@@ -367,6 +371,6 @@ emulator step skips with a warning; the build step always runs.
    also adds it to the romfs, the inittab and the runner manifest).
 3. Run `tests/run-integration-tests.sh`.
 
-Keep in mind the kernel limitations above: prefer IPC rendezvous,
-thread control, schedule and the system clock; avoid IPC timeouts and
-yield loops until the kalarm list is fixed.
+IPC timeouts, yield loops and concurrent children are usable now that
+the kalarm and thread-list bugs are fixed; `itest_kipc` and
+`itest_kthread` show the patterns.
