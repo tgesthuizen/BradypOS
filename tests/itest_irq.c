@@ -23,12 +23,10 @@
  *   feed (emulator) or a real serial source on UART0 RX (hardware).
  *   On hardware without a feed they fail cleanly (bounded timeouts),
  *   they never hang.
- * - NOT covered here (needs an IRQ firing on a line whose registration
- *   is simultaneously absent, which cannot be arranged without either
- *   test-binary hardware access or deleting the pl011 driver that this
- *   suite reports through): the kernel's unregistered-IRQ ISR path
- *   (mask + latch, no halt). That path is defensive; see
- *   kern/include/kern/irq.h and include/l4/irq.h.
+ * - unregistered_pend: needs the runner's ITEST-PEND trigger
+ *   (emulator only; on hardware it would need a real peripheral
+ *   raising a line whose registration is simultaneously absent -- the
+ *   case fails cleanly with bounded timeouts without the trigger).
  *
  * IRQ message format (include/l4/irq.h): tag {u=1, t=0,
  * label=L4_IRQ_MSG_LABEL}, MR1 = IRQ number, sender (UTCB sender field
@@ -302,6 +300,94 @@ static void case_no_delivery_to_wrong_thread(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Case: unregistered-IRQ ISR path (mask + latch, no halt, deliver to   */
+/* a future attacher)                                                   */
+/* ------------------------------------------------------------------ */
+
+/* IRQ 12 is reserved on the RP2040: no peripheral drives it and
+ * rp2040js models none, so the host runner's ITEST-PEND trigger is
+ * the only IRQ source on this line. It is also <= 25, which matters
+ * for the emulator's interrupt model (src/cortex-m0-core.ts): on
+ * exception entry the pending bit is NOT cleared for IRQs 0..25
+ * (level-triggered semantics -- an enabled+pending line re-enters the
+ * ISR immediately after the exception return), while IRQs 26..31
+ * self-clear. That makes the kernel's mask-in-ISR behavior observable:
+ * if external_irq_handler() did not mask the line, the still-pending
+ * level would re-enter the ISR forever and wedge the machine (runner
+ * timeout / instruction-budget exhaustion). Surviving the pend below
+ * is therefore itself the masking proof; the latch and the
+ * deliver-to-future-attacher behavior are verified through the IPC
+ * message that a later attach receives. */
+#define PEND_IRQ 12u
+
+static void case_unregistered_pend(void)
+{
+    L4_thread_id from;
+
+    /* Arm the line, then detach: detach clears the registration but
+     * leaves the NVIC line state alone (include/l4/irq.h), so the line
+     * stays ENABLED while unregistered -- exactly the state in which a
+     * firing IRQ reaches the kernel's unregistered-IRQ ISR path
+     * (mask + latch, no halt). */
+    ITEST_CHECK_MSG(L4_irq_attach(PEND_IRQ) == L4_IRQ_OK,
+                    "unregistered_pend: attach failed");
+    ITEST_CHECK_MSG(L4_irq_detach(PEND_IRQ) == L4_IRQ_OK,
+                    "unregistered_pend: detach failed");
+
+    /* The host pends IRQ 12 (emulator only; without the runner
+     * trigger nothing fires and the receives below time out cleanly).
+     * The kernel ISR must mask the line and latch the IRQ without
+     * halting the machine. */
+    itest_print_line("ITEST-PEND 12");
+
+    /* The machine must keep running: the clock advances (bounded
+     * poll) and the term service still answers -- the protocol lines
+     * around this check are themselves term writes. */
+    const unsigned long t0 = itest_clock();
+    unsigned long waited = 0;
+    while (itest_clock() == t0 && waited < READ_DEADLINE_TICKS)
+        waited = itest_clock() - t0;
+    ITEST_CHECK_MSG(itest_clock() > t0,
+                    "unregistered_pend: machine wedged after unregistered IRQ");
+
+    /* The IRQ was latched while unregistered. Re-attaching must not
+     * lose it: the next receive from the IRQ pseudo id delivers the
+     * latched message (kernel-as-sender). Note the still-pending level
+     * re-fires the ISR when attach re-arms the line (the ISR masks it
+     * again and re-latches -- the latch was never cleared), which is
+     * the intended level-triggered behavior and does not affect the
+     * single logical latch verified here. */
+    ITEST_CHECK_MSG(L4_irq_attach(PEND_IRQ) == L4_IRQ_OK,
+                    "unregistered_pend: re-attach failed");
+    const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_irq_thread_id(PEND_IRQ),
+                                    L4_timeouts(L4_never, TIMEOUT_50T), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "unregistered_pend: latched IRQ not delivered to attacher");
+    if (!L4_ipc_failed(tag))
+    {
+        unsigned mr1 = 0;
+        L4_store_mr(1, &mr1);
+        ITEST_CHECK_MSG(tag.label == L4_IRQ_MSG_LABEL && tag.u == 1 &&
+                            tag.t == 0 && mr1 == PEND_IRQ,
+                        "unregistered_pend: wrong IRQ message content");
+        ITEST_CHECK_MSG(from == L4_irq_thread_id(PEND_IRQ),
+                        "unregistered_pend: wrong IRQ message sender");
+    }
+
+    /* Exactly once: the delivery cleared the latch and the line is
+     * masked again, so a second receive must time out cleanly instead
+     * of delivering a duplicate. */
+    const L4_msg_tag_t tag2 = L4_ipc(L4_NILTHREAD, L4_irq_thread_id(PEND_IRQ),
+                                     L4_timeouts(L4_never, TIMEOUT_50T), &from);
+    ITEST_CHECK_MSG(L4_ipc_failed(tag2) &&
+                        L4_error_code() == IPC_ERR_RECV_TIMEOUT,
+                    "unregistered_pend: duplicate delivery or wrong error");
+
+    ITEST_CHECK_MSG(L4_irq_detach(PEND_IRQ) == L4_IRQ_OK,
+                    "unregistered_pend: final detach failed");
+}
+
+/* ------------------------------------------------------------------ */
 /* Case: IRQ storm stress (scheduler-heap integrity under IRQ load)    */
 /* ------------------------------------------------------------------ */
 
@@ -472,6 +558,7 @@ void itest_suite_main(void)
         {"deliver_to_handler", case_deliver_to_handler},
         {"deliver_while_blocked", case_deliver_while_blocked},
         {"no_delivery_to_wrong_thread", case_no_delivery_to_wrong_thread},
+        {"unregistered_pend", case_unregistered_pend},
         {"irq_storm_stress", case_irq_storm_stress},
     };
     itest_run("itest_irq", cases, sizeof(cases) / sizeof(cases[0]));

@@ -97,9 +97,12 @@ void irq_deliver(struct tcb_t *thread, unsigned irq)
     thread->utcb->sender = L4_irq_thread_id(irq);
     unsigned *const sp = (unsigned *)thread->ctx.sp;
     sp[THREAD_CTX_STACK_R0] = L4_irq_thread_id(irq);
-    disable_interrupts();
+    /* Kernel-thread (thread-mode) context when called from softirq_irq()
+     * or ipc_recv(): nestable PRIMASK save/restore around the heap
+     * mutation, see the concurrency note in kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     set_thread_state(thread, TS_RUNNABLE);
-    enable_interrupts();
+    restore_interrupts(primask);
 }
 
 /* A recv-blocked thread accepts an IRQ message when it waits for any
@@ -176,15 +179,19 @@ static int irq_control(struct tcb_t *caller_tcb, unsigned op, unsigned irq,
             return L4_IRQ_ERR_NO_THREAD;
         if (state->handler != L4_NILTHREAD && state->handler != handler)
             return L4_IRQ_ERR_REGISTERED;
-        disable_interrupts();
+        /* Kernel-thread (thread-mode) context: nestable PRIMASK
+         * save/restore, see the concurrency note in
+         * kern/include/kern/irq.h. */
+        const unsigned primask = save_and_disable_interrupts();
         state->handler = handler;
         /* Arm the line. An IRQ that is already pending at the NVIC
          * enters the ISR right after this syscall returns. */
         nvic_set_enabled(irq, true);
-        enable_interrupts();
+        restore_interrupts(primask);
         return L4_IRQ_OK;
     }
     case L4_IRQ_OP_DETACH:
+    {
         if (state->handler == L4_NILTHREAD)
             return L4_IRQ_ERR_NOT_REGISTERED;
         if (state->handler != caller_tcb->global_id)
@@ -192,10 +199,11 @@ static int irq_control(struct tcb_t *caller_tcb, unsigned op, unsigned irq,
         /* Detach clears the registration only; the NVIC line state is
          * left alone (see include/l4/irq.h): a line that fires while
          * unregistered is masked and latched by the ISR. */
-        disable_interrupts();
+        const unsigned primask = save_and_disable_interrupts();
         state->handler = L4_NILTHREAD;
-        enable_interrupts();
+        restore_interrupts(primask);
         return L4_IRQ_OK;
+    }
     case L4_IRQ_OP_UNMASK:
         if (state->handler == L4_NILTHREAD)
             return L4_IRQ_ERR_NOT_REGISTERED;

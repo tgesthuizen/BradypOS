@@ -107,9 +107,25 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
                                      .flags = 0,
                                      .label = msg_tag.label}
                           .raw;
-    unsigned *const to_sp = (unsigned *)to->ctx.sp;
-    to_sp[THREAD_CTX_STACK_R0] =
-        (to->as == from->as) ? from->local_id : from->global_id;
+    /* Deliver the sender id in the receiver's saved exception frame (the
+     * r0 slot the receiver's syscall returns with) -- but ONLY when the
+     * receiver actually has a valid saved frame. ctx.sp is written by
+     * switch_context() on every switch-out and by pager_start_thread()
+     * when a thread is started; threads in TS_INACTIVE or TS_ACTIVE have
+     * never run, so their ctx.sp is uninitialized -- on a recycled TCB
+     * slot it still holds the previous tenant's stack pointer, and
+     * writing through it corrupts arbitrary memory. This path is reached
+     * with a TS_ACTIVE receiver on every spawn: root's map-item message
+     * (usr/root/exec.c) precedes the pager start message and fails the
+     * start-tag check below, falling through to copy_payload(). The
+     * payload delivery above still happens; only the frame write is
+     * skipped, because a never-started thread has no frame to update. */
+    if (to->state != TS_INACTIVE && to->state != TS_ACTIVE)
+    {
+        unsigned *const to_sp = (unsigned *)to->ctx.sp;
+        to_sp[THREAD_CTX_STACK_R0] =
+            (to->as == from->as) ? from->local_id : from->global_id;
+    }
     return L4_ipc_error_none;
 }
 
@@ -191,6 +207,9 @@ find_ipc_partner_local(struct tcb_t *target, L4_thread_id who, bool sending,
             }
             else
             {
+                /* The thread exists but is not a viable partner: report
+                 * notready WITH the tcb (see find_ipc_partner). */
+                *tcb_out = local_thread;
                 return ipc_partner_notready;
             }
         }
@@ -232,6 +251,14 @@ static enum ipc_partner_search_result find_ipc_partner(struct tcb_t *target,
         *tcb_out = tcb;
         return ipc_partner_pager_msg;
     }
+    /* The thread exists but is not in the required state (or not a
+     * viable partner): report notready WITH the tcb in *tcb_out.
+     * Leaving *tcb_out NULL here made ipc_send()'s notready log
+     * dereference NULL (to_tcb->global_id) whenever the requested
+     * partner existed but was not ready. The any/anylocal searches
+     * keep *tcb_out NULL on notready -- no specific thread exists
+     * there -- so callers must still tolerate NULL. */
+    *tcb_out = tcb;
     return ipc_partner_notready;
 }
 
@@ -250,15 +277,25 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
     }
     if (timeout.point)
     {
-        panic("IPC does not yet support timepoints as timeout: %#04x\n",
-              timeout.raw);
+        /* Absolute timeouts (timepoints) are not supported. Do NOT
+         * panic here: the encoding comes straight from a userspace
+         * register, so a panic would let any program reset the
+         * machine. Fail the phase cleanly instead by returning false,
+         * which every caller reports as an immediate timeout error in
+         * the respective phase (p bit set per phase). That error word
+         * is the consistent choice: the L4_ipc_error_t err field is
+         * only 3 bits wide and all eight codes are already assigned
+         * (include/l4/ipc.h), so no dedicated "invalid timeout" code
+         * exists; "the phase cannot complete" maps to the same
+         * timeout error an expired finite timeout raises. */
+        return false;
     }
     if (timeout.m == 0)
     {
         return false;
     }
 
-    disable_interrupts();
+    const unsigned primask = save_and_disable_interrupts();
     /* A previous IPC phase may still have a timeout event registered that
      * has not fired yet; remove it before re-registering the event. */
     remove_kalarm_event(&thread->kevent);
@@ -267,23 +304,50 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
     thread->kevent.when = get_current_time() + (timeout.m << timeout.e) / 10;
     register_kalarm_event(&thread->kevent);
     set_thread_state(thread, target_state);
-    enable_interrupts();
+    restore_interrupts(primask);
 
     return true;
 }
 
-static void pager_start_thread(struct tcb_t *pager, struct tcb_t *target)
+/* Start a TS_ACTIVE thread on its pager's start message (tag u=2, t=0,
+ * label=0, mr[1]=entry point, mr[2]=stack pointer). The exception frame
+ * is placed at [mr[2] - 32, mr[2]) and the ABI's two protocol words live
+ * at [mr[2], mr[2] + 8) (popped as {utcb, got} by the entry point).
+ *
+ * Returns 0 on success, -1 when any of those writes would overlap the
+ * target's UTCB: starting the thread would then corrupt UTCB fields
+ * (e.g. global_id, which L4_my_global_id() reads) instead of failing
+ * cleanly. Without an MMU the kernel cannot prevent the pager from
+ * writing anywhere, but it can refuse to place its own frame there. */
+static int pager_start_thread(struct tcb_t *pager, struct tcb_t *target)
 {
+    const unsigned mr2 = pager->utcb->mr[2];
+    const unsigned write_lo =
+        mr2 - THREAD_CTX_STACK_WORD_COUNT * sizeof(unsigned);
+    const unsigned write_hi = mr2 + 2 * sizeof(unsigned);
+    if (target->utcb != NULL)
+    {
+        const unsigned utcb_lo = (unsigned)target->utcb;
+        const unsigned utcb_hi = utcb_lo + L4_UTCB_SIZE;
+        if (write_lo < utcb_hi && write_hi > utcb_lo)
+        {
+            dbg_log(DBG_IPC,
+                    "Refusing pager start of thread %#08x: start frame "
+                    "[%#08x, %#08x) overlaps its UTCB [%#08x, %#08x)\n",
+                    target->global_id, write_lo, write_hi, utcb_lo, utcb_hi);
+            return -1;
+        }
+    }
     // Thread start message
-    target->ctx.sp =
-        pager->utcb->mr[2] - THREAD_CTX_STACK_WORD_COUNT * sizeof(unsigned);
+    target->ctx.sp = mr2 - THREAD_CTX_STACK_WORD_COUNT * sizeof(unsigned);
     target->ctx.ret = EXCEPTION_RETURN_TO_THREAD_ON_PROCESS_STACK;
     unsigned *const sp = (unsigned *)target->ctx.sp;
     sp[THREAD_CTX_STACK_PC] = pager->utcb->mr[1];
     sp[THREAD_CTX_STACK_PSR] = (1 << 24); // Thumb bit set
-    disable_interrupts();
+    const unsigned primask = save_and_disable_interrupts();
     set_thread_state(target, TS_RUNNABLE);
-    enable_interrupts();
+    restore_interrupts(primask);
+    return 0;
 }
 
 static inline void set_ipc_error(struct tcb_t *target)
@@ -329,9 +393,9 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
             set_ipc_error(to_tcb);
             res = ipc_phase_error;
         }
-        disable_interrupts();
+        const unsigned primask = save_and_disable_interrupts();
         set_thread_state(to_tcb, TS_RUNNABLE);
-        enable_interrupts();
+        restore_interrupts(primask);
         return res;
     }
     break;
@@ -343,7 +407,19 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
             const L4_msg_tag_t tag = {.raw = target->utcb->mr[0]};
             if (tag.flags == 0 && tag.label == 0 && tag.t == 0 && tag.u == 2)
             {
-                pager_start_thread(target, to_tcb);
+                if (pager_start_thread(target, to_tcb) != 0)
+                {
+                    /* The start frame would overlap the target's UTCB;
+                     * refuse the start and report an IPC error to the
+                     * pager instead of corrupting the UTCB. */
+                    target->utcb->error =
+                        (L4_ipc_error_t){.p = 0,
+                                         .err = L4_ipc_error_message_overflow,
+                                         .offset = 0}
+                            .raw;
+                    set_ipc_error(target);
+                    return ipc_phase_error;
+                }
                 return ipc_phase_done;
             }
             dbg_log(DBG_IPC, "Initiating IPC between thread %#08x and %#08x\n",
@@ -374,10 +450,16 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
         }
         break;
     case ipc_partner_notready:
+        /* to_tcb is NULL when no specific partner thread exists (the
+         * any/anylocal searches); the global-id and local-id searches
+         * set it whenever the requested thread exists (see
+         * find_ipc_partner). Log the requested specifier as fallback so
+         * this never dereferences NULL. */
         dbg_log(DBG_IPC,
                 "Requested IPC send partner for %#08x, %#08x, is not ready, "
                 "blocking\n",
-                target->global_id, to_tcb->global_id);
+                target->global_id,
+                to_tcb != NULL ? to_tcb->global_id : (unsigned)to);
         if (set_thread_timeout(target, timeout, TS_SEND_BLOCKED))
         {
             target->ipc_from = to;
@@ -461,9 +543,9 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
                     .raw;
             set_ipc_error(target);
             set_ipc_error(from_tcb);
-            disable_interrupts();
+            const unsigned primask = save_and_disable_interrupts();
             set_thread_state(from_tcb, TS_RUNNABLE);
-            enable_interrupts();
+            restore_interrupts(primask);
             return ipc_phase_error;
         }
         /* The sender's send phase is complete; its own receive phase
@@ -475,12 +557,12 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
          * graphs: the sender stays TS_SEND_BLOCKED during the recursive
          * call, so a deeper walk re-finds it (or another still-blocked
          * thread) and the recursion never unwinds. */
-        disable_interrupts();
+        const unsigned primask = save_and_disable_interrupts();
         /* The send phase completed before its timeout fired; drop the
          * timeout event so it cannot wake the thread spuriously. */
         remove_kalarm_event(&from_tcb->kevent);
         set_thread_state(from_tcb, TS_IPC_COMPLETING);
-        enable_interrupts();
+        restore_interrupts(primask);
         return ipc_phase_done;
     }
     break;
@@ -538,6 +620,31 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
     panic("Invalid case encountered in %s\n", __FUNCTION__);
 }
 
+/* CONCURRENCY -- thread-mode heap mutations: the syscall handlers run
+ * on the kernel thread in thread mode, where PendSV (priority 3,
+ * pended every 10 ticks by the reschedule kalarm event) and SysTick /
+ * the external IRQs (priority 2) can preempt at ANY instruction.
+ * set_thread_state() read-modify-writes the scheduler heap and the
+ * kalarm list; a preemption landing mid-RMW lets the preemptor's own
+ * heap ops interleave with this half-finished one, corrupting both.
+ * The preemptor's PRIMASK does NOT make the suspended context's op
+ * atomic, so the window must be closed here, on the thread-mode side.
+ * This helper wraps a thread-mode set_thread_state() call in the
+ * nestable PRIMASK save/restore pair (plain cpsid i / cpsie i pairs
+ * do not nest: an inner cpsie i would re-enable interrupts inside an
+ * outer critical section). Every thread-mode heap mutation follows
+ * this pattern; ISR-context mutations are wrapped the same way and
+ * SVC-context ones are safe by priority (SVCall runs at priority 1
+ * and cannot be preempted by any heap-mutating context). See the
+ * concurrency note in kern/include/kern/irq.h. */
+static void set_thread_state_threadmode(struct tcb_t *thread,
+                                        enum thread_state_t state)
+{
+    const unsigned primask = save_and_disable_interrupts();
+    set_thread_state(thread, state);
+    restore_interrupts(primask);
+}
+
 /* Runs the receive phase of a thread whose send phase has already
  * completed -- either the original caller after a successful send, or
  * a send-blocked thread whose send phase a partner's receive completed
@@ -552,14 +659,14 @@ static void do_ipc_receive_phase(struct tcb_t *target)
     switch (ipc_recv(target, from_specifier, L4_recv_timeout(timeout)))
     {
     case ipc_phase_done:
-        set_thread_state(target, TS_RUNNABLE);
+        set_thread_state_threadmode(target, TS_RUNNABLE);
         break;
     case ipc_phase_error:
         set_ipc_error(target);
-        set_thread_state(target, TS_RUNNABLE);
+        set_thread_state_threadmode(target, TS_RUNNABLE);
         return;
     case ipc_phase_wait:
-        set_thread_state(target, TS_RECV_BLOCKED);
+        set_thread_state_threadmode(target, TS_RECV_BLOCKED);
         return;
     }
 }
@@ -578,10 +685,10 @@ static void do_ipc(struct tcb_t *target)
         break;
     case ipc_phase_error:
         set_ipc_error(target);
-        set_thread_state(target, TS_RUNNABLE);
+        set_thread_state_threadmode(target, TS_RUNNABLE);
         return;
     case ipc_phase_wait:
-        set_thread_state(target, TS_SEND_BLOCKED);
+        set_thread_state_threadmode(target, TS_SEND_BLOCKED);
         return;
     }
 
@@ -644,7 +751,7 @@ void do_ipc_timeout(unsigned data)
         return;
     }
 
-    disable_interrupts();
+    const unsigned primask = save_and_disable_interrupts();
     L4_msg_tag_t tag = {.raw = target_tcb->utcb->mr[0]};
     tag.flags |= 1 << L4_ipc_flag_error_indicator;
     target_tcb->utcb->mr[0] = tag.raw;
@@ -653,5 +760,5 @@ void do_ipc_timeout(unsigned data)
                          .p = (target_tcb->state == TS_RECV_BLOCKED)}
             .raw;
     set_thread_state(target_tcb, TS_RUNNABLE);
-    enable_interrupts();
+    restore_interrupts(primask);
 }

@@ -11,6 +11,7 @@
 #include <l4/space.h>
 #include <l4/thread.h>
 #include <stddef.h>
+#include <string.h>
 
 enum
 {
@@ -200,15 +201,22 @@ struct tcb_t *create_thread(L4_thread_id global_id)
     struct tcb_t *tcb = allocate_tcb();
     if (!tcb)
         return NULL;
+    /* Initialize ALL per-thread state, not just the fields the create
+     * path happens to set afterwards: TCB slots are recycled by
+     * allocate_tcb()/free_tcb(), and a reused slot must never carry
+     * stale pointers or state from its previous tenant. ctx.sp in
+     * particular is written through by copy_payload()
+     * (kern/syscall/ipc.c) and by the syscall handlers -- a stale value
+     * would corrupt arbitrary memory. kevent must start unlinked
+     * (pause_thread() kasserts prev/next == NULL), ipc_from must not
+     * match a stale partner specifier, and the sibling links must not
+     * point at foreign lists. */
+    memset(tcb, 0, sizeof *tcb);
     tcb->global_id = global_id;
-    tcb->local_id = 0;
     tcb->pager = L4_NILTHREAD;
     tcb->scheduler = L4_NILTHREAD;
-    tcb->as = NULL;
     tcb->priority = 42; // TODO
-    tcb->sched_seq = 0;
     tcb->state = TS_INACTIVE;
-    tcb->utcb = NULL;
     thread_list_insert(tcb - tcb_store, global_id);
     return tcb;
 }
@@ -262,8 +270,10 @@ void schedule_next_thread()
      * not in the ISR. The external-IRQ ISR itself performs no heap
      * mutations at all (see the concurrency note in
      * kern/include/kern/irq.h). This also keeps schedule_target from
-     * being changed under our feet. */
-    disable_interrupts();
+     * being changed under our feet. The nestable save/restore pair is
+     * used so this critical section composes safely with any other
+     * (plain cpsid/cpsie pairs do not nest). */
+    const unsigned primask = save_and_disable_interrupts();
     if (current_thread_idx != THREAD_IDX_INVALID &&
         tcb_store[current_thread_idx].state == TS_RUNNABLE)
         sched_enqueue(current_thread_idx);
@@ -284,7 +294,7 @@ void schedule_next_thread()
 
     // TODO: Actual quota management
     update_kalarm_event(&reschedule_event, get_current_time() + 10);
-    enable_interrupts();
+    restore_interrupts(primask);
     current_thread_idx = idx;
 }
 
@@ -361,6 +371,17 @@ void delete_thread(struct tcb_t *tcb)
         tcb->next_sibling->prev_sibling = tcb->prev_sibling;
     if (tcb->prev_sibling)
         tcb->prev_sibling->next_sibling = tcb->next_sibling;
+    /* If the deleted thread heads its address space's sibling list,
+     * advance the list head to the next sibling so that partner walks
+     * (find_ipc_partner_anylocal) never start at the freed TCB. */
+    if (tcb->as != NULL && tcb->as->first_thread == tcb)
+        tcb->as->first_thread = tcb->next_sibling;
+    /* Drop the thread's address-space reference and recycle the as_pool
+     * slot once the last thread leaves the address space (the pool has
+     * only MAX_ADDRESS_SPACES entries and every load_executable()
+     * spawn consumes one). */
+    if (tcb->as != NULL && --tcb->as->ref_count == 0)
+        free_as(tcb->as);
     /* If the current thread is deleted (e.g. it faulted and is killed by
      * the HardFault handler), detach it from the scheduler so that the
      * freed TCB is neither re-inserted into the scheduler heap nor written

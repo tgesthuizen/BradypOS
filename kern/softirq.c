@@ -44,14 +44,17 @@ retry:
     }
 
     // Assert whether all softirqs are handled and update accordingly.
-    disable_interrupts();
+    /* Kernel-thread (thread-mode) context: nestable PRIMASK
+     * save/restore around the heap mutation, see the concurrency note
+     * in kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     softirq_pending_buf = softirq_pending &= ~softirq_pending_buf;
     if (softirq_pending_buf == 0)
     {
         set_thread_state(get_kernel_tcb(), TS_INACTIVE);
     }
 
-    enable_interrupts();
+    restore_interrupts(primask);
 
     if (softirq_pending_buf)
         goto retry;
