@@ -194,7 +194,6 @@ find_ipc_partner_local(struct tcb_t *target, L4_thread_id who, bool sending,
                 return ipc_partner_notready;
             }
         }
-        local_thread = local_thread->next_sibling;
     }
     return ipc_partner_nonexistent;
 }
@@ -255,6 +254,9 @@ static bool set_thread_timeout(struct tcb_t *thread, L4_time_t timeout,
     }
 
     disable_interrupts();
+    /* A previous IPC phase may still have a timeout event registered that
+     * has not fired yet; remove it before re-registering the event. */
+    remove_kalarm_event(&thread->kevent);
     thread->kevent.data = thread->global_id;
     thread->kevent.type = KALARM_TIMEOUT;
     thread->kevent.when = get_current_time() + (timeout.m << timeout.e) / 10;

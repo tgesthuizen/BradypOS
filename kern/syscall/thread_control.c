@@ -129,6 +129,12 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     }
 
     struct tcb_t *tcb = create_thread(dest);
+    if (tcb == NULL)
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_memory;
+        return;
+    }
     tcb->global_id = dest;
     tcb->local_id = (L4_thread_id)utcb_location;
     tcb->utcb = utcb_location;
@@ -140,6 +146,8 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         tcb->as = space_control_tcb->as;
         tcb->next_sibling = space_control_tcb->next_sibling;
         tcb->prev_sibling = space_control_tcb;
+        if (tcb->next_sibling)
+            tcb->next_sibling->prev_sibling = tcb;
         space_control_tcb->next_sibling = tcb;
     }
     tcb->pager = pager;
