@@ -95,6 +95,7 @@ static L4_thread_id wait_for_service(const char *svc)
 
 static bool term_write(const char *buf, size_t size)
 {
+    unsigned zero_replies = 0;
     while (size)
     {
         L4_load_mr(
@@ -117,10 +118,24 @@ static bool term_write(const char *buf, size_t size)
         }
         unsigned written;
         L4_store_mr(TERM_WRITE_RET_SIZE, &written);
-        if (written == 0 || written > size)
+        if (written > size)
         {
             return false;
         }
+        if (written == 0)
+        {
+            /* 0-byte reply is transient (TX FIFO still full -- the
+             * server's TX path is non-blocking): yield and retry, bounded
+             * by TERM_WRITE_ZERO_RETRY_LIMIT, instead of dropping output.
+             * See include/term.h. */
+            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+            {
+                return false;
+            }
+            L4_yield();
+            continue;
+        }
+        zero_replies = 0;
         buf += written;
         size -= written;
     }
