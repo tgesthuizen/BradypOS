@@ -1143,10 +1143,20 @@ static void case_spawn_frame_write(void)
  * sibling list (as_revoke_all scans the address-space pool), so an
  * f=0 unmap cannot regression-test these bugs.
  *
- * Custom threads below run naked asm stubs with explicit UTCB
- * addresses: the framework's L4_my_utcb() resolves the UTCB from the
- * stack pointer (find_slot_by_sp), which only works for framework
- * children on framework stacks. sizeof(L4_utcb_t) == 140, so one
+ * Custom threads below use explicit UTCB addresses: the framework's
+ * L4_my_utcb() resolves the UTCB from the stack pointer
+ * (find_slot_by_sp), which only works for framework children on
+ * framework stacks. Their entry code is a tiny naked stub (argument
+ * pop, r9 setup, branch -- the same pattern as the framework's
+ * itest_thread_trampoline); all logic lives in C bodies that take the
+ * UTCB address as a parameter, plus one always-inline helper that
+ * replicates the L4_ipc() trap sequence (the wrapper itself is an
+ * out-of-line call at -O0, and L4_my_utcb()/L4_load_mr/L4_set_msg_tag
+ * are unusable with explicit UTCB addresses). The peer runners of
+ * sibling_head_delete execute in a foreign address space whose only
+ * mapped code is a single page, so their entry and body share the
+ * dedicated .text.aslist_peer subsection, which the linker keeps
+ * consecutive and 1024-byte aligned. sizeof(L4_utcb_t) == 140, so one
  * 512-byte page holds three UTCBs at offsets 0/160/320 (the framework
  * uses the same 160-byte stride inside the binary's __utcb page).
  *
@@ -1188,114 +1198,156 @@ static unsigned char aslist_stack1[512] __attribute__((aligned(512)));
 static unsigned char aslist_stack2[512] __attribute__((aligned(512)));
 static volatile unsigned aslist_result[128] __attribute__((aligned(512)));
 
-/* Naked announce stub for as_move_relink. Stack args: [SP] = UTCB
- * address, [SP+4] = target global id. Writes a LABEL_ASLIST_REQ tag
- * with magic payload into its UTCB, sends it to the target with an
- * L4_never send timeout (blocking send-blocked until the target
- * receives), then parks receive-blocked from itself. SYS_IPC == 5;
- * mr[0] is at UTCB offset 44, mr[1] at 48, global_id at 0. */
-__attribute__((naked)) static void aslist_announce_stub(void)
+/* Raw SYS_IPC trap for the custom threads below, shaped like the
+ * probe section's probe_ipc() (explicit UTCB address, tag returned
+ * from mr[0]) but always_inline: at -O0 probe_ipc() is an out-of-line
+ * call, and the peer runner's code page is the only executable memory
+ * mapped into the foreign address space, so the runner bodies must
+ * contain the trap inline. The trap sequence itself is replicated
+ * from L4_ipc() (include/l4/ipc.h), whose wrapper is unusable here for
+ * the same reason and because L4_my_utcb() resolves the UTCB from the
+ * stack pointer. This is the only hardware fiddling in the runner
+ * bodies; all logic lives in C. */
+static inline __attribute__((always_inline)) L4_msg_tag_t
+aslist_sys_ipc(L4_utcb_t *utcb, L4_thread_id to, L4_thread_id from_specifier,
+               unsigned timeouts, L4_thread_id *from)
 {
-    asm volatile(".syntax unified\n\t"
-                 "pop {r4, r5}\n\t" /* r4 = utcb, r5 = target global id */
-                 "movs r3, #0xE4\n\t"
-                 "lsls r3, r3, #16\n\t"
-                 "adds r3, r3, #1\n\t"   /* tag: u=1, label=0xE4 */
-                 "str r3, [r4, #44]\n\t" /* mr[0] */
-                 "movs r3, #0x41\n\t"
-                 "str r3, [r4, #48]\n\t" /* mr[1] = magic */
-                 "adds r0, r5, #0\n\t"   /* to = target */
-                 "movs r1, #0\n\t"       /* from = L4_NILTHREAD */
-                 "movs r2, #0\n\t"       /* timeouts: send L4_never */
-                 "movs r7, #5\n\t"       /* SYS_IPC */
+    register L4_thread_id r0 asm("r0") = to;
+    register L4_thread_id r1 asm("r1") = from_specifier;
+    register unsigned r2 asm("r2") = timeouts;
+    register L4_thread_id result asm("r0");
+    asm volatile("movs r7, %[SYS_IPC]\n\t"
                  "svc #0\n\t"
-                 "aslist_announce_park:\n\t"
-                 "ldr r3, [r4, #0]\n\t" /* own global id */
-                 "adds r1, r3, #0\n\t"  /* from = ourselves */
-                 "movs r0, #0\n\t"
-                 "movs r2, #0\n\t" /* L4_never */
-                 "movs r7, #5\n\t"
-                 "svc #0\n\t"
-                 "b aslist_announce_park\n\t"
-                 ".syntax divided\n\t");
+                 : "=l"(result)
+                 : [SYS_IPC] "i"(SYS_IPC), "0"(r0), "l"(r1), "l"(r2)
+                 : "r7", "memory");
+    *from = result;
+    L4_msg_tag_t tag;
+    tag.raw = utcb->mr[0];
+    return tag;
 }
 
-/* Naked anylocal peer stub for sibling_head_delete. Must sit inside
- * its own 512-byte page (mapped into the foreign AS as one MPU
- * region). Stack args: [SP] = UTCB address, [SP+4] = role (1 = sender,
- * 2 = receiver), [SP+8] = result page address. Both roles exchange one
- * LABEL_ASLIST_PEER message via L4_ANYLOCALTHREAD with finite timeouts
- * and write a status word into the result page (1/2 = success,
- * 0xE1/0xE2 = failure), then park receive-blocked from themselves.
- * L4_ANYLOCALTHREAD == 0xFFFFFFB0 == ~0x4F. The finite timeout encoding
- * is {m=1000, e=1, point=0} = raw 0x7E8 (200 systick ticks, same as
- * IPC_TIMEOUT); L4_timeouts puts the send timeout in the high half. */
-__attribute__((naked, aligned(512))) static void aslist_peer_stub(void)
+/* The kernel does not set r9 (the GOT base under -msingle-pic-base)
+ * for pager-started threads, so the entry stubs below install it from
+ * a stack argument before branching to the C bodies (any global
+ * access compiles to a GOT load via r9). The suite main reads its own
+ * r9 through the probe section's probe_get_got(). */
+static void aslist_announce_run(L4_utcb_t *utcb, L4_thread_id target)
+    __attribute__((noreturn, used));
+static void aslist_peer_run(L4_utcb_t *utcb, unsigned role,
+                            volatile unsigned *result)
+    __attribute__((noreturn, used));
+
+/* Entry stub for the as_move_relink announcer (starting code only):
+ * pops the stack arguments the suite main prepared -- [SP] = UTCB
+ * address, [SP+4] = target global id, [SP+8] = GOT base -- installs r9
+ * and branches to the C body. The kernel places the 8-word exception
+ * frame below the SP value passed to the pager start protocol, so the
+ * arguments sit at [SP] upwards after the exception return. The body
+ * never returns; the trailing loop is a safety net. */
+__attribute__((naked)) static void aslist_announce_entry(void)
 {
-    asm volatile(
-        ".syntax unified\n\t"
-        "pop {r4, r5, r6}\n\t" /* r4 = utcb, r5 = role, r6 = result */
-        "movs r3, #0xE5\n\t"
-        "lsls r3, r3, #16\n\t"
-        "adds r3, r3, #1\n\t" /* tag: u=1, label=0xE5 */
-        "str r3, [r4, #44]\n\t"
-        "movs r3, #0x42\n\t"
-        "str r3, [r4, #48]\n\t" /* mr[1] = magic */
-        "cmp r5, #1\n\t"
-        "beq aslist_peer_send\n\t"
-        /* ---- role 2: receiver ---- */
-        "movs r0, #0\n\t" /* to = L4_NILTHREAD */
-        "movs r1, #0x4F\n\t"
-        "mvns r1, r1\n\t" /* from = L4_ANYLOCALTHREAD */
-        "ldr r2, aslist_to_recv\n\t"
-        "movs r7, #5\n\t"
-        "svc #0\n\t"
-        "ldr r3, [r4, #44]\n\t" /* verify the received tag ... */
-        "ldr r2, aslist_expect_tag\n\t"
-        "cmp r3, r2\n\t"
-        "bne aslist_peer_recv_err\n\t"
-        "ldr r3, [r4, #48]\n\t" /* ... and the magic payload */
-        "cmp r3, #0x42\n\t"
-        "bne aslist_peer_recv_err\n\t"
-        "movs r3, #2\n\t"
-        "str r3, [r6, #4]\n\t" /* result[1] = 2 (success) */
-        "b aslist_peer_park\n\t"
-        "aslist_peer_recv_err:\n\t"
-        "movs r3, #0xE2\n\t"
-        "str r3, [r6, #4]\n\t"
-        "b aslist_peer_park\n\t"
-        /* ---- role 1: sender ---- */
-        "aslist_peer_send:\n\t"
-        "movs r0, #0x4F\n\t"
-        "mvns r0, r0\n\t" /* to = L4_ANYLOCALTHREAD */
-        "movs r1, #0\n\t" /* from = L4_NILTHREAD */
-        "ldr r2, aslist_to_send\n\t"
-        "movs r7, #5\n\t"
-        "svc #0\n\t"
-        "ldr r3, [r4, #44]\n\t" /* error indicator == bit 15 of mr[0] */
-        "ldr r2, aslist_err_mask\n\t"
-        "tst r3, r2\n\t"
-        "bne aslist_peer_send_err\n\t"
-        "movs r3, #1\n\t"
-        "str r3, [r6, #0]\n\t" /* result[0] = 1 (success) */
-        "b aslist_peer_park\n\t"
-        "aslist_peer_send_err:\n\t"
-        "movs r3, #0xE1\n\t"
-        "str r3, [r6, #0]\n\t"
-        "aslist_peer_park:\n\t"
-        "ldr r3, [r4, #0]\n\t" /* park receive-blocked from ourselves */
-        "adds r1, r3, #0\n\t"
-        "movs r0, #0\n\t"
-        "movs r2, #0\n\t"
-        "movs r7, #5\n\t"
-        "svc #0\n\t"
-        "b aslist_peer_park\n\t"
-        ".align 2\n\t"
-        "aslist_to_recv: .word 0x000007E8\n\t" /* recv = 200 ticks */
-        "aslist_expect_tag: .word 0x00E50001\n\t"
-        "aslist_to_send: .word 0x07E80000\n\t" /* send = 200 ticks */
-        "aslist_err_mask: .word 0x00008000\n\t"
-        ".syntax divided\n\t");
+    asm volatile("pop {r0, r1, r2}\n\t"
+                 "movs r9, r2\n\t"
+                 "bl %c[entry]\n\t"
+                 "b .\n\t"
+                 :
+                 : [entry] ""(aslist_announce_run));
+}
+
+/* C body of the as_move_relink announcer (all logic in C). Writes a
+ * LABEL_ASLIST_REQ tag with magic payload into its UTCB through the
+ * explicit UTCB pointer, sends it to the target with an L4_never send
+ * timeout (blocks send-blocked until the target receives), then parks
+ * receive-blocked from itself. */
+__attribute__((noreturn, used)) static void
+aslist_announce_run(L4_utcb_t *utcb, L4_thread_id target)
+{
+    const L4_msg_tag_t tag = {
+        .u = 1, .t = 0, .flags = 0, .label = LABEL_ASLIST_REQ};
+    utcb->mr[0] = tag.raw;
+    utcb->mr[1] = LABEL_ASLIST_MAGIC;
+
+    L4_thread_id from;
+    aslist_sys_ipc(utcb, target, L4_NILTHREAD, 0, &from);
+
+    for (;;)
+        aslist_sys_ipc(utcb, L4_NILTHREAD, utcb->global_id, 0, &from);
+}
+
+/* Entry stub for the anylocal peer runners of sibling_head_delete
+ * (starting code only): pops [SP] = UTCB address, [SP+4] = role
+ * (1 = sender, 2 = receiver), [SP+8] = result page address,
+ * [SP+12] = GOT base, installs r9 and branches to the C body.
+ *
+ * Entry and body live in the dedicated .text.aslist_peer input
+ * subsection, which the linker keeps consecutive and 1024-byte
+ * aligned; the case maps that single page into the foreign address
+ * space as one fpage, so everything the runners execute -- including
+ * the inlined SYS_IPC trap and any literal pools -- sits inside the
+ * mapped page. The subsection must stay small enough to fit the fpage
+ * window at runtime: the loader aligns load bases to 512 bytes only,
+ * so the runtime section start is 512- but not necessarily 1024-
+ * aligned, and the 1024-byte window then covers [start, start + 512).
+ * The subsection is 348 bytes with this toolchain at -O0 (verified by
+ * disassembly); keep it below 512 bytes. */
+__attribute__((naked, section(".text.aslist_peer"), aligned(1024))) static void
+aslist_peer_entry(void)
+{
+    asm volatile("pop {r0, r1, r2, r3}\n\t"
+                 "movs r9, r3\n\t"
+                 "bl %c[entry]\n\t"
+                 "b .\n\t"
+                 :
+                 : [entry] ""(aslist_peer_run));
+}
+
+/* C body of the anylocal peer runners (all logic in C). Both roles
+ * exchange one LABEL_ASLIST_PEER message via L4_ANYLOCALTHREAD with
+ * finite timeouts (IPC_TIMEOUT in the active direction, L4_never in
+ * the other; L4_timeouts() puts the send timeout in the high half) and
+ * write a status word into the result page (1/2 = success, 0xE1/0xE2 =
+ * failure), then park receive-blocked from themselves. The body must
+ * not call out-of-line functions, touch globals or use switch jump
+ * tables: the mapped code page is the only executable memory in the
+ * foreign address space. */
+__attribute__((noreturn, used, section(".text.aslist_peer"))) static void
+aslist_peer_run(L4_utcb_t *utcb, unsigned role, volatile unsigned *result)
+{
+    const L4_msg_tag_t tag = {
+        .u = 1, .t = 0, .flags = 0, .label = LABEL_ASLIST_PEER};
+    utcb->mr[0] = tag.raw;
+    utcb->mr[1] = LABEL_ASLIST_PEER_MAGIC;
+
+    L4_thread_id from;
+    if (role == 1)
+    {
+        /* Sender: send to L4_ANYLOCALTHREAD with a finite send
+         * timeout; success == no error indicator in the returned
+         * mr[0] tag. */
+        const L4_msg_tag_t got =
+            aslist_sys_ipc(utcb, L4_ANYLOCALTHREAD, L4_NILTHREAD,
+                           (unsigned)IPC_TIMEOUT.raw << 16, &from);
+        result[0] =
+            (got.flags & (1u << L4_ipc_flag_error_indicator)) ? 0xE1u : 1u;
+    }
+    else
+    {
+        /* Receiver: receive from L4_ANYLOCALTHREAD with a finite
+         * receive timeout; verify the tag and the magic payload. */
+        const L4_msg_tag_t got =
+            aslist_sys_ipc(utcb, L4_NILTHREAD, L4_ANYLOCALTHREAD,
+                           (unsigned)IPC_TIMEOUT.raw, &from);
+        const L4_msg_tag_t expect = {
+            .u = 1, .t = 0, .flags = 0, .label = LABEL_ASLIST_PEER};
+        result[1] =
+            (got.raw == expect.raw && utcb->mr[1] == LABEL_ASLIST_PEER_MAGIC)
+                ? 2u
+                : 0xE2u;
+    }
+
+    for (;;)
+        aslist_sys_ipc(utcb, L4_NILTHREAD, utcb->global_id, 0, &from);
 }
 
 /* Create an unassigned raw thread (dest == space_specifier) with us as
@@ -1328,8 +1380,8 @@ static bool aslist_make_as(L4_thread_id owner, unsigned char *utcb_page)
 /* Start a TS_ACTIVE thread whose pager is us via the pager start
  * protocol (tag u=2, label=0, mr[1] = entry, mr[2] = SP). The kernel
  * places the 8-word exception frame below mr[2], so the stack must have
- * 32 bytes of headroom below the SP value passed here; the stub pops
- * its arguments from [SP] upwards. */
+ * 32 bytes of headroom below the SP value passed here; the entry stub
+ * pops its arguments from [SP] upwards. */
 static bool aslist_start_thread(L4_thread_id tid, void *entry, unsigned *sp)
 {
     L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
@@ -1387,13 +1439,15 @@ static void case_as_move_relink(void)
         return;
     }
 
-    /* Start X (pager start protocol). X runs the announce stub in our
-     * AS and blocks send-blocked to us. */
+    /* Start X (pager start protocol). X runs the announcer in our AS
+     * and blocks send-blocked to us. Stack args for the entry stub:
+     * UTCB address, target global id, GOT base. */
     unsigned *const x_sp =
-        (unsigned *)(aslist_x_stack + sizeof aslist_x_stack) - 4;
+        (unsigned *)(aslist_x_stack + sizeof aslist_x_stack) - 8;
     x_sp[0] = (unsigned)((unsigned char *)&__utcb + ASLIST_UTCB_STRIDE);
     x_sp[1] = (unsigned)me;
-    ITEST_CHECK_MSG(aslist_start_thread(x_id, &aslist_announce_stub, x_sp),
+    x_sp[2] = probe_get_got();
+    ITEST_CHECK_MSG(aslist_start_thread(x_id, &aslist_announce_entry, x_sp),
                     "as_move_relink: start X failed");
     ITEST_CHECK_MSG(child_send_blocked(x_id),
                     "as_move_relink: X never send-blocked");
@@ -1589,10 +1643,16 @@ static void case_sibling_head_delete(void)
 
     /* Map the runner code page, both stack pages and the result page
      * into AS3 (map items apply their side effects to the receiver's
-     * AS; the runners share AS3, so one message to R1 suffices). */
-    const unsigned code_base = (unsigned)&aslist_peer_stub & ~0x1FFu;
+     * AS; the runners share AS3, so one message to R1 suffices). The
+     * peer entry and body share the dedicated .text.aslist_peer
+     * subsection (1024-byte aligned, kept consecutive by the linker),
+     * so one 1024-byte fpage covers everything they execute. */
+    const unsigned code_base = (unsigned)&aslist_peer_entry & ~0x3FFu;
+    ITEST_CHECK_MSG((unsigned)&aslist_peer_run >= code_base &&
+                        (unsigned)&aslist_peer_run < code_base + 1024,
+                    "sibling_head_delete: peer body outside the code page");
     const struct L4_map_item items[4] = {
-        L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base, 9),
+        L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base, 10),
                                         L4_readable | L4_executable),
                     code_base),
         L4_map_item(
@@ -1661,7 +1721,8 @@ static void case_sibling_head_delete(void)
     sp2[0] = (unsigned)(aslist_utcb_c + 320); /* R2's UTCB */
     sp2[1] = 2;                               /* role: receiver */
     sp2[2] = (unsigned)aslist_result;
-    ITEST_CHECK_MSG(aslist_start_thread(r2_id, &aslist_peer_stub, sp2),
+    sp2[3] = probe_get_got(); /* GOT base (r9) */
+    ITEST_CHECK_MSG(aslist_start_thread(r2_id, &aslist_peer_entry, sp2),
                     "sibling_head_delete: start R2 failed");
     ITEST_CHECK_MSG(child_recv_blocked(r2_id),
                     "sibling_head_delete: R2 never recv-blocked");
@@ -1671,7 +1732,8 @@ static void case_sibling_head_delete(void)
     sp1[0] = (unsigned)(aslist_utcb_c + 160); /* R1's UTCB */
     sp1[1] = 1;                               /* role: sender */
     sp1[2] = (unsigned)aslist_result;
-    ITEST_CHECK_MSG(aslist_start_thread(r1_id, &aslist_peer_stub, sp1),
+    sp1[3] = probe_get_got(); /* GOT base (r9) */
+    ITEST_CHECK_MSG(aslist_start_thread(r1_id, &aslist_peer_entry, sp1),
                     "sibling_head_delete: start R1 failed");
 
     /* Wait (bounded) for both runners to report through the result
