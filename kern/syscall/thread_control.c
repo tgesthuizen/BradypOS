@@ -112,11 +112,25 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     dest_tcb->global_id = dest;
     if (dest_tcb->as != space_specifier_tcb->as)
     {
-        /* Address-space change: move the reference. */
-        if (dest_tcb->as != NULL && --dest_tcb->as->ref_count == 0)
-            free_as(dest_tcb->as);
+        /* Address-space change: move the address-space reference AND
+         * the sibling-list membership. The thread must be unlinked
+         * from the old AS's list before the reference is dropped (the
+         * old list -- and possibly its head pointer -- must not retain
+         * a thread that has left, and free_as must not run while the
+         * thread is still linked), then linked into the new AS's list
+         * so AS-wide operations (local/anylocal IPC searches) find it. */
+        if (dest_tcb->as != NULL)
+        {
+            as_remove_thread(dest_tcb->as, dest_tcb);
+            if (--dest_tcb->as->ref_count == 0)
+                free_as(dest_tcb->as);
+        }
         dest_tcb->as = space_specifier_tcb->as;
-        dest_tcb->as->ref_count++;
+        if (dest_tcb->as != NULL)
+        {
+            ++dest_tcb->as->ref_count;
+            as_add_thread(dest_tcb->as, dest_tcb);
+        }
     }
     if (scheduler_tcb)
         dest_tcb->scheduler = scheduler;
@@ -210,7 +224,12 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     if (space_control_tcb)
     {
         tcb->as = space_control_tcb->as;
-        tcb->as->ref_count++;
+        ++tcb->as->ref_count;
+        /* Link into the AS sibling list right after the space
+         * specifier, preserving the historical list order (the IPC
+         * partner walks in kern/syscall/ipc.c take the first viable
+         * match, so order is observable -- see as_add_thread in
+         * kern/memory.c). create_thread initialized the links. */
         tcb->next_sibling = space_control_tcb->next_sibling;
         tcb->prev_sibling = space_control_tcb;
         if (tcb->next_sibling)

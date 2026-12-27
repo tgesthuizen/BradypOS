@@ -367,15 +367,12 @@ void delete_thread(struct tcb_t *tcb)
     }
     // Delete from thread_list
     thread_list_delete(tcb->global_id);
-    if (tcb->next_sibling)
-        tcb->next_sibling->prev_sibling = tcb->prev_sibling;
-    if (tcb->prev_sibling)
-        tcb->prev_sibling->next_sibling = tcb->next_sibling;
-    /* If the deleted thread heads its address space's sibling list,
-     * advance the list head to the next sibling so that partner walks
-     * (find_ipc_partner_anylocal) never start at the freed TCB. */
-    if (tcb->as != NULL && tcb->as->first_thread == tcb)
-        tcb->as->first_thread = tcb->next_sibling;
+    /* Unlink from the AS sibling list before dropping the address-space
+     * reference: as_remove_thread fixes up as->first_thread when the
+     * deleted thread is the head and clears the TCB's own links, so the
+     * freed TCB cannot stay reachable from the list. */
+    if (tcb->as != NULL)
+        as_remove_thread(tcb->as, tcb);
     /* Drop the thread's address-space reference and recycle the as_pool
      * slot once the last thread leaves the address space (the pool has
      * only MAX_ADDRESS_SPACES entries and every load_executable()
