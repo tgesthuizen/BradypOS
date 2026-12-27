@@ -17,6 +17,41 @@ programs.
 - `usr/root`: Source code for the init process
 - `boot`: Directory of the boot loader
 
+## MPU support (PMSAv6)
+
+The kernel enforces address-space protection with the RP2040 Cortex-M0+
+MPU (ARMv6-M PMSAv6, 8 regions, ARM DDI0419E B3.5). Design, L4 behavior
+mapping and known MVP deviations: `docs/mpu-design.md`. Key facts:
+
+- `kern/mpu.c` detects the MPU (MPU_TYPE.DREGION + an MPU_CTRL
+  write/readback check, so emulators that return 0xffffffff for
+  unimplemented registers are detected as "no MPU") and programs one
+  naturally aligned power-of-two region per address-space mapping
+  (`struct as_mapping` in `kern/memory.c`, max 8 per AS) on every
+  context switch (`switch_context` in `kern/thread.c`), before the
+  exception return.
+- Unprivileged ASes run with CONTROL.nPRIV=1; kernel threads and root's
+  AS are privileged (MPU PRIVDEFENA background region gives them full
+  access). With no MPU detected, everything stays privileged -- the
+  pre-MPU behavior.
+- MPU faults arrive as HardFault; `kern/fault.c` classifies them
+  (fetch faults use the stacked PC; data-fault addresses are recovered
+  by decoding the Thumb load/store -- ARMv6-M has no fault-address
+  register) and generates the L4 X.2 §7.3 pagefault IPC to the
+  thread's pager (MR0 tag with rwx reason bits, MR1 fault address, MR2
+  faulting IP). Root's default pager policy is record-and-delete.
+- Map/grant items apply their address-space side effects on delivery
+  (`apply_map_item` in `kern/syscall/ipc.c`); `L4_unmap` revokes
+  mappings (f=1 also revokes in the caller's own AS, per L4 X.2 §4.2).
+- Device drivers get their MMIO windows mapped by root at load time
+  (`driver_mmios` in `usr/root/exec.c`). Windows are 16 KiB because the
+  rp2040_utils mmio helpers use the RP2040 atomic register aliases at
+  peripheral+0x1000/+0x2000/+0x3000.
+- Tests: `tests/itest_mpu.c` (run with
+  `tests/run-integration-tests.sh --mpu` on an MPU-enforcing target --
+  real hardware or rp2040js with `tests/emulator/rp2040js-mpu.patch`
+  applied; see `tests/README.md`, "MPU enforcement tests").
+
 ## Documentation
 
 Right now, documentation is not checked into `git`.
@@ -204,20 +239,13 @@ Program properties:
   malloc sources are excluded from the libc build to avoid duplicate
   symbols. `_sbrk` always fails with `ENOMEM` -- sbrk's contiguous
   growth cannot be provided; use malloc/mmap.
-- **Known kernel conformance gap (malloc/mmap)**: root's
-  `ROOT_ALLOC_MEM` reply is spec-correct (L4 X.2 p. 51: tag `u=0, t=2`,
-  two-word grant item at MR 1..2; §5.3 grant semantics), but the
-  kernel's `copy_payload` (`kern/syscall/ipc.c`) does not implement the
-  grant-item case (the item is skipped), so delivering the reply
-  terminates without handing the item over. This is tracked as a
-  kernel gap (see the IPC payload integration tests, PR #8); userspace
-  is written to the spec and does not work around it. Consequence:
-  anything that mallocs -- including `fopen` (newlib allocates a FILE)
-  and buffered printf (newlib allocates the stdio buffer) -- fails today
-  (the allocation comes back empty). Give stdout a user-provided buffer
-  with `setvbuf`
-  and use `open`/`read` instead of `fopen` to stay malloc-free (this is
-  what `usr/hello` does for its working phases).
+- **malloc/mmap grant delivery**: root's `ROOT_ALLOC_MEM` reply is
+  spec-correct (L4 X.2 p. 51: tag `u=0, t=2`, two-word grant item at
+  MR 1..2; §5.3 grant semantics) and the kernel delivers it
+  (`copy_payload` -> `apply_map_item` in `kern/syscall/ipc.c` maps the
+  granted fpage into the receiver's address space), so malloc, `fopen`
+  and buffered printf work. `_sbrk` still always fails with `ENOMEM`
+  (see above); use malloc/mmap.
 - Standard programs must **not** link `libstring` or the `l4` target
   (newlib provides its own string/memory functions and the L4 wrapper
   externals are compiled into `lib/newlib-bradypos` directly --
