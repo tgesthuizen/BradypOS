@@ -1,5 +1,6 @@
 #include <kern/memory.h>
 #include <kern/syscall.h>
+#include <kern/systhread.h>
 #include <kern/thread.h>
 #include <l4/errors.h>
 #include <l4/kip.h>
@@ -25,6 +26,20 @@ void syscall_space_control()
     // TODO: Implement
     (void)redirector;
 
+    /* Space control configures address spaces (KIP/UTCB areas and,
+     * below, the mappings recorded for them). With the MPU those
+     * mappings are protection-relevant -- a caller-chosen utcb_area is
+     * mapped into the target AS with the caller-chosen rights -- so
+     * only privileged callers (kernel threads and the root task) may
+     * invoke this syscall. Root is the only legitimate caller: it
+     * configures every address space it creates. */
+    if (caller->as != NULL && !caller->as->privileged)
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_privilege;
+        return;
+    }
+
     struct tcb_t *target_thread = find_thread_by_global_id(space_specifier);
     if (target_thread == NULL)
     {
@@ -45,6 +60,12 @@ void syscall_space_control()
         target_thread->next_sibling = NULL;
         target_thread->prev_sibling = NULL;
         new_as->utcb_page = L4_nilpage;
+        /* The root task's address space is privileged: its threads run
+         * with CONTROL.nPRIV=0 and keep full hardware access via the
+         * MPU background region (the root task is the trusted init and
+         * must write freshly allocated pages before mapping them into
+         * children). All other address spaces run unprivileged. */
+        new_as->privileged = target_thread == get_root_tcb();
         target_thread->as = new_as;
     }
 
@@ -57,6 +78,25 @@ void syscall_space_control()
         return;
     }
 
+    /* Record the KIP and UTCB areas as mappings of the address space
+     * so that unprivileged threads get MPU regions for them (the KIP
+     * read-only, the UTCB area read/write). Mappings already covered
+     * by a segment mapping (e.g. the UTCB page inside the rw segment)
+     * are folded into the covering entry by as_map. The UTCB area is
+     * mapped read/write regardless of the rights bits the caller
+     * encoded in the fpage: UTCBs must be writable, and callers must
+     * not be able to widen the mapping beyond that. utcb_page is
+     * assigned only after both mappings applied, so a failed call
+     * leaves the address space uninitialized and retryable. */
+    if (as_map(target_thread->as, L4_address(kip_area), L4_size_log2(kip_area),
+               L4_rights(kip_area)) != 0 ||
+        as_map(target_thread->as, L4_address(utcb_area),
+               L4_size_log2(utcb_area), L4_readable | L4_writable) != 0)
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_memory;
+        return;
+    }
     target_thread->as->utcb_page = utcb_area;
 
     if (!L4_is_nil_fpage(kip_area) && !L4_is_nil_fpage(utcb_area) &&
