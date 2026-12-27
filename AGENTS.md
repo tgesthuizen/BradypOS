@@ -43,6 +43,11 @@ mapping and known MVP deviations: `docs/mpu-design.md`. Key facts:
 - Map/grant items apply their address-space side effects on delivery
   (`apply_map_item` in `kern/syscall/ipc.c`); `L4_unmap` revokes
   mappings (f=1 also revokes in the caller's own AS, per L4 X.2 §4.2).
+  Unmap is possession-gated (an fpage no single mapping of the caller's
+  AS covers is a no-op) and revokes recursively only in ASes holding
+  mappings DERIVED from the caller's, following the `mapper_as`
+  provenance recorded in each `struct as_mapping` (`as_unmap_recursive`
+  in `kern/memory.c`) -- never a blind global scan.
 - A pager can resolve a pagefault by replying with a map/grant item
   (u=0, t=2): the kernel applies the mapping to the faulter's AS and
   resumes it at its stacked PC. The faulter must be in a different AS

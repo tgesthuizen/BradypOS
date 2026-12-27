@@ -38,17 +38,29 @@ struct mempool
 extern const struct mempool mempools[];
 
 struct tcb_t;
+struct as_t;
 
 /* One entry of an address space's mapping list. Maps 1:1 onto an MPU
  * region: L4 fpages are power-of-two sized and (when constructed
  * correctly) naturally aligned, so each mapping is programmed as
  * exactly one MPU region at context switch. `rights` holds L4 rwx
- * bits (L4_readable/L4_writable/L4_executable). */
+ * bits (L4_readable/L4_writable/L4_executable).
+ *
+ * Provenance (L4 X.2 §4.2 recursive unmap): `mapper_as` is the address
+ * space that mapped this entry in (NULL for kernel-established mappings
+ * — space_control KIP/UTCB areas record the configuring caller — and
+ * for orphaned entries whose mapper AS was freed; orphaned entries are
+ * never cascade-revoked, a safe-direction under-revocation).
+ * `snd_base` is the source address the mapper sent from. Rights
+ * extension by re-mapping is only applied when base, size, mapper AND
+ * snd_base all match (the "very same mapping" of L4 X.2 §5.2). */
 struct as_mapping
 {
     unsigned base;
     unsigned size_log2;
     unsigned rights;
+    struct as_t *mapper_as;
+    unsigned snd_base;
 };
 
 /* Maximum mappings per address space = MPU region count (RP2040: 8).
@@ -79,15 +91,20 @@ struct as_t *create_as(struct tcb_t *owner);
 /* --- address-space mapping list (L4 X.2 §5.2/§5.3/§4.2 side effects) --- */
 
 /* Add a mapping to the address space, applying L4 X.2 map semantics:
- * identical existing mappings get their rights OR-ed (extension, never
- * revocation), conflicting (overlapping) entries are implicitly
- * unmapped, entries contained in the new mapping with subset rights
- * are dropped, and a new mapping already covered by an existing entry
- * with superset rights is a no-op. Privileged address spaces are not
- * tracked (no-op). Returns 0 on success, -1 when the mapping is
- * malformed (not power-of-two sized/aligned) or the mapping list is
- * full (MPU region budget exhausted). */
-int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights);
+ * the very same existing mapping (same base, size, mapper AND
+ * snd_base) gets its rights OR-ed (extension, never revocation),
+ * conflicting (overlapping) entries are implicitly unmapped, entries
+ * contained in the new mapping with subset rights are dropped, and a
+ * new mapping already covered by an existing entry with superset
+ * rights is a no-op (its provenance is not recorded — safe-direction
+ * under-revocation). `mapper_as`/`snd_base` record the provenance used
+ * by as_unmap_recursive (NULL mapper = kernel-established, never
+ * cascade-revoked). Privileged address spaces are not tracked (no-op).
+ * Returns 0 on success, -1 when the mapping is malformed (not
+ * power-of-two sized/aligned) or the mapping list is full (MPU region
+ * budget exhausted). */
+int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights,
+           struct as_t *mapper_as, unsigned snd_base);
 
 /* Revoke the rights in `revoke` (L4 rwx bits) from all mappings
  * overlapping [base, base + 2^size_log2); entries whose rights drop to
@@ -105,10 +122,19 @@ const struct as_mapping *as_find_mapping(const struct as_t *as, unsigned addr);
  * full rights on everything. */
 unsigned as_rights_on(const struct as_t *as, unsigned base, unsigned size_log2);
 
-/* Revoke rights on [base, 2^size_log2) in every allocated address
- * space except `skip` (NULL skips none). Used by the unmap syscall. */
-void as_revoke_all(unsigned base, unsigned size_log2, unsigned revoke,
-                   const struct as_t *skip);
+/* Spec-conformant recursive unmap (L4 X.2 §4.2): revoke `rights` on
+ * [base, 2^size_log2) in every address space holding a mapping DERIVED
+ * from `source`'s mappings (directly or transitively through the
+ * mapper_as provenance chain), instead of scanning all address spaces
+ * blindly. `source`'s own entries are revoked only when include_self
+ * (control bit f); with f=0 the source AS remains unchanged. The
+ * cascade is range-limited to the given fpage (plus whole-entry
+ * spillover from the partial-overlap approximation) and terminates
+ * because every pass revokes at least one entry (bounded by the total
+ * entry count). Orphaned (NULL-mapper) entries are never cascade-
+ * revoked. No-op on privileged address spaces. */
+void as_unmap_recursive(struct as_t *source, unsigned base, unsigned size_log2,
+                        unsigned rights, bool include_self);
 
 /* Free an address space whose last thread was deleted. */
 void free_as(struct as_t *as);

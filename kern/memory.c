@@ -69,6 +69,22 @@ void free_as(struct as_t *as)
     const unsigned idx = as - as_pool;
     kassert(idx < MAX_ADDRESS_SPACES);
     kassert(as_allocated & (1u << idx));
+    /* Provenance sanitization: entries in OTHER address spaces derived
+     * from this AS must not keep a pointer to the freed (and
+     * reusable) pool slot. Orphaned entries get a NULL mapper and are
+     * therefore never cascade-revoked by as_unmap_recursive — a
+     * safe-direction under-revocation (documented deviation). */
+    for (unsigned i = 0; i < MAX_ADDRESS_SPACES; ++i)
+    {
+        if (&as_pool[i] == as || !(as_allocated & (1u << i)))
+            continue;
+        struct as_t *const other = &as_pool[i];
+        for (unsigned j = 0; j < other->mapping_count; ++j)
+        {
+            if (other->mappings[j].mapper_as == as)
+                other->mappings[j].mapper_as = NULL;
+        }
+    }
     as_allocated &= ~(1u << idx);
     as->mapping_count = 0;
     as->ref_count = 0;
@@ -92,7 +108,8 @@ static bool range_contains(unsigned outer_base, unsigned outer_size_log2,
                                            outer_base + (1u << outer_size_log2);
 }
 
-int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights)
+int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights,
+           struct as_t *mapper_as, unsigned snd_base)
 {
     if (as == NULL || as->privileged)
         return 0; /* privileged address spaces are not tracked */
@@ -112,14 +129,18 @@ int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights)
     for (unsigned i = 0; i < as->mapping_count; ++i)
     {
         struct as_mapping *const m = &as->mappings[i];
-        /* The very same mapping already exists: extend rights by OR
-         * (L4 X.2 §5.2: rights are never revoked by mapping). */
-        if (m->base == base && m->size_log2 == size_log2)
+        /* The very same mapping already exists (same base, size,
+         * mapper AND source address — L4 X.2 §5.2 extension rule):
+         * OR the rights (extension, never revocation). */
+        if (m->base == base && m->size_log2 == size_log2 &&
+            m->mapper_as == mapper_as && m->snd_base == snd_base)
         {
             m->rights |= rights;
             return 0;
         }
-        /* Already covered by an existing entry with superset rights. */
+        /* Already covered by an existing entry with superset rights:
+         * no-op. The covered sub-mapping's provenance is NOT recorded
+         * (safe-direction under-revocation on later unmaps). */
         if (range_contains(m->base, m->size_log2, base, size_log2) &&
             (m->rights & rights) == rights)
         {
@@ -152,8 +173,12 @@ int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights)
 
     if (as->mapping_count == AS_MAX_MAPPINGS)
         return -1; /* MPU region budget exhausted */
-    as->mappings[as->mapping_count++] = (struct as_mapping){
-        .base = base, .size_log2 = size_log2, .rights = rights};
+    as->mappings[as->mapping_count++] =
+        (struct as_mapping){.base = base,
+                            .size_log2 = size_log2,
+                            .rights = rights,
+                            .mapper_as = mapper_as,
+                            .snd_base = snd_base};
     return 0;
 }
 
@@ -212,19 +237,98 @@ unsigned as_rights_on(const struct as_t *as, unsigned base, unsigned size_log2)
     return 0;
 }
 
-/* Revoke rights on [base, 2^size_log2) in every allocated address
- * space except `skip` (NULL skips none). Used by the unmap syscall,
- * which approximates L4 X.2 §4.2 recursive unmapping by scanning all
- * address spaces (mapping provenance is not tracked). */
-void as_revoke_all(unsigned base, unsigned size_log2, unsigned revoke,
-                   const struct as_t *skip)
+/* Revoke `rights` on a single mapping entry. Returns 0 when nothing
+ * changed, 1 when rights bits were cleared (entry stays), 2 when the
+ * entry was removed (swap-with-last: a new entry now occupies slot j). */
+static unsigned revoke_entry(struct as_t *as, unsigned j, unsigned rights)
 {
-    for (unsigned i = 0; i < MAX_ADDRESS_SPACES; ++i)
+    struct as_mapping *const m = &as->mappings[j];
+    const unsigned before = m->rights;
+    m->rights &= ~rights;
+    if (m->rights == before)
+        return 0;
+    if (m->rights == 0)
     {
-        if (!(as_allocated & (1u << i)))
-            continue;
-        if (&as_pool[i] == skip)
-            continue;
-        as_revoke(&as_pool[i], base, size_log2, revoke);
+        as->mappings[j] = as->mappings[as->mapping_count - 1];
+        --as->mapping_count;
+        return 2;
+    }
+    return 1;
+}
+
+/* Spec-conformant recursive unmap (L4 X.2 §4.2): revoke `rights` on
+ * [base, 2^size_log2) in every address space holding a mapping DERIVED
+ * from `source`'s mappings, following the mapper_as provenance chain
+ * transitively, instead of scanning all address spaces blindly.
+ *
+ * `source` is the caller's address space. With include_self (control
+ * bit f=1) its own overlapping entries are revoked directly; with
+ * f=0 the source AS remains completely unchanged (the spec: "remain
+ * unchanged in the current address space") and only its mappees are
+ * revoked. The cascade is range-limited to the given fpage (plus
+ * whole-entry spillover from the partial-overlap approximation) and
+ * runs as a fixpoint over a bitmask of AS pool indices whose mappings
+ * were revoked: every pass revokes at least one entry or terminates,
+ * so it is bounded by the total entry count (16 ASes x 8 entries).
+ *
+ * Approximations (documented deviations): orphaned entries (NULL
+ * mapper, e.g. after their mapper AS was freed) are never cascade-
+ * revoked; provenance of mappings covered by a superset entry is not
+ * recorded (see as_map); revocation within the fpage range may hit a
+ * derived entry whose own source entry lay outside it. All are
+ * safe-direction (under- or range-limited over-revocation within the
+ * requested fpage), never a blind global scan. */
+void as_unmap_recursive(struct as_t *source, unsigned base, unsigned size_log2,
+                        unsigned rights, bool include_self)
+{
+    if (source == NULL)
+        return; /* kernel threads never invoke syscalls; defensive */
+    uint32_t revoked = 1u << (unsigned)(source - as_pool);
+    if (include_self)
+        as_revoke(source, base, size_log2, rights);
+
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (unsigned i = 0; i < MAX_ADDRESS_SPACES; ++i)
+        {
+            if (!(as_allocated & (1u << i)))
+                continue;
+            struct as_t *const as = &as_pool[i];
+            if (as->privileged)
+                continue; /* untracked */
+            if (!include_self && as == source)
+                continue; /* f=0: the current AS remains unchanged */
+            unsigned j = 0;
+            while (j < as->mapping_count)
+            {
+                struct as_mapping *const m = &as->mappings[j];
+                if (m->mapper_as == NULL ||
+                    !(revoked & (1u << (unsigned)(m->mapper_as - as_pool))) ||
+                    !ranges_overlap(base, size_log2, m->base, m->size_log2))
+                {
+                    ++j;
+                    continue;
+                }
+                /* Derived from a revoked source within the fpage
+                 * range: revoke (whole-entry bit clearing, consistent
+                 * with as_revoke's partial-overlap approximation). */
+                const unsigned r = revoke_entry(as, j, rights);
+                if (r == 0)
+                {
+                    ++j;
+                    continue;
+                }
+                revoked |= 1u << i;
+                changed = true;
+                /* r == 2 removed the entry and swapped a new one into
+                 * slot j — re-examine it; r == 1 cleared bits only, so
+                 * move on (re-examining would find nothing to clear and
+                 * the fixpoint must terminate). */
+                if (r == 1)
+                    ++j;
+            }
+        }
     }
 }

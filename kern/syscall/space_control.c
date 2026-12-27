@@ -137,11 +137,15 @@ void syscall_space_control()
      * encoded in the fpage: UTCBs must be writable, and callers must
      * not be able to widen the mapping beyond that. utcb_page is
      * assigned only after both mappings applied, so a failed call
-     * leaves the address space uninitialized and retryable. */
+     * leaves the address space uninitialized and retryable. The
+     * entries record the configuring caller as their provenance
+     * (mapper), so a later unmap by that caller cascades to them per
+     * L4 X.2 §4.2. */
     if (as_map(target_thread->as, L4_address(kip_area), L4_size_log2(kip_area),
-               L4_rights(kip_area)) != 0 ||
+               L4_rights(kip_area), caller->as, L4_address(kip_area)) != 0 ||
         as_map(target_thread->as, L4_address(utcb_area),
-               L4_size_log2(utcb_area), L4_readable | L4_writable) != 0)
+               L4_size_log2(utcb_area), L4_readable | L4_writable, caller->as,
+               L4_address(utcb_area)) != 0)
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_no_memory;

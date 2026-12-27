@@ -46,6 +46,7 @@ apply_map_item(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
     const unsigned base = L4_address(snd_fpage);
     const unsigned size_log2 = L4_size_log2(snd_fpage);
     const unsigned snd_rights = L4_rights(snd_fpage) & 0x7u;
+    const unsigned snd_base = L4_map_item_snd_base(&item);
 
     if (size_log2 < 9 || size_log2 > 31)
         return L4_ipc_error_message_overflow; /* malformed fpage */
@@ -90,8 +91,9 @@ apply_map_item(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
      * keeps its mapping. Only a successfully delivered grant revokes
      * the granter's rights (L4 X.2 §5.3). Privileged granters keep
      * their hardware access -- it cannot be revoked by region
-     * programming. */
-    if (as_map(to->as, base, size_log2, effective) != 0)
+     * programming. The new entry records its provenance (mapper AS +
+     * send base) for spec-conformant recursive unmap (L4 X.2 §4.2). */
+    if (as_map(to->as, base, size_log2, effective, from->as, snd_base) != 0)
         /* Malformed fpage or MPU region budget exhausted: fail the IPC
          * cleanly instead of letting the receiver run unprotected. */
         return L4_ipc_error_message_overflow;
