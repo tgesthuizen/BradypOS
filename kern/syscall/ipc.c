@@ -32,13 +32,33 @@ static bool window_covers_fpage(L4_fpage_t window, unsigned base,
     return wbase <= base && fend <= wend;
 }
 
-/* Apply the address-space side effects of a map/grant item delivered
- * from `from` to `to` (L4 X.2 §5.2/§5.3). `words` are the two item
- * words as sent. Returns an IPC error code when the mapping cannot be
- * applied (malformed fpage or MPU region budget exhausted). */
+/* Validate and apply the address-space side effects of one map/grant
+ * item delivered from `from` to `to` (L4 X.2 §5.2/§5.3). `recv_as` and
+ * `snd_as` are the address spaces whose mapping lists the item is
+ * applied to: copy_payload passes the REAL address spaces in its
+ * delivery phase and scratch copies in its validation phase (see
+ * below). The as_map/as_rights_on/as_revoke wrappers treat NULL and
+ * privileged address spaces exactly like the guards of the former
+ * apply_map_item did (full rights for NULL/privileged senders, no
+ * revocation there, untracked mappings for NULL/privileged receivers),
+ * so passing from->as/to->as directly preserves the old semantics.
+ *
+ * Returns an IPC error code when the item hits a hard error (malformed
+ * fpage or MPU region budget exhausted); spec'd no-ops (same-AS map,
+ * privileged/NULL receiver, item outside the acceptor window, zero
+ * effective rights -- L4 X.2 §5.7) return L4_ipc_error_none without
+ * side effects.
+ *
+ * copy_payload runs this function twice over the same item sequence:
+ * phase 1 against scratch copies of the address spaces (validation dry
+ * run -- a hard error aborts the send before anything real was
+ * touched) and phase 2 against the real address spaces (delivery).
+ * Both phases execute this same function over the same initial state,
+ * so phase 2 cannot hit a hard error that phase 1 did not predict. */
 static enum L4_ipc_error_code
-apply_map_item(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
-               const unsigned words[2], bool is_grant)
+map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
+                const unsigned words[2], bool is_grant, struct as_t *recv_as,
+                struct as_t *snd_as)
 {
     struct L4_map_item item;
     memcpy(&item, words, sizeof item);
@@ -78,27 +98,49 @@ apply_map_item(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
         return L4_ipc_error_none;
 
     /* Effective rights: snd rights AND the mapper's own rights on the
-     * fpage (L4 X.2 §4.1, §5.2). Privileged mappers have full rights. */
+     * fpage (L4 X.2 §4.1, §5.2). as_rights_on() returns full rights for
+     * NULL/privileged senders, which leaves `effective` unchanged --
+     * the same outcome as the old explicit guard. */
     unsigned effective = snd_rights;
-    if (from->as != NULL && !from->as->privileged)
-        effective &= as_rights_on(from->as, base, size_log2);
+    effective &= as_rights_on(snd_as, base, size_log2);
     if (effective == 0)
         return L4_ipc_error_none;
 
     /* Map into the receiver first: if the mapping cannot be applied
      * (region budget exhausted), the IPC fails cleanly and the granter
      * keeps its mapping. Only a successfully delivered grant revokes
-     * the granter's rights (L4 X.2 §5.3). Privileged granters keep
-     * their hardware access -- it cannot be revoked by region
-     * programming. */
-    if (as_map(to->as, base, size_log2, effective) != 0)
+     * the granter's rights (L4 X.2 §5.3). as_revoke() is a no-op for
+     * NULL/privileged granters, which keep their hardware access -- it
+     * cannot be revoked by region programming. */
+    if (as_map(recv_as, base, size_log2, effective) != 0)
         /* Malformed fpage or MPU region budget exhausted: fail the IPC
          * cleanly instead of letting the receiver run unprotected. */
         return L4_ipc_error_message_overflow;
-    if (is_grant && from->as != NULL && !from->as->privileged)
-        as_revoke(from->as, base, size_log2, L4_fully_accessible);
+    if (is_grant)
+        as_revoke(snd_as, base, size_log2, L4_fully_accessible);
     return L4_ipc_error_none;
 }
+
+/* Scratch address spaces for the copy_payload phase-1 validation dry
+ * run (issue #51: a multi-item IPC must be atomic on hard errors).
+ *
+ * Static instead of on the stack because the kernel thread's stack is
+ * only 512 bytes (KERN_STACK_SIZE in kern/systhread.c) and the deepest
+ * syscall path already consumes most of it; two struct as_t copies
+ * (~240 bytes) do not fit there. This is safe because copy_payload
+ * never executes concurrently with itself: it is reached only from
+ * softirq handlers (softirq_svc -> syscall_ipc -> ipc_send/ipc_recv and
+ * softirq_pagefault), which softirq_execute() invokes strictly
+ * sequentially on the kernel thread -- a handler never runs while
+ * another handler is on the stack. The ISRs that can preempt the kernel
+ * thread (__isr_svcall, isr_hardfault, __isr_systick) run on the main
+ * stack and never call copy_payload or mutate address-space mapping
+ * lists (they only set softirq pending bits, kalarm events and thread
+ * states), and all syscall handling is serialized on the kernel thread,
+ * so the real address spaces cannot change between a payload's phase 1
+ * and its phase 2 either. */
+static struct as_t payload_dryrun_recv_as;
+static struct as_t payload_dryrun_snd_as;
 
 static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
 {
@@ -116,15 +158,94 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
     {
         return L4_ipc_error_message_overflow;
     }
-    memcpy(to->utcb->mr + 1, from->utcb->mr + 1, sizeof(unsigned) * msg_tag.u);
     L4_acceptor_t to_acceptor = {.raw = to->utcb->br[0]};
-    unsigned to_br_offset = 1;
-    unsigned to_mr_offset = msg_tag.u + 1;
+    /* Locals shared by the two item walks below (declared once to keep
+     * the kernel-stack frame small). */
+    struct L4_map_item map_item;
+    struct L4_simple_string_item item;
+    struct L4_simple_string_item to_item;
+    unsigned words[2];
+    unsigned from_mr_offset;
+    unsigned to_br_offset;
+    unsigned to_mr_offset;
+    enum L4_ipc_error_code err;
+
+    /* Phase 1: validate every typed item for hard errors, running the
+     * map/grant decisions against scratch copies of the address spaces
+     * so that the real mapping lists, the receiver's UTCB and its
+     * string buffers stay untouched. A hard error anywhere in the
+     * typed section aborts the send here, before any side effect
+     * (receiver MRs, string buffer bytes, address-space mappings,
+     * grant revocations) has occurred -- a failed send is atomic
+     * (issue #51). The walk mirrors the phase-2 delivery loop item for
+     * item (same order, same checks), so the first hard error found
+     * here is exactly the one delivery would hit; spec'd no-ops are
+     * not errors and validate clean (L4 X.2 §5.7). */
+    if (to->as != NULL)
+        payload_dryrun_recv_as = *to->as;
+    if (from->as != NULL)
+        payload_dryrun_snd_as = *from->as;
+    struct as_t *const dry_recv_as =
+        to->as != NULL ? &payload_dryrun_recv_as : NULL;
+    struct as_t *const dry_snd_as =
+        from->as != NULL ? &payload_dryrun_snd_as : NULL;
+    to_br_offset = 1;
+    for (from_mr_offset = msg_tag.u + 1;
+         from_mr_offset < msg_tag.u + msg_tag.t + (unsigned)1;
+         from_mr_offset += 2)
+    {
+        memcpy(&map_item, &from->utcb->mr[from_mr_offset], sizeof map_item);
+        switch (map_item.type)
+        {
+        case L4_data_type_map_item:
+        case L4_data_type_grant_item:
+            memcpy(words, &from->utcb->mr[from_mr_offset],
+                   sizeof(unsigned) * 2);
+            err = map_item_effect(from, to, to_acceptor, words,
+                                  map_item.type == L4_data_type_grant_item,
+                                  dry_recv_as, dry_snd_as);
+            if (err != L4_ipc_error_none)
+                return err;
+            break;
+        case L4_data_type_string_item:
+            memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
+            if (to_acceptor.s == 0)
+            {
+                return L4_ipc_error_message_overflow;
+            }
+            if (item.compound != 0)
+            {
+                // TODO: Implement
+                panic("Compound strings are not yet implemented\n");
+            }
+            memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
+            if (to_item.compound != 0)
+            {
+                // TODO: Implement
+                panic("Compound strings are not yet implemented\n");
+            }
+            if (to_item.length < item.length)
+            {
+                return L4_ipc_error_message_overflow;
+            }
+            to_br_offset += 2;
+            break;
+        case L4_data_type_ctrl_xfer_item:
+            // TODO: Implement
+            break;
+        }
+    }
+
+    /* Phase 2: deliver. Phase 1 ran the same decisions over the same
+     * initial state, so the applications below cannot hit a hard error;
+     * the error checks are kept as defense in depth. */
+    memcpy(to->utcb->mr + 1, from->utcb->mr + 1, sizeof(unsigned) * msg_tag.u);
+    to_br_offset = 1;
+    to_mr_offset = msg_tag.u + 1;
     // TODO: Properly handle typed items
-    for (unsigned from_mr_offset = msg_tag.u + 1;
+    for (from_mr_offset = msg_tag.u + 1;
          from_mr_offset < msg_tag.u + msg_tag.t + (unsigned)1;)
     {
-        struct L4_map_item map_item;
         memcpy(&map_item, &from->utcb->mr[from_mr_offset], sizeof map_item);
         /* Determine whether this is the last typed item in the message.
          * Each item occupies two MRs; the loop runs while
@@ -143,7 +264,6 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
              * the last item) and applies the address-space side
              * effects of the mapping/grant (L4 X.2 §5.2/§5.3) to the
              * receiver's address space. */
-            unsigned words[2];
             memcpy(words, &from->utcb->mr[from_mr_offset],
                    sizeof(unsigned) * 2);
             if (is_last_item)
@@ -151,16 +271,15 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
             else
                 words[0] |= 1u; /* set C bit when more items follow */
             memcpy(&to->utcb->mr[to_mr_offset], words, sizeof(unsigned) * 2);
-            const enum L4_ipc_error_code map_err =
-                apply_map_item(from, to, to_acceptor, words,
-                               map_item.type == L4_data_type_grant_item);
-            if (map_err != L4_ipc_error_none)
-                return map_err;
+            err = map_item_effect(from, to, to_acceptor, words,
+                                  map_item.type == L4_data_type_grant_item,
+                                  to->as, from->as);
+            if (err != L4_ipc_error_none)
+                return err;
             break;
         }
         case L4_data_type_string_item:
         {
-            struct L4_simple_string_item item;
             memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
             if (to_acceptor.s == 0)
             {
@@ -171,7 +290,6 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
                 // TODO: Implement
                 panic("Compound strings are not yet implemented\n");
             }
-            struct L4_simple_string_item to_item;
             memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
             if (to_item.compound != 0)
             {
