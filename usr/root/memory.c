@@ -71,6 +71,11 @@ void *alloc_pages(size_t num_pages)
 {
     return linked_list_alloc_pages(&state, num_pages);
 }
+
+void *alloc_pages_aligned(size_t num_pages, unsigned align_log2)
+{
+    return linked_list_alloc_pages_aligned(&state, num_pages, align_log2);
+}
 void free_pages(void *base, size_t num_pages)
 {
     return linked_list_free_pages(&state, base, num_pages);
@@ -88,25 +93,17 @@ static void create_ipc_alloc_error(int errno)
 }
 
 /**
- * TODO: Right now we only provide information to the calling process which
- * memory region is free for it.
- * Update the protocol so that actual map objects are handed out and make sure
- * to also take access rights away when a process frees pages.
+ * ROOT_ALLOC_MEM handler: allocates the requested fpage (power-of-two
+ * size, naturally aligned so it forms a valid MPU region) from the
+ * root heap and replies with a grant item (L4 X.2 §5.3, p. 57; the
+ * two-word grant item sits at MR 1..2, so the tag declares u = 0,
+ * t = 2). The kernel applies the grant side effect on delivery:
+ * the fpage is mapped into the caller's address space with the
+ * requested rights (AND the granter's rights).
  *
- * The reply is spec-conformant (L4 X.2, "Messages and Message Registers",
- * p. 51): the untyped words live in MR 1..u and the typed items in
- * MR u+1..u+t. The two-word grant item sits at MR 1..2, so the tag must
- * declare u = 0, t = 2 (cf. the spec's own example "struct (label,
- * MapItem m)" with u = 0, t = 2 and the item at MR 1,2).
- *
- * KNOWN KERNEL CONFORMANCE GAP: the kernel's copy_payload (kern/syscall/
- * ipc.c) does not implement the grant-item case (the item is skipped),
- * so delivering this spec-correct reply terminates without handing the
- * grant item to the receiver. Per L4 X.2 §5.3 (p. 57) a grant item hands the
- * fpage over to the grantee (conflicting pages in the grantee are implicitly
- * unmapped, the granter loses access until the page is returned). This is
- * tracked as a kernel gap (see the IPC payload integration tests); userspace is
- * written to the spec and does not work around it.
+ * The reply is spec-conformant (L4 X.2, "Messages and Message
+ * Registers", p. 51): the untyped words live in MR 1..u and the typed
+ * items in MR u+1..u+t.
  */
 void handle_ipc_alloc(L4_msg_tag_t msg_tag)
 {
@@ -127,8 +124,12 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
         return;
     }
     // The requested fpage encodes the size as 1 << (s + 9) bytes;
-    // alloc_pages takes a count of 512-byte pages.
-    void *mem = alloc_pages(1 << requested_fpage.s);
+    // alloc_pages_aligned takes a count of 512-byte pages and the
+    // log2 byte alignment. The allocation is naturally aligned to its
+    // (power-of-two) size so that the granted fpage forms a valid MPU
+    // region.
+    void *mem =
+        alloc_pages_aligned(1 << requested_fpage.s, requested_fpage.s + 9);
     if (mem == NULL)
     {
         create_ipc_alloc_error(ENOMEM);

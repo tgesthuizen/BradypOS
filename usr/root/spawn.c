@@ -154,7 +154,7 @@ void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from)
         goto error;
     }
 
-    L4_thread_id child = load_executable(exe_mapping.addr);
+    L4_thread_id child = load_executable(exe_mapping.addr, path);
     if (child == L4_NILTHREAD)
     {
         goto error;

@@ -54,6 +54,39 @@ L4_utcb_t *L4_my_utcb()
                          is_romfs_thread * UTCB_ALIGN);
 }
 
+/* --- pagefault handling (L4 X.2 §7.3, p. 82) ----------------------------
+ * Root is the pager of every program it spawns, so the kernel generates
+ * pagefault IPCs to root when a program faults. Default policy: record
+ * the fault and delete the faulting thread (faults are fatal); no reply
+ * is sent. A pager could instead reply with a map/grant item (u=0, t=2)
+ * to resolve the fault and resume the thread. */
+static struct
+{
+    L4_thread_id thread;
+    unsigned address;
+    unsigned ip;
+    unsigned reason;
+    unsigned count;
+} last_pagefault;
+
+static void handle_pagefault(L4_msg_tag_t msg_tag, L4_thread_id from)
+{
+    unsigned address = 0;
+    unsigned ip = 0;
+    if (msg_tag.u >= 1)
+        L4_store_mr(1, &address);
+    if (msg_tag.u >= 2)
+        L4_store_mr(2, &ip);
+    last_pagefault.thread = from;
+    last_pagefault.address = address;
+    last_pagefault.ip = ip;
+    last_pagefault.reason = L4_PAGEFAULT_REASON(msg_tag);
+    ++last_pagefault.count;
+    /* Delete the faulting thread; no reply is sent. */
+    L4_thread_control(from, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
+                      (void *)-1);
+}
+
 int main()
 {
 
@@ -128,6 +161,12 @@ int main()
         if (L4_ipc_failed(msg_tag))
         {
             // TODO: Properly log error
+            continue;
+        }
+
+        if (L4_is_pagefault_tag(msg_tag))
+        {
+            handle_pagefault(msg_tag, from);
             continue;
         }
 
