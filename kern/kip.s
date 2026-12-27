@@ -1,15 +1,18 @@
 	.cpu cortex-m0plus
 	.thumb
 	# .kipdata is placed last in .data and .kipbss first in .bss by
-	# rom_app.ld (see the comment there). the_kip must be 512-byte
+	# rom_app.ld (see the comment there). the_kip must be 1024-byte
 	# aligned so the runtime KIP fpage (L4_fpage_log2(&the_kip, 10),
-	# kern/memory.c) starts exactly at the_kip: the fpage base is
-	# floor512(&the_kip), and with any lower alignment the fpage would
-	# reach back into the preceding .data objects and expose them to
-	# userspace (root maps the KIP fpage into every program it spawns,
+	# kern/memory.c) starts exactly at the_kip AND forms a valid MPU
+	# region: the fpage base is floor512(&the_kip) and its size is
+	# 1024 bytes, so the base must be 1024-aligned for the MPU
+	# (naturally aligned power-of-two regions, ARM DDI0419E B3.5).
+	# With any lower alignment the fpage would also reach back into
+	# the preceding .data objects and expose them to userspace (root
+	# maps the KIP fpage into every program it spawns,
 	# usr/root/exec.c).
 	.section ".kipdata", "dwa"
-	.align 9
+	.align 10
 	.global the_kip, __L4_boot_info
 	.hidden the_kip
 	.type the_kip, %object

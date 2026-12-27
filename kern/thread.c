@@ -2,10 +2,12 @@
 #include <kern/hardware.h>
 #include <kern/kalarm.h>
 #include <kern/memory.h>
+#include <kern/mpu.h>
 #include <kern/platform.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 #include <l4/errors.h>
+#include <l4/ipc.h>
 #include <l4/space.h>
 #include <l4/thread.h>
 #include <stddef.h>
@@ -207,6 +209,7 @@ struct tcb_t *create_thread(L4_thread_id global_id)
     tcb->sched_seq = 0;
     tcb->state = TS_INACTIVE;
     tcb->utcb = NULL;
+    tcb->fault_ipc = false;
     thread_list_insert(tcb - tcb_store, global_id);
     return tcb;
 }
@@ -345,7 +348,20 @@ void delete_thread(struct tcb_t *tcb)
      * to on the next context switch. */
     if (current_thread_idx == (unsigned)(tcb - tcb_store))
         current_thread_idx = THREAD_IDX_INVALID;
+    /* Drop the thread's address-space reference; free the address space
+     * (and its MPU mapping list) when the last thread leaves it. The
+     * root task's address space is never freed: deleting the root thread
+     * panics before this point. */
+    if (tcb->as != NULL)
+    {
+        struct as_t *const as = tcb->as;
+        tcb->as = NULL;
+        kassert(as->ref_count > 0);
+        if (--as->ref_count == 0)
+            free_as(as);
+    }
     tcb->global_id = L4_NILTHREAD;
+    tcb->fault_ipc = false;
     free_tcb(tcb);
 }
 
@@ -355,6 +371,12 @@ void write_utcb(struct tcb_t *tcb)
     tcb->utcb->processor_no = 0;
     tcb->utcb->t_pager = tcb->pager;
     tcb->utcb->error = 0;
+    /* BradypOS convention: a fresh thread accepts mappings/grants into
+     * the complete address space, so that root can push a new program's
+     * segment mappings before the pager start protocol (L4 X.2 §5.7
+     * acceptor). String/control items stay disabled (s=0, c=0) until
+     * the thread installs its own acceptor. */
+    tcb->utcb->br[0] = L4_map_grant_items(L4_complete_address_space).raw;
 }
 
 struct tcb_t *get_current_thread()
@@ -380,6 +402,45 @@ switch_context(struct thread_context_t *current_context)
     if (tcb_ctx != NULL)
         *tcb_ctx = *current_context;
     schedule_next_thread();
+    /* Program the MPU for the incoming thread and select its privilege
+     * level before the exception return: the hardware performs the
+     * return-path unstacking with the new CONTROL.nPRIV, so the
+     * incoming thread's regions must be in place already. Privileged
+     * threads (kernel threads and the root task's address space) keep
+     * full access via the MPU background region (PRIVDEFENA); regions
+     * left over from a previous user address space never hinder them
+     * because all user regions grant privileged read/write. */
+    struct tcb_t *const next = get_current_thread();
+    /* Privilege decision: threads of privileged address spaces and
+     * genuine kernel threads (as == NULL with a low thread number) run
+     * privileged; everything else runs unprivileged with its AS's
+     * regions. Two as == NULL exceptions are legitimate: kernel
+     * threads, and the root thread before its first space_control
+     * call (the kernel starts root without an AS; root is the trusted
+     * init and assigns itself one immediately). Any OTHER user-numbered
+     * thread with as == NULL must never be runnable (TS_ACTIVE implies
+     * an assigned AS) -- if one ever is, that is a kernel bug; fail
+     * closed with a panic instead of silently handing it full hardware
+     * access. */
+    const bool next_privileged =
+        next->as != NULL
+            ? next->as->privileged
+            : (L4_thread_no(next->global_id) < L4_USER_THREAD_START ||
+               next == get_root_tcb());
+    if (mpu_present() && !next_privileged && next->as == NULL)
+        panic("User thread without address space became runnable\n");
+    if (mpu_present() && !next_privileged)
+    {
+        mpu_program_regions(next->as->mappings, next->as->mapping_count);
+        mpu_set_thread_privilege(false);
+    }
+    else
+    {
+        /* No MPU (or a privileged thread): run privileged. Without an
+         * MPU this preserves the pre-MPU behavior exactly; with an MPU
+         * the background region (PRIVDEFENA) gives full access. */
+        mpu_set_thread_privilege(true);
+    }
     dbg_log(DBG_SCHEDULE, "Switched to thread 0x%08x\n",
             get_current_thread()->global_id);
     return get_current_ctx();
