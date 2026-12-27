@@ -1,5 +1,6 @@
 #include <kern/platform.h>
 #include <kern/softirq.h>
+#include <kern/syscall.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 
@@ -9,10 +10,9 @@ struct softirq_entry_t
     void (*handler)();
 };
 
-extern void softirq_svc();
-
 static volatile int softirq_pending;
-static void (*const softirq_func[SIRQ_LAST])() = {softirq_svc};
+static void (*const softirq_func[SIRQ_LAST])() = {softirq_svc,
+                                                  softirq_pagefault};
 
 void softirq_schedule(enum softirq_type_t type)
 {

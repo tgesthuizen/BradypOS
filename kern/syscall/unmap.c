@@ -1,4 +1,62 @@
 #include <kern/memory.h>
 #include <kern/syscall.h>
+#include <kern/thread.h>
+#include <l4/errors.h>
+#include <l4/space.h>
+#include <l4/utcb.h>
 
-void syscall_unmap() { unblock_caller(); }
+/* L4 X.2 §4.2 (p. 42) unmap syscall.
+ *
+ * The control word (R0) holds k (bits 0..5: highest MR holding an
+ * fpage) and f (bit 6). MR 0..k hold the fpages to process; their rwx
+ * bits select the rights to revoke (1 = revoke, 0 = leave unchanged).
+ * f=0 revokes in all other address spaces (approximating the spec's
+ * recursive unmap of address spaces the caller mapped into -- mapping
+ * provenance is not tracked), f=1 additionally revokes in the caller's
+ * own address space.
+ *
+ * Deviations (documented in docs/mpu-design.md): the R/W/X status bits
+ * are always reported as 0 (ARMv6-M has no accessed/dirty bits), and
+ * partially overlapping mappings have the revoked bits cleared on the
+ * whole entry. Invalid fpages (nilpage excepted, which is a no-op per
+ * spec) are skipped. */
+void syscall_unmap()
+{
+    unsigned *const sp = (unsigned *)caller->ctx.sp;
+    const L4_unmap_control_t control = {.raw = sp[THREAD_CTX_STACK_R0]};
+    const unsigned count = control.k + 1;
+    if (count > L4_MR_COUNT)
+    {
+        caller->utcb->error = L4_error_invalid_parameter;
+        sp[THREAD_CTX_STACK_R0] = 0;
+        unblock_caller();
+        return;
+    }
+
+    for (unsigned i = 0; i < count; ++i)
+    {
+        L4_fpage_t fpage;
+        fpage.raw = caller->utcb->mr[i];
+        /* Report the (untracked) status bits as 0: clear the rights
+         * field of the returned fpage. */
+        caller->utcb->mr[i] = fpage.raw & ~0xFu;
+
+        if (L4_is_nil_fpage(fpage))
+            continue; /* nilpage: no-op (L4 X.2 §4.2) */
+        const unsigned size_log2 = L4_size_log2(fpage);
+        const unsigned revoke = L4_rights(fpage) & 0x7u;
+        if (revoke == 0)
+            continue; /* status read only */
+        /* Reject fpages that cannot form a valid mapping range. */
+        if (size_log2 < 9 || size_log2 > 31)
+            continue;
+        const unsigned base = L4_address(fpage);
+        if (base + (1u << size_log2) < base)
+            continue; /* wraps the address space */
+
+        if (control.f)
+            as_revoke(caller->as, base, size_log2, revoke);
+        as_revoke_all(base, size_log2, revoke, control.f ? NULL : caller->as);
+    }
+    unblock_caller();
+}

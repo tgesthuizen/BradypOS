@@ -13,11 +13,106 @@
 #include <stddef.h>
 #include <string.h>
 
+/* Does the acceptor receive window cover the fpage [base, 2^size_log2)
+ * (L4 X.2 §5.7)? Windows with s >= 22 are >= 2^31 bytes and treated as
+ * covering the whole address space (the only use is
+ * L4_complete_address_space). */
+static bool window_covers_fpage(L4_fpage_t window, unsigned base,
+                                unsigned size_log2)
+{
+    if (L4_is_nil_fpage(window))
+        return false;
+    if (window.s >= 22)
+        return true;
+    const unsigned wbase = L4_address(window);
+    const unsigned long long wend =
+        (unsigned long long)wbase + (1u << (window.s + 9));
+    const unsigned long long fend =
+        (unsigned long long)base + (1u << size_log2);
+    return wbase <= base && fend <= wend;
+}
+
+/* Apply the address-space side effects of a map/grant item delivered
+ * from `from` to `to` (L4 X.2 §5.2/§5.3). `words` are the two item
+ * words as sent. Returns an IPC error code when the mapping cannot be
+ * applied (malformed fpage or MPU region budget exhausted). */
+static enum L4_ipc_error_code
+apply_map_item(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
+               const unsigned words[2], bool is_grant)
+{
+    struct L4_map_item item;
+    memcpy(&item, words, sizeof item);
+    const L4_fpage_t snd_fpage = L4_map_item_snd_fpage(&item);
+    const unsigned base = L4_address(snd_fpage);
+    const unsigned size_log2 = L4_size_log2(snd_fpage);
+    const unsigned snd_rights = L4_rights(snd_fpage) & 0x7u;
+
+    if (size_log2 < 9 || size_log2 > 31)
+        return L4_ipc_error_message_overflow; /* malformed fpage */
+
+    /* A map operation is a no-op within the same address space
+     * (L4 X.2 §5.2). */
+    if (from->as == to->as)
+        return L4_ipc_error_none;
+    /* Privileged receivers keep full hardware access via the MPU
+     * background region; their mappings are not tracked. */
+    if (to->as == NULL || to->as->privileged)
+        return L4_ipc_error_none;
+
+    /* Reject fpages that cannot form a valid MPU region (naturally
+     * aligned, not wrapping the address space) before any side effect
+     * -- as_map re-checks this, but the grant revocation below must
+     * never run for a fpage that cannot be mapped. */
+    if ((base & ((1u << size_log2) - 1)) != 0 ||
+        base + (1u << size_log2) < base)
+        return L4_ipc_error_message_overflow;
+
+    /* The receiver's acceptor window must cover the snd fpage,
+     * otherwise the mapping is not accepted (L4 X.2 §5.7). A pager's
+     * reply to a pagefault is the exception: the kernel accepts into
+     * the complete address space on behalf of the faulting thread
+     * (L4 X.2 §7.3), so the faulter's own acceptor does not apply. */
+    const L4_fpage_t recv_window =
+        to->fault_ipc ? L4_complete_address_space : L4_recv_window(to_acceptor);
+    if (!window_covers_fpage(recv_window, base, size_log2))
+        return L4_ipc_error_none;
+
+    /* Effective rights: snd rights AND the mapper's own rights on the
+     * fpage (L4 X.2 §4.1, §5.2). Privileged mappers have full rights. */
+    unsigned effective = snd_rights;
+    if (from->as != NULL && !from->as->privileged)
+        effective &= as_rights_on(from->as, base, size_log2);
+    if (effective == 0)
+        return L4_ipc_error_none;
+
+    /* Map into the receiver first: if the mapping cannot be applied
+     * (region budget exhausted), the IPC fails cleanly and the granter
+     * keeps its mapping. Only a successfully delivered grant revokes
+     * the granter's rights (L4 X.2 §5.3). Privileged granters keep
+     * their hardware access -- it cannot be revoked by region
+     * programming. */
+    if (as_map(to->as, base, size_log2, effective) != 0)
+        /* Malformed fpage or MPU region budget exhausted: fail the IPC
+         * cleanly instead of letting the receiver run unprotected. */
+        return L4_ipc_error_message_overflow;
+    if (is_grant && from->as != NULL && !from->as->privileged)
+        as_revoke(from->as, base, size_log2, L4_fully_accessible);
+    return L4_ipc_error_none;
+}
+
 static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
 {
     L4_msg_tag_t msg_tag = {.raw = from->utcb->mr[0]};
     const unsigned payload_size = msg_tag.u + msg_tag.t;
-    if (payload_size > L4_MR_COUNT)
+    /* MR0 holds the tag, so the payload (u untyped + t typed words)
+     * must fit into mr[1..L4_MR_COUNT-1]; mr[L4_MR_COUNT] would alias
+     * br[0] in struct L4_utcb. Typed items are two words each, so t
+     * must be even -- an odd t would make the item loop read past the
+     * declared typed section (and past the MR file at the boundary).
+     * (Bound fixed from the pre-existing `> L4_MR_COUNT`, which
+     * allowed u+t == 16 and wrote mr[16] == br[0]; itest_payctl
+     * .mr_file_boundary_16 demonstrates the old out-of-bounds write.) */
+    if (payload_size > L4_MR_COUNT - 1 || (msg_tag.t & 1u) != 0)
     {
         return L4_ipc_error_message_overflow;
     }
@@ -42,13 +137,12 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
         case L4_data_type_map_item:
         case L4_data_type_grant_item:
         {
-            /* Map and grant items are delivered as two MR words.  On this
-             * platform (single address space, no MMU) the address-space
-             * side effects of mapping/granting are not observable, so
-             * delivery of the item words — with the receiver-side C bit
-             * regenerated per L4 X.2 p.51 — is the entire implementable
-             * semantics.  C=1 means "more items follow", C=0 on the last
-             * item. */
+            /* Map and grant items are delivered as two MR words. On
+             * delivery the kernel regenerates the receiver-side C bit
+             * per L4 X.2 p.51 (C=1 means "more items follow", C=0 on
+             * the last item) and applies the address-space side
+             * effects of the mapping/grant (L4 X.2 §5.2/§5.3) to the
+             * receiver's address space. */
             unsigned words[2];
             memcpy(words, &from->utcb->mr[from_mr_offset],
                    sizeof(unsigned) * 2);
@@ -57,6 +151,11 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
             else
                 words[0] |= 1u; /* set C bit when more items follow */
             memcpy(&to->utcb->mr[to_mr_offset], words, sizeof(unsigned) * 2);
+            const enum L4_ipc_error_code map_err =
+                apply_map_item(from, to, to_acceptor, words,
+                               map_item.type == L4_data_type_grant_item);
+            if (map_err != L4_ipc_error_none)
+                return map_err;
             break;
         }
         case L4_data_type_string_item:
@@ -106,9 +205,17 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
                                      .flags = 0,
                                      .label = msg_tag.label}
                           .raw;
-    unsigned *const to_sp = (unsigned *)to->ctx.sp;
-    to_sp[THREAD_CTX_STACK_R0] =
-        (to->as == from->as) ? from->local_id : from->global_id;
+    /* Report the sender id in the receiver's stacked r0 -- except when
+     * the receiver is a pagefault-parked thread (fault_ipc): its saved
+     * registers hold the fault context, not IPC arguments, and the
+     * pager's reply must resume it with its fault-time registers
+     * intact (L4 X.2 §7.3 transparency). */
+    if (!to->fault_ipc)
+    {
+        unsigned *const to_sp = (unsigned *)to->ctx.sp;
+        to_sp[THREAD_CTX_STACK_R0] =
+            (to->as == from->as) ? from->local_id : from->global_id;
+    }
     return L4_ipc_error_none;
 }
 
@@ -330,6 +437,10 @@ static enum ipc_phase_result ipc_send(struct tcb_t *target, L4_thread_id to,
         }
         disable_interrupts();
         set_thread_state(to_tcb, TS_RUNNABLE);
+        /* A woken pagefault thread (L4 X.2 §7.3) resumes at its stacked
+         * PC and re-executes the faulting instruction; the mapping from
+         * the pager's reply has been applied by copy_payload. */
+        to_tcb->fault_ipc = false;
         enable_interrupts();
         return res;
     }
@@ -429,6 +540,7 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
             set_ipc_error(from_tcb);
             disable_interrupts();
             set_thread_state(from_tcb, TS_RUNNABLE);
+            from_tcb->fault_ipc = false;
             enable_interrupts();
             return ipc_phase_error;
         }
@@ -445,7 +557,21 @@ ipc_recv(struct tcb_t *target, L4_thread_id from_specifier, L4_time_t timeout)
         /* The send phase completed before its timeout fired; drop the
          * timeout event so it cannot wake the thread spuriously. */
         remove_kalarm_event(&from_tcb->kevent);
-        set_thread_state(from_tcb, TS_IPC_COMPLETING);
+        if (from_tcb->fault_ipc)
+        {
+            /* Kernel-generated pagefault IPC (L4 X.2 §7.3): the
+             * faulting thread's "send" was the pagefault message. It
+             * now waits for the pager's map/grant reply instead of
+             * running a receive phase -- its saved registers hold the
+             * fault context, not IPC arguments. The reply is matched
+             * against the pager's id only. */
+            from_tcb->ipc_from = target->global_id;
+            set_thread_state(from_tcb, TS_RECV_BLOCKED);
+        }
+        else
+        {
+            set_thread_state(from_tcb, TS_IPC_COMPLETING);
+        }
         enable_interrupts();
         return ipc_phase_done;
     }
@@ -608,4 +734,45 @@ void do_ipc_timeout(unsigned data)
             .raw;
     set_thread_state(target_tcb, TS_RUNNABLE);
     enable_interrupts();
+}
+
+/* Pagefault softirq (L4 X.2 §7.3): a faulting thread was parked by the
+ * HardFault handler as a blocked sender to its pager, with the
+ * pagefault message already written into its UTCB. If the pager is
+ * ALREADY blocked in receive, nothing would ever match the parked
+ * sender (the pager's receive syscall was processed before the fault),
+ * so complete the delivery here: copy the message into the pager's
+ * UTCB, wake the pager, and park the faulting thread as a receiver
+ * waiting for the pager's map/grant reply. If the pager is not blocked
+ * right now, leave the thread parked -- the pager's next receive
+ * syscall finds it through the regular partner walk. */
+void softirq_pagefault()
+{
+    const unsigned thread_count = get_thread_count();
+    for (unsigned i = 0; i < thread_count; ++i)
+    {
+        struct tcb_t *const faulting = get_thread_by_index(i);
+        if (!faulting->fault_ipc || faulting->state != TS_SEND_BLOCKED)
+            continue;
+        struct tcb_t *const pager =
+            find_thread_by_global_id(faulting->ipc_from);
+        if (pager == NULL || pager->state != TS_RECV_BLOCKED)
+            continue;
+        /* May the pager receive from this thread? (Its ipc_from must
+         * reference the faulting thread or ANYTHREAD.) */
+        if (!is_viable_ipc_partner(faulting, pager))
+            continue;
+        if (copy_payload(faulting, pager) != L4_ipc_error_none)
+            continue; /* leave parked; the pager's recv will retry */
+        disable_interrupts();
+        remove_kalarm_event(&faulting->kevent);
+        faulting->ipc_from = pager->global_id;
+        set_thread_state(faulting, TS_RECV_BLOCKED);
+        set_thread_state(pager, TS_RUNNABLE);
+        enable_interrupts();
+        dbg_log(DBG_IPC,
+                "Delivered pagefault IPC from thread %#08x to pager "
+                "%#08x\n",
+                faulting->global_id, pager->global_id);
+    }
 }

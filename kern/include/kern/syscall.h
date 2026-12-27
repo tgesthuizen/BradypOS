@@ -21,6 +21,10 @@ void syscall_ipc();
 void syscall_unmap();
 void syscall_schedule();
 
+/* Softirq handlers (run on the kernel thread). */
+void softirq_svc();
+void softirq_pagefault();
+
 bool fpage_contains_object(L4_fpage_t page, void *object_base,
                            size_t object_size);
 

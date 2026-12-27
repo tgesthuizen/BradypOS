@@ -9,14 +9,12 @@
  * GRANT ITEM (L4 X.2 §5.3, p. 57) describing the handed-over fpage.
  * munmap (bradypos_munmap) returns pages with ROOT_FREE_MEM.
  *
- * KNOWN KERNEL CONFORMANCE GAP: the reply is spec-correct (tag u=0, t=2,
- * grant item at MR 1..2 -- L4 X.2 p. 51), but the kernel's copy_payload
- * (kern/syscall/ipc.c) does not implement the grant-item case (the item
- * is skipped), so delivering the reply terminates without handing the
- * item to the receiver. This is a
- * kernel gap (tracked by the IPC payload integration tests), not something
- * userspace works around: the protocol exchange below is written to the
- * spec.
+ * The kernel delivers the grant item (kern/syscall/ipc.c copy_payload
+ * -> apply_map_item, L4 X.2 §5.2/§5.3): the reply is spec-correct (tag
+ * u=0, t=2, grant item at MR 1..2 -- L4 X.2 p. 51) and the granted
+ * fpage is mapped into the receiver's address space on delivery. The
+ * protocol exchange below is written to the spec; userspace does not
+ * work around kernel behavior.
  *
  * malloc sub-allocates the mmap'd regions with lib/buddy/
  * linked_list_alloc.c (the same page-granular allocator root uses for
