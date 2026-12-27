@@ -34,11 +34,18 @@
 #   --libc      libc-integration suite (tests/itest_libc.c, a standard C
 #               program built against newlib via
 #               bradypos_add_standard_program); image stamped from
-#               tests/dist/libc.yaml. The file-I/O cases pass today; the
-#               memory-allocation cases FAIL until the kernel delivers
-#               ROOT_ALLOC_MEM grant items (known kernel conformance gap,
-#               see lib/newlib-bradypos/memory.c), so this mode exits
-#               non-zero for now -- that is expected, not a hang.
+#               tests/dist/libc.yaml. All cases pass, including the
+#               memory-allocation cases (the kernel delivers ROOT_ALLOC_MEM
+#               grant items since the map/grant rework in
+#               kern/syscall/ipc.c).
+#   --mpu       MPU-enforcement distribution (sequential driver +
+#               tests/itest_mpu.c); image stamped from tests/dist/mpu.yaml.
+#               Requires an MPU-ENFORCING target: real RP2040 hardware or
+#               rp2040js with tests/emulator/rp2040js-mpu.patch applied
+#               (see tests/README.md). On the unpatched emulator the
+#               itest_mpu fault cases FAIL by design (the kernel degrades
+#               gracefully and no fault ever occurs), so this mode is not
+#               part of the default CI run.
 #   --per-suite stamp and run each suite of the selected distribution in
 #               a SEPARATE emulator run (mkdist --only-suite <suite>), so
 #               a kernel hang in one suite cannot mask the others. Prints
@@ -90,6 +97,7 @@ DO_RUN=1
 PAYLOAD=0
 LIBC=0
 STANDARD=0
+MPU=0
 PER_SUITE=0
 for arg in "$@"; do
   case "$arg" in
@@ -99,6 +107,7 @@ for arg in "$@"; do
     --standard) STANDARD=1 ;;
     --payload) PAYLOAD=1 ;;
     --libc) LIBC=1 ;;
+    --mpu) MPU=1 ;;
     --per-suite) PER_SUITE=1 ;;
     *)
       echo "unknown argument: $arg" >&2
@@ -108,16 +117,17 @@ for arg in "$@"; do
 done
 
 # Mutually exclusive distribution modes
-_mode_count=$((PAYLOAD + LIBC + STANDARD))
+_mode_count=$((PAYLOAD + LIBC + STANDARD + MPU))
 if [ "$_mode_count" -gt 1 ]; then
-  echo "error: --payload, --libc and --standard are mutually exclusive" >&2
+  echo "error: --payload, --libc, --standard and --mpu are mutually exclusive" >&2
   exit 2
 fi
 
 # --per-suite is incompatible with the sequential driver: mkdist
 # --only-suite filters the suites: list, which would remove itest_driver
-# from the image, leaving nothing to spawn the remaining suite.
-if [ "$PER_SUITE" -eq 1 ] && [ "$_mode_count" -eq 0 ]; then
+# from the image, leaving nothing to spawn the remaining suite. The --mpu
+# image uses the same sequential driver, so it is excluded here too.
+if [ "$PER_SUITE" -eq 1 ] && [ $((STANDARD + PAYLOAD + LIBC)) -eq 0 ]; then
   echo "error: --per-suite requires --standard, --payload or --libc" >&2
   echo "       (the sequential driver already runs suites one at a time)" >&2
   exit 2
@@ -132,6 +142,13 @@ elif [ "$LIBC" -eq 1 ]; then
 elif [ "$STANDARD" -eq 1 ]; then
   SPEC="$SCRIPT_DIR/dist/itest.yaml"
   IMAGE_BASE="$BUILD_DIR/bradypos-itest"
+elif [ "$MPU" -eq 1 ]; then
+  # MPU-enforcement image (sequential driver + itest_mpu). MUST be run on
+  # an MPU-enforcing target: real hardware, or rp2040js with
+  # tests/emulator/rp2040js-mpu.patch applied (see tests/README.md). On
+  # the unpatched emulator the itest_mpu fault cases fail by design.
+  SPEC="$SCRIPT_DIR/dist/mpu.yaml"
+  IMAGE_BASE="$BUILD_DIR/bradypos-mpu"
 else
   # Default: sequential driver (auto-discovers all suites)
   SPEC="$SCRIPT_DIR/dist/sequential.yaml"

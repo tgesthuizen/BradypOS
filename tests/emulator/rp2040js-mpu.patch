@@ -1,0 +1,1132 @@
+diff -ruN a/src/cortex-m0-core.ts b/src/cortex-m0-core.ts
+--- a/src/cortex-m0-core.ts	2026-12-16 10:47:31.000000000 +0100
++++ b/src/cortex-m0-core.ts	2026-12-27 15:17:42.188504588 +0100
+@@ -1,4 +1,18 @@
+ import { MAX_HARDWARE_IRQ } from './irq.js';
++import {
++  MPU_CTRL_ENABLE,
++  MPU_CTRL_HFNMIENA,
++  MPU_CTRL_PRIVDEFENA,
++  MPU_NUM_REGIONS,
++  MPU_RASR_AP_MASK,
++  MPU_RASR_AP_SHIFT,
++  MPU_RASR_ENABLE,
++  MPU_RASR_SIZE_MASK,
++  MPU_RASR_SIZE_MIN,
++  MPU_RASR_SIZE_SHIFT,
++  MPU_RASR_SRD_SHIFT,
++  MPU_RASR_XN,
++} from './peripherals/mpu.js';
+ import { APB_START_ADDRESS, RP2040, SIO_START_ADDRESS } from './rp2040.js';
+ 
+ /* eslint-disable @typescript-eslint/no-unused-vars */
+@@ -49,6 +63,26 @@
+ 
+ const LOG_NAME = 'CortexM0Core';
+ 
++/**
++ * Thrown by CortexM0Core.checkAccess() when a memory access violates the
++ * PMSAv6 MPU protection rules (ARMv6-M ARM DDI0419E, ValidateAddress() /
++ * CheckPermission()). executeInstruction() catches it and enters the
++ * HardFault handler, mimicking the hardware exception entry.
++ */
++export class MPUFault extends Error {
++  constructor(
++    readonly address: number,
++    readonly isWrite: boolean,
++    readonly isFetch: boolean,
++  ) {
++    super(
++      `MPU fault on ${isFetch ? 'instruction fetch' : isWrite ? 'write' : 'read'} ` +
++        `at 0x${(address >>> 0).toString(16)}`,
++    );
++    this.name = 'MPUFault';
++  }
++}
++
+ export class CortexM0Core {
+   readonly registers = new Uint32Array(16);
+   bankedSP: number = 0;
+@@ -104,6 +138,7 @@
+   }
+ 
+   reset() {
++    // Vector-table fetches at reset bypass the MPU (raw accessors).
+     this.SP = this.rp2040.readUint32(this.VTOR);
+     this.PC = this.rp2040.readUint32(this.VTOR + 4) & 0xfffffffe;
+     this.cycles = 0;
+@@ -190,30 +225,197 @@
+     return cond & 0b1 && cond != 0b1111 ? !result : result;
+   }
+ 
+-  readUint32(address: number) {
++  /* Raw (unchecked) memory accessors. These bypass the MPU entirely and are
++   * used for exception entry/return stacking, vector-table fetches, reset,
++   * and debugger access (see the simplification notes in checkAccess). */
++  readUint32Raw(address: number) {
+     return this.rp2040.readUint32(address);
+   }
+ 
+-  readUint16(address: number) {
++  readUint16Raw(address: number) {
+     return this.rp2040.readUint16(address);
+   }
+ 
+-  readUint8(address: number) {
++  readUint8Raw(address: number) {
+     return this.rp2040.readUint8(address);
+   }
+ 
+-  writeUint32(address: number, value: number) {
++  writeUint32Raw(address: number, value: number) {
+     this.rp2040.writeUint32(address, value);
+   }
+ 
+-  writeUint16(address: number, value: number) {
++  writeUint16Raw(address: number, value: number) {
+     this.rp2040.writeUint16(address, value);
+   }
+ 
+-  writeUint8(address: number, value: number) {
++  writeUint8Raw(address: number, value: number) {
+     this.rp2040.writeUint8(address, value);
+   }
+ 
++  /* Checked memory accessors: they run the PMSAv6 ValidateAddress() +
++   * CheckPermission() logic (checkAccess) before delegating to the raw
++   * variants, and throw MPUFault on a protection violation. */
++  readUint32(address: number) {
++    this.checkAccess(address, false, false, this.isPrivileged);
++    return this.readUint32Raw(address);
++  }
++
++  readUint16(address: number) {
++    this.checkAccess(address, false, false, this.isPrivileged);
++    return this.readUint16Raw(address);
++  }
++
++  readUint8(address: number) {
++    this.checkAccess(address, false, false, this.isPrivileged);
++    return this.readUint8Raw(address);
++  }
++
++  writeUint32(address: number, value: number) {
++    this.checkAccess(address, true, false, this.isPrivileged);
++    this.writeUint32Raw(address, value);
++  }
++
++  writeUint16(address: number, value: number) {
++    this.checkAccess(address, true, false, this.isPrivileged);
++    this.writeUint16Raw(address, value);
++  }
++
++  writeUint8(address: number, value: number) {
++    this.checkAccess(address, true, false, this.isPrivileged);
++    this.writeUint8Raw(address, value);
++  }
++
++  /** Checked instruction fetch: like readUint16, but with isFetch=true (XN applies). */
++  fetchUint16(address: number) {
++    this.checkAccess(address, false, true, this.isPrivileged);
++    return this.readUint16Raw(address);
++  }
++
++  /** Privilege of the current execution context (DDI0419E FindPriv()). */
++  get isPrivileged() {
++    return this.currentMode === ExecutionMode.Mode_Handler || !this.nPRIV;
++  }
++
++  /**
++   * PMSAv6 MPU access check, implementing ValidateAddress() (DDI0419E B3.5.1)
++   * followed by CheckPermission() (DDI0419E B2.3.3). Throws MPUFault on violation.
++   *
++   * Simplifications versus real hardware:
++   *  - No memory-attribute (TEX/C/B/S) modeling: region memory types are
++   *    ignored; only AP/XN/SRD/SIZE/ENABLE take effect.
++   *  - No MPU checks on exception-entry stacking, exception-return
++   *    unstacking, or vector-table fetches (those use the raw accessors).
++   *    Real hardware stacks with the interrupted context's privilege and
++   *    unstacks as unprivileged when returning to an unprivileged thread;
++   *    we do not model MPU checks on stacking/unstacking or vector fetches.
++   *    BradypOS always keeps user stacks mapped RW, so this simplification
++   *    is not observable by the target workload.
++   *  - No derived/lockup behavior for faults during fault handling.
++   *  - Region base addresses are masked to 256-byte granularity (RBAR bits
++   *    31:8); software must align bases to the region size anyway.
++   */
++  checkAccess(address: number, isWrite: boolean, isFetch: boolean, ispriv: boolean): void {
++    address = address >>> 0;
++    const mpu = this.rp2040.ppb.mpu;
++
++    // System space (address bits 31:29 == 0b111, i.e. >= 0xE0000000) always
++    // uses the default memory map: it is execute-never, and data accesses are
++    // privileged-only (this covers the PPB at 0xE000E000-0xE000EFFF, whose
++    // registers - including the MPU's own - require privileged access).
++    // MPU regions never apply here.
++    if (address >= 0xe0000000) {
++      if (isFetch || !ispriv) {
++        throw new MPUFault(address, isWrite, isFetch);
++      }
++      return;
++    }
++
++    // MPU disabled: everything uses the default memory map.
++    if ((mpu.ctrl & MPU_CTRL_ENABLE) === 0) {
++      return;
++    }
++
++    // HFNMIENA==0: HardFault/NMI handlers (execution priority < 0) use the
++    // default memory map.
++    if (
++      (mpu.ctrl & MPU_CTRL_HFNMIENA) === 0 &&
++      this.currentMode === ExecutionMode.Mode_Handler &&
++      this.exceptionPriority(this.IPSR) < 0
++    ) {
++      return;
++    }
++
++    // PRIVDEFENA==1: the default memory map acts as a background region
++    // (region number -1) for privileged accesses; enabled regions still take
++    // precedence when they match. Default-map permissions for normal memory
++    // are full access (AP=011, XN=0).
++    let hit = (mpu.ctrl & MPU_CTRL_PRIVDEFENA) !== 0 && ispriv;
++    let ap = 0b011;
++    let xn = 0;
++
++    // Check regions in ascending order; the HIGHEST matching region number wins.
++    for (let r = 0; r < MPU_NUM_REGIONS; r++) {
++      const rasr = mpu.regionAttr[r];
++      if ((rasr & MPU_RASR_ENABLE) === 0) {
++        continue;
++      }
++      const sizeField = (rasr >>> MPU_RASR_SIZE_SHIFT) & MPU_RASR_SIZE_MASK;
++      if (sizeField < MPU_RASR_SIZE_MIN) {
++        continue; // reserved SIZE values (< 256 bytes) never match
++      }
++      const log2size = sizeField + 1; // region size = 2^log2size bytes
++      const base = mpu.regionBase[r] & 0xffffff00;
++      if (log2size >= 32 || address >>> log2size === base >>> log2size) {
++        // Subregion index: each region is divided into 8 equal subregions.
++        const subregion = (address - base) >>> (log2size - 3);
++        const srdBit = subregion < 8 ? (rasr >>> (MPU_RASR_SRD_SHIFT + subregion)) & 1 : 0;
++        if (srdBit) {
++          continue; // subregion disabled: this region does not match
++        }
++        ap = (rasr >>> MPU_RASR_AP_SHIFT) & MPU_RASR_AP_MASK;
++        xn = rasr & MPU_RASR_XN ? 1 : 0;
++        hit = true;
++      }
++    }
++
++    if (!hit) {
++      throw new MPUFault(address, isWrite, isFetch);
++    }
++
++    // CheckPermission() (DDI0419E B2.3.3): AP[2:0] fault rules.
++    let fault: boolean;
++    switch (ap) {
++      case 0b000:
++        fault = true;
++        break;
++      case 0b001:
++        fault = !ispriv;
++        break;
++      case 0b010:
++        fault = !ispriv && isWrite;
++        break;
++      case 0b011:
++        fault = false;
++        break;
++      case 0b101:
++        fault = !ispriv || isWrite;
++        break;
++      case 0b110:
++      case 0b111:
++        fault = isWrite;
++        break;
++      default:
++        // AP=100 is UNPREDICTABLE per the ARM ARM; treat it as a fault.
++        fault = true;
++        break;
++    }
++    // Instruction fetches also fault when the region is execute-never (XN=1),
++    // even for privileged code.
++    if (isFetch ? fault || xn === 1 : fault) {
++      throw new MPUFault(address, isWrite, isFetch);
++    }
++  }
++
+   switchStack(stack: StackPointerBank) {
+     if (this.SPSEL !== stack) {
+       const temp = this.SP;
+@@ -249,6 +451,13 @@
+ 
+   exceptionEntry(exceptionNumber: number) {
+     // PushStack:
++    // Simplification: exception-entry stacking and the vector-table fetch below
++    // use the RAW (unchecked) accessors, i.e. no MPU checks are performed on
++    // them. Real hardware performs the stacking with the interrupted context's
++    // privilege and always fetches vectors via the default memory map; we do
++    // not model MPU checks on stacking or vector fetches. BradypOS always
++    // keeps user stacks mapped RW, so this is not observable by the target
++    // workload.
+     let framePtr = 0;
+     let framePtrAlign = 0;
+     if (this.SPSEL && this.currentMode === ExecutionMode.Mode_Thread) {
+@@ -261,14 +470,14 @@
+       framePtr = this.SPmain;
+     }
+     /* only the stack locations, not the store order, are architected */
+-    this.writeUint32(framePtr, this.registers[0]);
+-    this.writeUint32(framePtr + 0x4, this.registers[1]);
+-    this.writeUint32(framePtr + 0x8, this.registers[2]);
+-    this.writeUint32(framePtr + 0xc, this.registers[3]);
+-    this.writeUint32(framePtr + 0x10, this.registers[12]);
+-    this.writeUint32(framePtr + 0x14, this.LR);
+-    this.writeUint32(framePtr + 0x18, this.PC & ~1); // ReturnAddress(ExceptionType);
+-    this.writeUint32(framePtr + 0x1c, (this.xPSR & ~(1 << 9)) | (framePtrAlign << 9));
++    this.writeUint32Raw(framePtr, this.registers[0]);
++    this.writeUint32Raw(framePtr + 0x4, this.registers[1]);
++    this.writeUint32Raw(framePtr + 0x8, this.registers[2]);
++    this.writeUint32Raw(framePtr + 0xc, this.registers[3]);
++    this.writeUint32Raw(framePtr + 0x10, this.registers[12]);
++    this.writeUint32Raw(framePtr + 0x14, this.LR);
++    this.writeUint32Raw(framePtr + 0x18, this.PC & ~1); // ReturnAddress(ExceptionType);
++    this.writeUint32Raw(framePtr + 0x1c, (this.xPSR & ~(1 << 9)) | (framePtrAlign << 9));
+     if (this.currentMode == ExecutionMode.Mode_Handler) {
+       this.LR = 0xfffffff1;
+     } else {
+@@ -284,7 +493,7 @@
+     this.switchStack(StackPointerBank.SPmain);
+     this.eventRegistered = true;
+     const vectorTable = this.VTOR;
+-    this.PC = this.readUint32(vectorTable + 4 * exceptionNumber);
++    this.PC = this.readUint32Raw(vectorTable + 4 * exceptionNumber);
+   }
+ 
+   exceptionReturn(excReturn: number) {
+@@ -307,15 +516,17 @@
+       // if CONTROL.nPRIV is set to 1
+     }
+ 
+-    // PopStack:
+-    this.registers[0] = this.readUint32(framePtr); // Stack accesses are performed as Unprivileged accesses if
+-    this.registers[1] = this.readUint32(framePtr + 0x4); // CONTROL<0>=='1' && EXC_RETURN<3>=='1' Privileged otherwise
+-    this.registers[2] = this.readUint32(framePtr + 0x8);
+-    this.registers[3] = this.readUint32(framePtr + 0xc);
+-    this.registers[12] = this.readUint32(framePtr + 0x10);
+-    this.LR = this.readUint32(framePtr + 0x14);
+-    this.PC = this.readUint32(framePtr + 0x18);
+-    const psr = this.readUint32(framePtr + 0x1c);
++    // PopStack (raw accessors: simplification — real hardware unstacks as
++    // unprivileged when returning to an unprivileged thread; we do not model
++    // MPU checks on unstacking. See the note in exceptionEntry().)
++    this.registers[0] = this.readUint32Raw(framePtr); // Stack accesses are performed as Unprivileged accesses if
++    this.registers[1] = this.readUint32Raw(framePtr + 0x4); // CONTROL<0>=='1' && EXC_RETURN<3>=='1' Privileged otherwise
++    this.registers[2] = this.readUint32Raw(framePtr + 0x8);
++    this.registers[3] = this.readUint32Raw(framePtr + 0xc);
++    this.registers[12] = this.readUint32Raw(framePtr + 0x10);
++    this.LR = this.readUint32Raw(framePtr + 0x14);
++    this.PC = this.readUint32Raw(framePtr + 0x18);
++    const psr = this.readUint32Raw(framePtr + 0x1c);
+ 
+     const framePtrAlign = psr & (1 << 9) ? 0b100 : 0;
+ 
+@@ -593,9 +804,28 @@
+     }
+     // ARM Thumb instruction encoding - 16 bits / 2 bytes
+     const opcodePC = this.PC & ~1; //ensure no LSB set PC are executed
+-    const opcode = this.readUint16(opcodePC);
++    try {
++      return this.executeInstructionAt(opcodePC);
++    } catch (error) {
++      if (error instanceof MPUFault) {
++        // An MPU violation abandons the faulting instruction and enters the
++        // HardFault handler. Rewind PC to the faulting instruction first, so
++        // the handler sees its address in the stacked PC (a pager can then
++        // resolve the fault and re-execute the instruction). Note that for
++        // fetch faults PC is already opcodePC, since `this.PC += 2` happens
++        // after the fetches. Other error types are not swallowed.
++        this.PC = opcodePC;
++        this.exceptionEntry(EXC_HARDFAULT);
++        return 1; // exception entry costs 1 cycle
++      }
++      throw error;
++    }
++  }
++
++  private executeInstructionAt(opcodePC: number): number {
++    const opcode = this.fetchUint16(opcodePC);
+     const wideInstruction = opcode >> 12 === 0b1111 || opcode >> 11 === 0b11101;
+-    const opcode2 = wideInstruction ? this.readUint16(opcodePC + 2) : 0;
++    const opcode2 = wideInstruction ? this.fetchUint16(opcodePC + 2) : 0;
+     this.PC += 2;
+     let deltaCycles = 1;
+     // ADCS
+diff -ruN a/src/gdb/gdb-server.ts b/src/gdb/gdb-server.ts
+--- a/src/gdb/gdb-server.ts	2026-12-16 10:47:31.000000000 +0100
++++ b/src/gdb/gdb-server.ts	2026-12-27 15:13:00.234119105 +0100
+@@ -230,26 +230,28 @@
+       }
+ 
+       case 'm': {
+-        // Read memory
++        // Read memory. Debugger accesses bypass the MPU: use the raw
++        // (unchecked) core accessors so GDB keeps working regardless of
++        // MPU state.
+         const params = cmd.substr(1).split(',');
+         const address = parseInt(params[0], 16);
+         const length = parseInt(params[1], 16);
+         let result = '';
+         for (let i = 0; i < length; i++) {
+-          result += encodeHexByte(rp2040.readUint8(address + i));
++          result += encodeHexByte(core.readUint8Raw(address + i));
+         }
+         return gdbMessage(result);
+       }
+ 
+       case 'M': {
+-        // Write memory
++        // Write memory (raw accessor: bypasses the MPU, see 'm' above)
+         const params = cmd.substr(1).split(/[,:]/);
+         const address = parseInt(params[0], 16);
+         const length = parseInt(params[1], 16);
+         const data = decodeHexBuf(params[2].substr(0, length * 2));
+         for (let i = 0; i < data.length; i++) {
+           this.debug(`Write ${data[i].toString(16)} to ${(address + i).toString(16)}`);
+-          rp2040.writeUint8(address + i, data[i]);
++          core.writeUint8Raw(address + i, data[i]);
+         }
+         return gdbMessage('OK');
+       }
+diff -ruN a/src/index.ts b/src/index.ts
+--- a/src/index.ts	2026-12-16 10:47:31.000000000 +0100
++++ b/src/index.ts	2026-12-27 15:17:12.676122068 +0100
+@@ -1,3 +1,4 @@
++export { MPUFault } from './cortex-m0-core.js';
+ export { GDBConnection } from './gdb/gdb-connection.js';
+ export { GDBServer } from './gdb/gdb-server.js';
+ export { GPIOPin, GPIOPinState } from './gpio-pin.js';
+diff -ruN a/src/peripherals/mpu.ts b/src/peripherals/mpu.ts
+--- a/src/peripherals/mpu.ts	1970-01-01 01:00:00.000000000 +0100
++++ b/src/peripherals/mpu.ts	2026-12-27 15:12:09.078189599 +0100
+@@ -0,0 +1,131 @@
++/**
++ * ARMv6-M Protected Memory System Architecture (PMSAv6) MPU.
++ *
++ * Implements the MPU register block of the Cortex-M0+ in the RP2040,
++ * as described in ARM DDI0419E (ARMv6-M ARM) section B3.5:
++ *
++ *   0xE000ED90  MPU_TYPE  RO  0x00000800 (DREGION=8, IREGION=0, SEPARATE=0)
++ *   0xE000ED94  MPU_CTRL  RW  0x00000000 (ENABLE / HFNMIENA / PRIVDEFENA)
++ *   0xE000ED98  MPU_RNR   RW  REGION[7:0]
++ *   0xE000ED9C  MPU_RBAR  RW  ADDR[31:8] | VALID[4] | REGION[3:0]
++ *   0xE000EDA0  MPU_RASR  RW  XN[28] | AP[26:24] | TEX[21:19] | S[18] | C[17] |
++ *                              B[16] | SRD[15:8] | SIZE[5:1] | ENABLE[0]
++ *
++ * The RP2040 Cortex-M0+ implements 8 unified instruction/data regions.
++ *
++ * Simplifications (see also CortexM0Core.checkAccess):
++ *  - Memory attributes (TEX/C/B/S) are stored but not modeled; only
++ *    AP/XN/SRD/SIZE/ENABLE take effect.
++ *  - The region base address is kept at 256-byte granularity (RBAR.ADDR,
++ *    bits 31:8); software must align bases to the region size anyway.
++ *  - Writing MPU_RNR.REGION >= 8 (the number of implemented regions) is
++ *    UNPREDICTABLE per DDI0419E B3.5.5; we mask the region index to 3 bits
++ *    when accessing per-region state.
++ *
++ * This peripheral is owned by RPPPB (the PPB peripheral), which delegates
++ * the register offsets 0xd90-0xda0 to it. The register offsets below are
++ * PPB-local (address & 0xfff), matching the rest of ppb.ts.
++ */
++
++// PPB-local offsets of the MPU registers (add 0xE000E000 for the bus address)
++export const MPU_TYPE = 0xd90;
++export const MPU_CTRL = 0xd94;
++export const MPU_RNR = 0xd98;
++export const MPU_RBAR = 0xd9c;
++export const MPU_RASR = 0xda0;
++
++/** MPU_CTRL bits */
++export const MPU_CTRL_ENABLE = 1 << 0;
++export const MPU_CTRL_HFNMIENA = 1 << 1;
++export const MPU_CTRL_PRIVDEFENA = 1 << 2;
++
++/** Number of MPU regions implemented by the RP2040 Cortex-M0+ (MPU_TYPE.DREGION) */
++export const MPU_NUM_REGIONS = 8;
++
++/** MPU_RASR bit fields */
++export const MPU_RASR_ENABLE = 1 << 0;
++export const MPU_RASR_SIZE_SHIFT = 1; // SIZE is bits [5:1]
++export const MPU_RASR_SIZE_MASK = 0x1f;
++export const MPU_RASR_SRD_SHIFT = 8; // SRD is bits [15:8]
++export const MPU_RASR_AP_SHIFT = 24; // AP is bits [26:24]
++export const MPU_RASR_AP_MASK = 0x7;
++export const MPU_RASR_XN = 1 << 28;
++
++/** Minimum supported region size is 256 bytes, i.e. SIZE field >= 7 (2^(SIZE+1)) */
++export const MPU_RASR_SIZE_MIN = 7;
++
++export class RPMPU {
++  /** MPU_CTRL: only ENABLE/HFNMIENA/PRIVDEFENA (bits 2:0) are writable */
++  ctrl = 0;
++  /** MPU_RNR.REGION (bits 7:0) */
++  rnr = 0;
++  /** Per-region base address, 256-byte granularity (MPU_RBAR.ADDR, bits 31:8) */
++  readonly regionBase = new Uint32Array(MPU_NUM_REGIONS);
++  /** Per-region full MPU_RASR value (attributes, SRD, SIZE, ENABLE) */
++  readonly regionAttr = new Uint32Array(MPU_NUM_REGIONS);
++
++  reset() {
++    this.ctrl = 0;
++    this.rnr = 0;
++    this.regionBase.fill(0);
++    this.regionAttr.fill(0);
++  }
++
++  readUint32(offset: number): number {
++    switch (offset) {
++      case MPU_TYPE:
++        // DREGION=8 in bits [15:8]; IREGION=0 and SEPARATE=0 (unified I/D regions)
++        return MPU_NUM_REGIONS << 8;
++
++      case MPU_CTRL:
++        return this.ctrl;
++
++      case MPU_RNR:
++        return this.rnr;
++
++      case MPU_RBAR:
++        // VALID reads as zero; REGION reads back bits [3:0] of MPU_RNR
++        return (this.regionBase[this.rnr & 0x7] & 0xffffff00) | (this.rnr & 0xf);
++
++      case MPU_RASR:
++        return this.regionAttr[this.rnr & 0x7];
++
++      default:
++        return 0xffffffff;
++    }
++  }
++
++  writeUint32(offset: number, value: number) {
++    switch (offset) {
++      case MPU_TYPE:
++        // Read-only
++        break;
++
++      case MPU_CTRL:
++        this.ctrl = value & 0x7;
++        break;
++
++      case MPU_RNR:
++        this.rnr = value & 0xff;
++        break;
++
++      case MPU_RBAR: {
++        const valid = (value & 0x10) !== 0;
++        // With VALID=1 the written REGION field selects the region (and updates
++        // MPU_RNR); with VALID=0 the region selected by MPU_RNR is updated.
++        const region = valid ? value & 0xf : this.rnr;
++        if (valid) {
++          // DDI0419E B3.5.6: update MPU_RNR[3:0] from MPU_RBAR.REGION and
++          // write 0b0000 to MPU_RNR[7:4].
++          this.rnr = value & 0xf;
++        }
++        this.regionBase[region & 0x7] = value & 0xffffff00;
++        break;
++      }
++
++      case MPU_RASR:
++        this.regionAttr[this.rnr & 0x7] = value >>> 0;
++        break;
++    }
++  }
++}
+diff -ruN a/src/peripherals/ppb.ts b/src/peripherals/ppb.ts
+--- a/src/peripherals/ppb.ts	2026-12-16 10:47:31.000000000 +0100
++++ b/src/peripherals/ppb.ts	2026-12-27 15:12:20.120597781 +0100
+@@ -1,6 +1,7 @@
+ import { MAX_HARDWARE_IRQ } from '../irq.js';
+ import { RP2040 } from '../rp2040.js';
+ import { Timer32, Timer32PeriodicAlarm, TimerMode } from '../utils/timer32.js';
++import { MPU_CTRL, MPU_RASR, MPU_RBAR, MPU_RNR, MPU_TYPE, RPMPU } from './mpu.js';
+ import { BasePeripheral, Peripheral } from './peripheral.js';
+ 
+ export const CPUID = 0xd00;
+@@ -44,9 +45,11 @@
+ /** PPB stands for Private Periphral Bus.
+  * These are peripherals that are part of the ARM Cortex Core, and there's one copy for each processor core.
+  *
+- * Included peripheral: NVIC, SysTick timer
++ * Included peripheral: NVIC, SysTick timer, PMSAv6 MPU
+  */
+ export class RPPPB extends BasePeripheral implements Peripheral {
++  /** PMSAv6 MPU (ARMv6-M, DDI0419E B3.5). Owns the register block at 0xd90-0xda0. */
++  readonly mpu = new RPMPU();
+   // Systick
+   systickCountFlag = false;
+   systickClkSource = false;
+@@ -75,6 +78,7 @@
+     this.writeUint32(SYST_CSR, 0);
+     this.writeUint32(SYST_RVR, 0xffffff);
+     this.systickTimer.set(0xffffff);
++    this.mpu.reset();
+   }
+ 
+   readUint32(offset: number) {
+@@ -138,6 +142,14 @@
+       case SHPR3:
+         return core.SHPR3;
+ 
++      /* PMSAv6 MPU (DDI0419E B3.5.2) */
++      case MPU_TYPE:
++      case MPU_CTRL:
++      case MPU_RNR:
++      case MPU_RBAR:
++      case MPU_RASR:
++        return this.mpu.readUint32(offset);
++
+       /* SysTick */
+       case SYST_CSR: {
+         const countFlagValue = this.systickCountFlag ? 1 << 16 : 0;
+@@ -233,6 +245,17 @@
+         core.SHPR3 = value;
+         return;
+ 
++      /* PMSAv6 MPU (DDI0419E B3.5.2) */
++      case MPU_TYPE:
++        // Read-only register: ignore writes
++        return;
++      case MPU_CTRL:
++      case MPU_RNR:
++      case MPU_RBAR:
++      case MPU_RASR:
++        this.mpu.writeUint32(offset, value);
++        return;
++
+       // SysTick
+       case SYST_CSR:
+         this.systickClkSource = value & (1 << 2) ? true : false;
+diff -ruN a/test-mpu.ts b/test-mpu.ts
+--- a/test-mpu.ts	1970-01-01 01:00:00.000000000 +0100
++++ b/test-mpu.ts	2026-12-27 15:17:30.496887555 +0100
+@@ -0,0 +1,519 @@
++/**
++ * Verification script for the PMSAv6 MPU emulation added to rp2040js 1.4.4
++ * (task spec: /tmp/mpu-emulator-task.md, architecture reference: ARM DDI0419E).
++ *
++ * Run from the patched tree root:
++ *
++ *   cd /tmp/rpjs-mpu && npx tsx test-mpu.ts
++ *
++ * Node.js >= 18 is required. If node is not installed on the host, run the
++ * script inside the rp2040js-emulator:1.4.4 docker image the tree was
++ * extracted from (it ships node + the repo's node_modules; note the image's
++ * entrypoint is `npm start`, so it must be overridden):
++ *
++ *   docker run --rm --entrypoint npx -v /tmp/rpjs-mpu:/mpu -w /mpu \
++ *     rp2040js-emulator:1.4.4 tsx test-mpu.ts
++ *
++ * The script instantiates RP2040 + SimulationClock directly, loads a vector
++ * table plus small hand-crafted Thumb programs into mcu.sram, sets
++ * mcu.core.VTOR, and drives mcu.core.executeInstruction() in a loop. It is
++ * fully deterministic: the simulation clock is never ticked and every program
++ * runs for a fixed number of steps.
++ *
++ * Memory layout (all in SRAM, base 0x20000000):
++ *   0x20000000  vector table (VTOR): [0]=initial MSP, [1]=reset, [2]=NMI,
++ *               [3]=HardFault
++ *   0x20000100  HardFault handler stub:
++ *                 movs r0, #1   ; r0 = 1
++ *                 str  r0, [r7] ; flag word = 1 (r7 = FLAG_ADDR, preloaded
++ *                                 debugger-style and preserved by exception
++ *                                 entry, which only stacks r0-r3/r12/LR/PC/xPSR)
++ *                 b    .        ; infinite loop
++ *   0x20000200  privileged test code area (page 0)
++ *   0x20001000  4 KiB test page (MPU region 0 in tests 3-8)
++ *   0x20002800  flag word written by the HardFault handler
++ *   0x20003000  initial MSP (exception frames grow down from here)
++ *
++ * Thumb encodings are hand-assembled below and verified against the
++ * instruction decoders in src/cortex-m0-core.ts.
++ */
++import assert from 'node:assert/strict';
++import { SimulationClock } from './src/clock/simulation-clock.js';
++import { MPUFault } from './src/cortex-m0-core.js';
++import { RP2040 } from './src/rp2040.js';
++
++/* ------------------------------------------------------------------ */
++/* Memory layout                                                       */
++/* ------------------------------------------------------------------ */
++
++const SRAM_BASE = 0x20000000;
++const VTOR_ADDR = SRAM_BASE + 0x0000;
++const HANDLER_ADDR = SRAM_BASE + 0x0100;
++const CODE_ADDR = SRAM_BASE + 0x0200; // privileged code area (page 0)
++const PAGE_ADDR = SRAM_BASE + 0x1000; // 4 KiB test page
++const PAGE_CODE = PAGE_ADDR + 0x0100; // code inside the page (subregion 0)
++const PAGE_CODE_HI = PAGE_ADDR + 0x0800; // code in the page's upper half
++const PAGE_CODE_SR1 = PAGE_ADDR + 0x0300; // code in subregion 1
++const INSIDE_ADDR = PAGE_ADDR + 0x0200; // data inside the page
++const OUTSIDE_ADDR = PAGE_ADDR + 0x1000; // just outside the page
++const OVERLAP_ADDR = PAGE_ADDR + 0x0100; // inside the region-1 overlap
++const UPPER_ADDR = PAGE_ADDR + 0x0a00; // page upper half, outside the overlap
++const SUBREGION0_ADDR = PAGE_ADDR + 0x0100; // first 512-byte subregion
++const SUBREGION2_ADDR = PAGE_ADDR + 0x0400; // third 512-byte subregion
++const DATA_ADDR = SRAM_BASE + 0x0500; // scratch word in page 0
++const FLAG_ADDR = SRAM_BASE + 0x2800; // flag word written by the handler
++const STACK_TOP = SRAM_BASE + 0x3000; // initial MSP
++
++/* ------------------------------------------------------------------ */
++/* MPU registers (bus addresses) and helpers                           */
++/* ------------------------------------------------------------------ */
++
++const MPU_TYPE_ADDR = 0xe000ed90;
++const MPU_CTRL_ADDR = 0xe000ed94;
++const MPU_RNR_ADDR = 0xe000ed98;
++const MPU_RBAR_ADDR = 0xe000ed9c;
++const MPU_RASR_ADDR = 0xe000eda0;
++
++const CTRL_ENABLE = 1 << 0;
++const CTRL_PRIVDEFENA = 1 << 2;
++
++/** RASR value: XN=bit28, AP=bits26:24, SRD=bits15:8, SIZE=bits5:1, ENABLE=bit0 */
++function rasr(ap: number, xn: number, sizeField: number, srd = 0): number {
++  return ((xn << 28) | (ap << 24) | (srd << 8) | (sizeField << 1) | 1) >>> 0;
++}
++const SIZE_2K = 10; // 2^(10+1) = 2048 bytes
++const SIZE_4K = 11; // 2^(11+1) = 4096 bytes
++
++/** Script-side (debugger-style, privileged) MPU configuration. */
++function setMpuCtrl(mcu: RP2040, value: number) {
++  mcu.writeUint32(MPU_CTRL_ADDR, value);
++}
++function setRegion(mcu: RP2040, region: number, base: number, rasrValue: number) {
++  mcu.writeUint32(MPU_RNR_ADDR, region);
++  mcu.writeUint32(MPU_RBAR_ADDR, base); // VALID=0: updates region selected by RNR
++  mcu.writeUint32(MPU_RASR_ADDR, rasrValue);
++}
++
++/* ------------------------------------------------------------------ */
++/* Hand-assembled Thumb instructions (see src/cortex-m0-core.ts)       */
++/* ------------------------------------------------------------------ */
++
++const movs = (rd: number, imm8: number) => 0x2000 | (rd << 8) | imm8; // MOVS (T2)
++const ldr = (rt: number, rn: number, imm5 = 0) => 0x6800 | (imm5 << 6) | (rn << 3) | rt; // LDR (imm, T1)
++const str = (rt: number, rn: number, imm5 = 0) => 0x6000 | (imm5 << 6) | (rn << 3) | rt; // STR (imm, T1)
++const bx = (rm: number) => 0x4700 | (rm << 3); // BX
++const B_SELF = 0xe7fe; // B . (branch to self)
++const MSR_CONTROL_R0 = [0xf380, 0x8814]; // MSR CONTROL, r0 (wide instruction)
++
++/* ------------------------------------------------------------------ */
++/* Test harness                                                        */
++/* ------------------------------------------------------------------ */
++
++function writeHalfwords(mcu: RP2040, addr: number, halfwords: number[]) {
++  halfwords.forEach((hw, i) => mcu.sramView.setUint16(addr - SRAM_BASE + i * 2, hw, true));
++}
++
++function readWord(mcu: RP2040, addr: number): number {
++  return mcu.sramView.getUint32(addr - SRAM_BASE, true);
++}
++
++function flagValue(mcu: RP2040): number {
++  return readWord(mcu, FLAG_ADDR);
++}
++
++/**
++ * Stacked PC of the most recent exception entry. All test programs keep the
++ * main stack pointer at STACK_TOP, so the exception frame lands at
++ * STACK_TOP-0x20 and the stacked PC is at frame+0x18.
++ */
++function stackedPC(mcu: RP2040): number {
++  return readWord(mcu, STACK_TOP - 0x20 + 0x18);
++}
++
++interface RunOptions {
++  /** Program halfwords, loaded at codeAddr. */
++  code: number[];
++  codeAddr?: number;
++  /** Registers preloaded debugger-style before execution (r7 is always FLAG_ADDR). */
++  registers?: { [reg: number]: number };
++  /** SRAM words preloaded before execution. */
++  preload?: { [addr: number]: number };
++  /** MPU configuration, applied before reset. */
++  setup?: (mcu: RP2040) => void;
++}
++
++function runProgram(options: RunOptions): RP2040 {
++  const mcu = new RP2040(new SimulationClock());
++  const codeAddr = options.codeAddr ?? CODE_ADDR;
++
++  // Vector table: initial MSP, reset vector, NMI, HardFault
++  mcu.sramView.setUint32(VTOR_ADDR - SRAM_BASE + 0x00, STACK_TOP, true);
++  mcu.sramView.setUint32(VTOR_ADDR - SRAM_BASE + 0x04, (codeAddr | 1) >>> 0, true);
++  mcu.sramView.setUint32(VTOR_ADDR - SRAM_BASE + 0x08, (HANDLER_ADDR | 1) >>> 0, true);
++  mcu.sramView.setUint32(VTOR_ADDR - SRAM_BASE + 0x0c, (HANDLER_ADDR | 1) >>> 0, true);
++
++  // HardFault handler stub: movs r0,#1 ; str r0,[r7] ; b .
++  writeHalfwords(mcu, HANDLER_ADDR, [movs(0, 1), str(0, 7), B_SELF]);
++
++  writeHalfwords(mcu, codeAddr, options.code);
++
++  for (const [addr, value] of Object.entries(options.preload ?? {})) {
++    mcu.sramView.setUint32(Number(addr) - SRAM_BASE, Number(value) >>> 0, true);
++  }
++  mcu.sramView.setUint32(FLAG_ADDR - SRAM_BASE, 0, true);
++
++  // Preloaded registers (debugger-style). r7 points at the flag word so the
++  // HardFault handler can record that it ran; exception entry preserves r7.
++  mcu.core.registers[7] = FLAG_ADDR;
++  for (const [reg, value] of Object.entries(options.registers ?? {})) {
++    mcu.core.registers[Number(reg)] = Number(value) >>> 0;
++  }
++
++  mcu.core.VTOR = VTOR_ADDR;
++  options.setup?.(mcu);
++  mcu.core.reset(); // loads MSP and PC from the vector table
++
++  // Drive the core for a fixed number of steps. Programs end in `b .` (or
++  // fault into the handler, which also ends in `b .`), so extra steps are
++  // harmless and the run is fully deterministic.
++  const maxSteps = options.code.length + 12;
++  for (let step = 0; step < maxSteps; step++) {
++    mcu.core.executeInstruction();
++  }
++  return mcu;
++}
++
++/** Fresh chip (thread mode, privileged, MPU in reset state) for direct calls. */
++function freshMcu(setup?: (mcu: RP2040) => void): RP2040 {
++  const mcu = new RP2040(new SimulationClock());
++  setup?.(mcu);
++  return mcu;
++}
++
++let testCount = 0;
++function test(name: string, fn: () => void) {
++  fn();
++  testCount++;
++  console.log(`ok ${testCount} - ${name}`);
++}
++
++/* ------------------------------------------------------------------ */
++/* Tests                                                               */
++/* ------------------------------------------------------------------ */
++
++test('MPU register block: TYPE/CTRL/RNR/RBAR/RASR semantics (DDI0419E B3.5.3-B3.5.7)', () => {
++  const mcu = freshMcu();
++
++  // MPU_TYPE: read-only, DREGION=8 (bits 15:8), IREGION=0, SEPARATE=0
++  assert.equal(mcu.readUint32(MPU_TYPE_ADDR), 0x00000800);
++  mcu.writeUint32(MPU_TYPE_ADDR, 0x12345678);
++  assert.equal(mcu.readUint32(MPU_TYPE_ADDR), 0x00000800, 'MPU_TYPE is read-only');
++
++  // MPU_CTRL: reset 0, only bits 2:0 (ENABLE/HFNMIENA/PRIVDEFENA) writable
++  assert.equal(mcu.readUint32(MPU_CTRL_ADDR), 0);
++  mcu.writeUint32(MPU_CTRL_ADDR, 0xffffffff);
++  assert.equal(mcu.readUint32(MPU_CTRL_ADDR), 0x7);
++  mcu.writeUint32(MPU_CTRL_ADDR, 0);
++
++  // MPU_RNR: bits 7:0
++  mcu.writeUint32(MPU_RNR_ADDR, 3);
++  assert.equal(mcu.readUint32(MPU_RNR_ADDR), 3);
++
++  // MPU_RBAR/MPU_RASR round-trip for the region selected by RNR
++  mcu.writeUint32(MPU_RBAR_ADDR, 0x20001000);
++  mcu.writeUint32(MPU_RASR_ADDR, rasr(0b011, 0, SIZE_4K));
++  assert.equal(mcu.readUint32(MPU_RBAR_ADDR), 0x20001000 | 3, 'RBAR.REGION reads back RNR[3:0]');
++  assert.equal(mcu.readUint32(MPU_RASR_ADDR), rasr(0b011, 0, SIZE_4K));
++
++  // RBAR base is kept at 256-byte granularity (bits 31:8); VALID reads as zero.
++  // (bit 4 (VALID) and bits 3:0 (REGION) of the written value are kept clear
++  // here so the write targets the region selected by MPU_RNR)
++  mcu.writeUint32(MPU_RBAR_ADDR, 0x200010ef);
++  assert.equal(mcu.readUint32(MPU_RBAR_ADDR), 0x20001000 | 3);
++
++  // RBAR with VALID=1: updates MPU_RNR.REGION from the written REGION field
++  // and updates that region's base address (DDI0419E B3.5.6)
++  mcu.writeUint32(MPU_RNR_ADDR, 1);
++  mcu.writeUint32(MPU_RBAR_ADDR, 0x20002000 | 0x10 | 5);
++  assert.equal(mcu.readUint32(MPU_RNR_ADDR), 5, 'VALID=1 updates MPU_RNR.REGION');
++  assert.equal(mcu.readUint32(MPU_RBAR_ADDR), 0x20002000 | 5);
++  mcu.writeUint32(MPU_RNR_ADDR, 3);
++  assert.equal(mcu.readUint32(MPU_RBAR_ADDR), 0x20001000 | 3, 'other regions untouched');
++});
++
++test('1. MPU disabled (reset state): unprivileged thread reads/writes SRAM freely', () => {
++  // 1a. Executed program: set CONTROL.nPRIV=1 via MSR, then read/write SRAM.
++  const mcu = runProgram({
++    code: [
++      movs(0, 1),
++      ...MSR_CONTROL_R0, // msr CONTROL, r0 -> nPRIV=1 (unprivileged thread)
++      movs(1, 99),
++      str(1, 5), // unprivileged write to SRAM (MPU disabled)
++      ldr(2, 5), // unprivileged read from SRAM
++      B_SELF,
++    ],
++    registers: { 5: DATA_ADDR },
++  });
++  assert.equal(mcu.core.nPRIV, true, 'CONTROL.nPRIV set via MSR');
++  assert.equal(mcu.core.registers[2], 99, 'unprivileged read worked');
++  assert.equal(readWord(mcu, DATA_ADDR), 99, 'unprivileged write worked');
++  assert.equal(mcu.core.IPSR, 0, 'no exception taken');
++  assert.equal(flagValue(mcu), 0, 'HardFault handler did not run');
++
++  // 1b. Direct checked-accessor calls with an unprivileged thread context.
++  const mcu2 = freshMcu();
++  mcu2.core.nPRIV = true;
++  mcu2.core.writeUint32(DATA_ADDR, 0xdeadbeef);
++  assert.equal(mcu2.core.readUint32(DATA_ADDR), 0xdeadbeef);
++  assert.equal(mcu2.core.fetchUint16(CODE_ADDR), 0, 'instruction fetch allowed');
++});
++
++test('2. MPU enabled + PRIVDEFENA=1, no regions: unprivileged access faults, privileged background works', () => {
++  const setup = (m: RP2040) => setMpuCtrl(m, CTRL_ENABLE | CTRL_PRIVDEFENA);
++
++  // 2a. Direct checked-accessor calls.
++  const mcu = freshMcu(setup);
++  // Privileged (reset state): the default map acts as a background region.
++  mcu.core.writeUint32(DATA_ADDR, 0x12345678);
++  assert.equal(mcu.core.readUint32(DATA_ADDR), 0x12345678, 'privileged background access');
++  // Unprivileged: no region matches and the background is privileged-only.
++  mcu.core.nPRIV = true;
++  assert.throws(() => mcu.core.readUint32(DATA_ADDR), MPUFault);
++  assert.throws(() => mcu.core.writeUint32(DATA_ADDR, 1), MPUFault);
++  assert.throws(() => mcu.core.fetchUint16(CODE_ADDR), MPUFault);
++
++  // 2b. Executed program: privileged read/write via the background region
++  // works; after dropping privilege the MPU fault enters the HardFault
++  // handler (PC jumps to the vector-3 handler, IPSR=3).
++  //
++  // Note: with no regions at all, an unprivileged *instruction fetch* faults
++  // first (the background region is privileged-only), so the HardFault is
++  // raised on the fetch of the first unprivileged instruction. The
++  // unprivileged data-access fault itself is asserted in 2a above.
++  const mcu2 = runProgram({
++    code: [
++      movs(1, 77),
++      str(1, 5), // privileged write via background region
++      ldr(2, 5), // privileged read via background region
++      movs(0, 1),
++      ...MSR_CONTROL_R0, // drop to unprivileged thread mode
++      movs(3, 42), // <- fetch of this instruction faults
++      B_SELF,
++    ],
++    registers: { 5: DATA_ADDR },
++    setup,
++  });
++  assert.equal(mcu2.core.registers[2], 77, 'privileged background read/write worked');
++  assert.equal(readWord(mcu2, DATA_ADDR), 77);
++  assert.equal(mcu2.core.IPSR, 3, 'HardFault active (IPSR=3)');
++  assert.equal(flagValue(mcu2), 1, 'HardFault handler ran (vector 3)');
++  assert.notEqual(mcu2.core.registers[3], 42, 'faulting instruction was abandoned');
++  assert.equal(stackedPC(mcu2), CODE_ADDR + 0x0c, 'stacked PC = faulting instruction');
++});
++
++test('3. Region 0 = 4 KiB SRAM page, AP=011 XN=0: unprivileged access inside works, outside faults', () => {
++  const setup = (m: RP2040) => {
++    setMpuCtrl(m, CTRL_ENABLE);
++    setRegion(m, 0, PAGE_ADDR, rasr(0b011, 0, SIZE_4K));
++  };
++
++  // 3a. Unprivileged read+write inside the page work (code runs in the page).
++  const mcu = runProgram({
++    code: [
++      movs(0, 1),
++      ...MSR_CONTROL_R0,
++      movs(1, 87),
++      str(1, 5), // unprivileged write inside the page
++      ldr(2, 5), // unprivileged read inside the page
++      B_SELF,
++    ],
++    codeAddr: PAGE_CODE,
++    registers: { 5: INSIDE_ADDR },
++    setup,
++  });
++  assert.equal(mcu.core.registers[2], 87, 'unprivileged read inside page');
++  assert.equal(readWord(mcu, INSIDE_ADDR), 87, 'unprivileged write inside page');
++  assert.equal(mcu.core.IPSR, 0);
++  assert.equal(flagValue(mcu), 0);
++
++  // 3b. Access just outside the page faults -> HardFault.
++  const mcu2 = runProgram({
++    code: [
++      movs(0, 1),
++      ...MSR_CONTROL_R0,
++      ldr(1, 5), // <- read just outside the page faults
++      B_SELF,
++    ],
++    codeAddr: PAGE_CODE,
++    registers: { 5: OUTSIDE_ADDR },
++    setup,
++  });
++  assert.equal(mcu2.core.IPSR, 3, 'HardFault active');
++  assert.equal(flagValue(mcu2), 1, 'HardFault handler ran');
++  assert.equal(stackedPC(mcu2), PAGE_CODE + 0x06, 'stacked PC = faulting instruction');
++});
++
++test('4. Region AP=010: unprivileged read OK, unprivileged write faults, privileged write OK', () => {
++  const setup = (m: RP2040) => {
++    setMpuCtrl(m, CTRL_ENABLE);
++    setRegion(m, 0, PAGE_ADDR, rasr(0b010, 0, SIZE_4K));
++  };
++
++  // 4a. Unprivileged read OK.
++  const mcu = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, ldr(1, 5), movs(2, 42), B_SELF],
++    codeAddr: PAGE_CODE,
++    registers: { 5: INSIDE_ADDR },
++    preload: { [INSIDE_ADDR]: 0xabcdef01 },
++    setup,
++  });
++  assert.equal(mcu.core.registers[1], 0xabcdef01, 'unprivileged read allowed (AP=010)');
++  assert.equal(mcu.core.registers[2], 42);
++  assert.equal(mcu.core.IPSR, 0);
++
++  // 4b. Unprivileged write faults.
++  const mcu2 = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, movs(1, 77), str(1, 5), B_SELF],
++    codeAddr: PAGE_CODE,
++    registers: { 5: INSIDE_ADDR },
++    preload: { [INSIDE_ADDR]: 0xabcdef01 },
++    setup,
++  });
++  assert.equal(mcu2.core.IPSR, 3, 'HardFault active');
++  assert.equal(flagValue(mcu2), 1);
++  assert.equal(readWord(mcu2, INSIDE_ADDR), 0xabcdef01, 'faulting write did not modify memory');
++  assert.equal(stackedPC(mcu2), PAGE_CODE + 0x08, 'stacked PC = faulting instruction');
++
++  // 4c. Privileged write OK (AP=010 allows privileged read/write).
++  const mcu3 = runProgram({
++    code: [movs(1, 88), str(1, 5), ldr(2, 5), B_SELF],
++    codeAddr: PAGE_CODE,
++    registers: { 5: INSIDE_ADDR },
++    setup,
++  });
++  assert.equal(mcu3.core.registers[2], 88, 'privileged write allowed (AP=010)');
++  assert.equal(readWord(mcu3, INSIDE_ADDR), 88);
++  assert.equal(mcu3.core.IPSR, 0);
++});
++
++test('5. Region XN=1: instruction fetch from inside the region faults (even privileged)', () => {
++  const setup = (m: RP2040) => {
++    setMpuCtrl(m, CTRL_ENABLE | CTRL_PRIVDEFENA);
++    setRegion(m, 0, PAGE_ADDR, rasr(0b011, 1, SIZE_4K)); // XN=1
++  };
++
++  // 5a. Privileged code branches into the XN region; the fetch faults.
++  const mcu = runProgram({
++    code: [bx(4), B_SELF], // bx r4 -> PAGE_ADDR (r4 preloaded)
++    codeAddr: CODE_ADDR,
++    registers: { 4: PAGE_ADDR },
++    setup,
++  });
++  assert.equal(mcu.core.IPSR, 3, 'HardFault active');
++  assert.equal(flagValue(mcu), 1, 'HardFault handler ran');
++  assert.equal(stackedPC(mcu), PAGE_ADDR, 'stacked PC = faulting fetch address');
++
++  // 5b. XN only affects instruction fetches: data reads inside the region
++  // still work (direct checked-accessor call, privileged context).
++  const mcu2 = freshMcu(setup);
++  mcu2.core.writeUint32(INSIDE_ADDR, 0xcafebabe);
++  assert.equal(mcu2.core.readUint32(INSIDE_ADDR), 0xcafebabe, 'data access unaffected by XN');
++});
++
++test('6. Overlapping regions: the highest matching region number wins', () => {
++  const setup = (m: RP2040) => {
++    setMpuCtrl(m, CTRL_ENABLE);
++    setRegion(m, 0, PAGE_ADDR, rasr(0b011, 0, SIZE_4K)); // whole page: full access
++    setRegion(m, 1, PAGE_ADDR, rasr(0b000, 0, SIZE_2K)); // lower half: no access
++  };
++
++  // 6a. Access inside the overlap (region 1, AP=000) faults.
++  const mcu = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, ldr(1, 5), B_SELF],
++    codeAddr: PAGE_CODE_HI, // code in the upper half (only region 0 matches)
++    registers: { 5: OVERLAP_ADDR },
++    setup,
++  });
++  assert.equal(mcu.core.IPSR, 3, 'HardFault active');
++  assert.equal(flagValue(mcu), 1);
++  assert.equal(stackedPC(mcu), PAGE_CODE_HI + 0x06, 'stacked PC = faulting instruction');
++
++  // 6b. Access in the non-overlapping half (only region 0 matches) works.
++  const mcu2 = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, movs(1, 55), str(1, 5), ldr(2, 5), B_SELF],
++    codeAddr: PAGE_CODE_HI,
++    registers: { 5: UPPER_ADDR },
++    setup,
++  });
++  assert.equal(mcu2.core.registers[2], 55, 'non-overlapping half still accessible');
++  assert.equal(readWord(mcu2, UPPER_ADDR), 55);
++  assert.equal(mcu2.core.IPSR, 0);
++});
++
++test('7. SRD: a disabled subregion does not match -> fault (no lower region/background)', () => {
++  const setup = (m: RP2040) => {
++    setMpuCtrl(m, CTRL_ENABLE);
++    // 4 KiB page, AP=011, XN=0, subregion 0 (first 512 bytes) disabled via SRD
++    setRegion(m, 0, PAGE_ADDR, rasr(0b011, 0, SIZE_4K, 0x01));
++  };
++
++  // 7a. Access inside the disabled subregion faults.
++  const mcu = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, ldr(1, 5), B_SELF],
++    codeAddr: PAGE_CODE_SR1, // code in subregion 1 (enabled)
++    registers: { 5: SUBREGION0_ADDR },
++    setup,
++  });
++  assert.equal(mcu.core.IPSR, 3, 'HardFault active');
++  assert.equal(flagValue(mcu), 1);
++  assert.equal(stackedPC(mcu), PAGE_CODE_SR1 + 0x06, 'stacked PC = faulting instruction');
++
++  // 7b. Access in an enabled subregion still works.
++  const mcu2 = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, movs(1, 66), str(1, 5), ldr(2, 5), B_SELF],
++    codeAddr: PAGE_CODE_SR1,
++    registers: { 5: SUBREGION2_ADDR },
++    setup,
++  });
++  assert.equal(mcu2.core.registers[2], 66, 'enabled subregion accessible');
++  assert.equal(readWord(mcu2, SUBREGION2_ADDR), 66);
++  assert.equal(mcu2.core.IPSR, 0);
++});
++
++test('8. MPU registers are privileged-only: unprivileged write to 0xE000ED94 faults, privileged write succeeds', () => {
++  const setup = (m: RP2040) => {
++    setMpuCtrl(m, CTRL_ENABLE);
++    // Map the page so that unprivileged code can execute from it.
++    setRegion(m, 0, PAGE_ADDR, rasr(0b011, 0, SIZE_4K));
++  };
++
++  // 8a. Unprivileged write to MPU_CTRL (0xE000ED94) faults (PPB/system space
++  // is privileged-only in the default memory map).
++  const mcu = runProgram({
++    code: [movs(0, 1), ...MSR_CONTROL_R0, str(1, 6), B_SELF],
++    codeAddr: PAGE_CODE,
++    registers: { 6: MPU_CTRL_ADDR, 1: CTRL_ENABLE | CTRL_PRIVDEFENA },
++    setup,
++  });
++  assert.equal(mcu.core.IPSR, 3, 'HardFault active');
++  assert.equal(flagValue(mcu), 1);
++  assert.equal(mcu.readUint32(MPU_CTRL_ADDR), CTRL_ENABLE, 'MPU_CTRL unchanged by faulting write');
++  assert.equal(stackedPC(mcu), PAGE_CODE + 0x06, 'stacked PC = faulting instruction');
++
++  // 8b. Privileged write to MPU_CTRL succeeds.
++  const mcu2 = runProgram({
++    code: [str(1, 6), movs(2, 42), B_SELF],
++    codeAddr: PAGE_CODE,
++    registers: { 6: MPU_CTRL_ADDR, 1: CTRL_ENABLE | CTRL_PRIVDEFENA },
++    setup,
++  });
++  assert.equal(mcu2.core.registers[2], 42, 'privileged write completed');
++  assert.equal(mcu2.core.IPSR, 0);
++  assert.equal(
++    mcu2.readUint32(MPU_CTRL_ADDR),
++    CTRL_ENABLE | CTRL_PRIVDEFENA,
++    'MPU_CTRL updated by privileged write',
++  );
++});
++
++console.log(`\nAll ${testCount} MPU tests passed.`);

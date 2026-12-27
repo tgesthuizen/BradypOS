@@ -127,7 +127,7 @@ on a static buffer, so reporting itself needs no malloc).
 | file I/O | `open_read_version`, `read_chunked_match`, `open_nonexistent`, `open_write_fails`, `open_bad_paths`, `open_root_dir`, `read_dir_eisdir`, `bad_fd_errors`, `lseek_behavior`, `close_semantics`, `fd_exhaustion`, `stat_path` | PASS -- POSIX open/read/write/close/lseek/stat through newlib -> VFS -> romfs all work |
 | directory listing (dirent) | `dirent_list_etc`, `dirent_list_root_types`, `dirent_notdir`, `dirent_nonexistent`, `dirent_rewind_seek_tell`, `dirent_fdopendir`, `dirent_pool_exhaustion`, `dirent_readdir_r`, `dirent_bad_args` | PASS -- opendir/readdir/rewinddir/seekdir/telldir/fdopendir/closedir through newlib -> the VFS readdir op -> romfs; implemented in `lib/newlib-bradypos/syscalls.c` with a static pool of 4 DIR streams, so no malloc is needed |
 | memory | `free_null_noop` | PASS (no-op, needs no allocation) |
-| memory | `malloc_free`, `calloc_zeroed`, `realloc_grows`, `stdio_fopen_fgets` | **FAIL by design for now**: malloc maps memory with root's `ROOT_ALLOC_MEM` grant-item reply, which the kernel's `copy_payload` does not deliver yet (known kernel conformance gap, see `lib/newlib-bradypos/memory.c`). The failures are clean (malloc returns NULL), so the suite reports red cases instead of hanging; they turn green once the kernel implements grant-item delivery |
+| memory | `malloc_free`, `calloc_zeroed`, `realloc_grows`, `stdio_fopen_fgets` | PASS -- malloc maps memory with root's `ROOT_ALLOC_MEM` grant-item reply, which the kernel delivers since the map/grant rework in `kern/syscall/ipc.c` (`copy_payload` -> `apply_map_item`, L4 X.2 §5.2/§5.3) |
 
 Run it with:
 
@@ -136,12 +136,76 @@ tests/run-integration-tests.sh --libc
 ```
 
 The mode stamps `tests/dist/libc.yaml` (kernel + root + pl011 +
-`itest_libc`) from the shared build and runs it in the emulator. It
-exits non-zero while the memory cases fail -- expected, not a hang.
+`itest_libc`) from the shared build and runs it in the emulator.
 `--libc --per-suite` works too (single-suite image via
-`mkdist --only-suite`). The suite is deliberately NOT part of the
-default `itest.yaml` distribution so the standard run stays green
-while the kernel gap exists.
+`mkdist --only-suite`). The suite is also part of the default
+sequential image; the older `--standard` image (`tests/dist/itest.yaml`)
+predates the sequential driver and stays limited to three suites by the
+THREAD_MAX_COUNT budget.
+
+## MPU enforcement tests (`itest_mpu`)
+
+`tests/itest_mpu.c` verifies the kernel's PMSAv6 MPU support
+(`kern/mpu.c`, `kern/fault.c`, `kern/memory.c`) end to end from
+userspace, through the L4 X.2 §7.3 pagefault protocol:
+
+| case | what it proves |
+|------|----------------|
+| `owned_rw`, `owned_ro`, `owned_kip` | legitimate accesses to owned memory (RW data, read-only flash, the KIP) still work -- protection must not break them |
+| `write_ro`, `write_kip` | stores to read-only memory fault; the pager receives a pagefault IPC with reason=w, the exact fault address (MR1) and the exact faulting instruction address (MR2, verified against exported asm labels) |
+| `unmapped_read`, `unmapped_write` | accesses to unmapped memory fault with the right reason bits and address |
+| `exec_xn` | instruction fetch from an XN (RW data) region faults with reason=x and MR1 == MR2 == the fetch target |
+| `unmap_kip` | `L4_unmap` with f=1 revokes a mapping; a later access faults as unmapped (exercises revocation -> MPU reprogramming) |
+| `survive_reuse` | after all the faults and thread deletes, freshly spawned children still run -- kernel, address space and TCB slots survive |
+
+**Environment requirement:** these cases need an MPU-enforcing target.
+On a target without MPU enforcement the kernel degrades gracefully
+(everything runs privileged), no fault ever occurs and the seven
+enforcement cases FAIL with "child completed without faulting (MPU not
+enforced?)" -- by design, cleanly, without hanging. That is why the
+suite lives in its own spec (`tests/dist/mpu.yaml`) and is **not** part
+of the default sequential image.
+
+MPU-enforcing targets:
+
+- **Real RP2040 hardware** (the Cortex-M0+ implements PMSAv6 with 8
+  regions).
+- **rp2040js with the MPU patch**: `tests/emulator/rp2040js-mpu.patch`
+  implements the PMSAv6 register block and access checking in
+  rp2040js 1.4.4 (the stock emulator has no MPU; its PPB reads return
+  0xffffffff for unimplemented registers). Apply it to a pristine
+  checkout and run the suite against the patched tree:
+
+```sh
+# one-time: prepare a patched rp2040js (inside the emulator image or a
+# local rp2040js 1.4.4 checkout)
+cp -r /workdir/rp2040js-1.4.4 /tmp/rpjs-mpu       # or your local checkout
+cd /tmp/rpjs-mpu && patch -p1 < tests/emulator/rp2040js-mpu.patch
+# sanity: the patch's own unit tests
+cd /tmp/rpjs-mpu && npx tsx test-mpu.ts           # 9 MPU tests
+npx vitest run                                     # 333 existing tests
+
+# run the MPU distribution against the patched emulator (run from the
+# repository root; the repo is mounted at the same path inside the
+# container because the runner script is passed by absolute path)
+ITEST_EMULATOR_CMD="docker run --rm \
+  --entrypoint /workdir/rp2040js-1.4.4/node_modules/.bin/tsx \
+  -v /tmp/rpjs-mpu:/workdir/rp2040js-1.4.4:ro \
+  -v $PWD:$PWD:ro \
+  rp2040js-emulator:1.4.4" \
+  tests/run-integration-tests.sh --mpu
+```
+
+The patch also ships `test-mpu.ts` (9 unit tests of the emulated MPU:
+register semantics, AP/XN/SRD, region priority, privileged-only
+registers) and passes the stock emulator's 333 vitest tests.
+
+Known emulator simplifications (verified against ARM DDI0419E, matter
+only for fault-path forensics, not for the suite): no memory-attribute
+(TEX/C/B/S) modeling, no MPU checks on exception stacking/unstacking or
+vector fetches, and multi-access instructions fault non-atomically.
+Real-hardware verification therefore remains important (see
+`docs/mpu-design.md`).
 
 ## IPC payload test distribution
 

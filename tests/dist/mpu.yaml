@@ -1,0 +1,50 @@
+# MPU-enforcement integration-test distribution: the sequential driver
+# plus the itest_mpu suite, which verifies the kernel's PMSAv6 support
+# (pagefault IPC protocol, RO/XN/unmapped enforcement, unmap revocation).
+#
+# IMPORTANT: this image must only be run on an MPU-ENFORCING target --
+# real RP2040 hardware, or rp2040js with tests/emulator/rp2040js-mpu.patch
+# applied (see tests/README.md, "MPU enforcement tests"). On a target
+# without MPU enforcement the kernel degrades gracefully (all threads run
+# privileged), no fault ever occurs, and itest_mpu's fault cases FAIL by
+# design. That is why this suite is NOT part of tests/dist/sequential.yaml
+# (the default CI image, which runs on the unpatched emulator).
+#
+# The component/suite lists restate sequential.yaml's lists plus
+# itest_mpu (mkdist list inheritance replaces rather than extends).
+# Keep them in sync when suites are added to sequential.yaml.
+base: sequential.yaml
+components:
+  bin:
+    - pl011
+    - itest_driver
+  libexec/tests:
+    - itest_thread
+    - itest_ipc
+    - itest_alarm
+    - itest_payctl
+    - itest_pshint
+    - itest_pgrant
+    - itest_pctrl
+    - itest_presvd
+    - itest_libc
+    - itest_kthread
+    - itest_kipc
+    - itest_mpu
+init:
+  - pl011
+  - itest_driver
+suites:
+  - itest_driver
+  - itest_thread
+  - itest_ipc
+  - itest_alarm
+  - itest_payctl
+  - itest_pshint
+  - itest_pgrant
+  - itest_pctrl
+  - itest_presvd
+  - itest_libc
+  - itest_kthread
+  - itest_kipc
+  - itest_mpu
