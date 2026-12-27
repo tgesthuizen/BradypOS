@@ -59,6 +59,7 @@
 #include <l4/time.h>
 #include <l4/utcb.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 enum
 {
@@ -109,6 +110,17 @@ void itest_print_hex_line(const char *prefix, unsigned value);
  * Used by suites that verify interrupt-driven RX (itest_irq); ordinary
  * suites only write. */
 int itest_term_read(void *buf, unsigned size);
+/* Sends `size` bytes at `buf` to the term-protocol server `server`
+ * (include/term.h TERM_WRITE protocol) using the same client logic as the
+ * framework's own output path: chunked writes, and on a 0-byte reply
+ * L4_yield() + retry, bounded by TERM_WRITE_ZERO_RETRY_LIMIT consecutive
+ * 0-byte replies. Returns true when the server accepted all bytes.
+ *
+ * Exposed so suites can test the client retry policy against a mock term
+ * server: the real pl011 never replies 0 on the rp2040js emulator (its
+ * UART drains instantly), so the retry path is otherwise untestable
+ * there. Not for producing test output -- use the protocol helpers. */
+bool itest_term_write_to(L4_thread_id server, const char *buf, size_t size);
 
 /* --- child thread helpers ------------------------------------------------- */
 

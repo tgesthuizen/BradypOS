@@ -148,6 +148,7 @@ static void accept_nothing(void) { L4_load_br(0, 0); }
 static int term_write_all(const unsigned char *buf, size_t size)
 {
     const L4_thread_id server = term_service();
+    unsigned zero_replies = 0;
     while (size)
     {
         size_t chunk = size;
@@ -178,9 +179,19 @@ static int term_write_all(const unsigned char *buf, size_t size)
         L4_store_mr(TERM_WRITE_RET_SIZE, &written);
         if (written == 0)
         {
-            errno = EIO;
-            return -1;
+            /* 0-byte reply is transient (TX FIFO still full -- the
+             * server's TX path is non-blocking): yield and retry, bounded
+             * by TERM_WRITE_ZERO_RETRY_LIMIT, before failing with EIO
+             * instead of silently dropping output. See include/term.h. */
+            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+            {
+                errno = EIO;
+                return -1;
+            }
+            L4_yield();
+            continue;
         }
+        zero_replies = 0;
         buf += written;
         size -= written;
     }
