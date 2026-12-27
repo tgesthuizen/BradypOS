@@ -237,11 +237,47 @@ static void run_owned_case(unsigned slot, itest_thread_fn fn, void *arg,
     itest_thread_delete(slot);
 }
 
+/* Receive one message from `child` and verify it is the expected
+ * pagefault IPC: tag u=2, the expected reason bits, MR1 = fault
+ * address, MR2 = fault IP. Returns true when a pagefault IPC arrived
+ * (the individual checks still record failures for mismatched fields).
+ * On a target without MPU enforcement no fault ever occurs and the
+ * receive times out, failing the case cleanly instead of hanging. */
+static bool recv_expect_pagefault(L4_thread_id child, unsigned expect_addr,
+                                  unsigned expect_ip, unsigned expect_reason)
+{
+    L4_thread_id from;
+    const L4_msg_tag_t tag = recv_child(child, &from);
+    if (L4_ipc_failed(tag))
+    {
+        ITEST_CHECK_MSG(false, "no pagefault IPC (timeout; MPU not enforced?)");
+        return false;
+    }
+    if (!L4_is_pagefault_tag(tag))
+    {
+        ITEST_CHECK_MSG(false, "expected a pagefault IPC (child completed "
+                               "without faulting? MPU not enforced?)");
+        return false;
+    }
+    unsigned addr = 0;
+    unsigned ip = 0;
+    if (tag.u >= 1)
+        L4_store_mr(1, &addr);
+    if (tag.u >= 2)
+        L4_store_mr(2, &ip);
+    ITEST_CHECK_MSG(tag.u == 2, "pagefault tag must carry u=2 words");
+    ITEST_CHECK_MSG(L4_PAGEFAULT_REASON(tag) == expect_reason,
+                    "pagefault reason bits mismatch");
+    ITEST_CHECK_MSG(addr == expect_addr, "pagefault address mismatch");
+    ITEST_CHECK_MSG(ip == expect_ip, "pagefault IP mismatch");
+    return true;
+}
+
 /* Fault case: the child must fault; the kernel must deliver a pagefault
  * IPC whose reason bits, fault address (MR1) and fault IP (MR2) match
  * the expectations exactly. The child is deleted afterwards (the pager
- * policy for these probes is "faults are fatal"; resolving faults via
- * map-item replies is root's job, not this suite's). */
+ * policy for these probes is "faults are fatal"; the resolve-and-resume
+ * policy is exercised separately by the pager_resolve_* cases below). */
 static void run_fault_case(unsigned slot, itest_thread_fn fn, void *arg,
                            unsigned expect_addr, unsigned expect_ip,
                            unsigned expect_reason)
@@ -250,32 +286,209 @@ static void run_fault_case(unsigned slot, itest_thread_fn fn, void *arg,
     ITEST_CHECK_MSG(child != L4_NILTHREAD, "fault case: spawn failed");
     if (child == L4_NILTHREAD)
         return;
-    L4_thread_id from;
-    const L4_msg_tag_t tag = recv_child(child, &from);
-    if (L4_ipc_failed(tag))
-    {
-        ITEST_CHECK_MSG(false, "no pagefault IPC (timeout; MPU not enforced?)");
-    }
-    else if (!L4_is_pagefault_tag(tag))
-    {
-        ITEST_CHECK_MSG(false, "child completed without faulting (MPU not "
-                               "enforced?)");
-    }
-    else
-    {
-        unsigned addr = 0;
-        unsigned ip = 0;
-        if (tag.u >= 1)
-            L4_store_mr(1, &addr);
-        if (tag.u >= 2)
-            L4_store_mr(2, &ip);
-        ITEST_CHECK_MSG(tag.u == 2, "pagefault tag must carry u=2 words");
-        ITEST_CHECK_MSG(L4_PAGEFAULT_REASON(tag) == expect_reason,
-                        "pagefault reason bits mismatch");
-        ITEST_CHECK_MSG(addr == expect_addr, "pagefault address mismatch");
-        ITEST_CHECK_MSG(ip == expect_ip, "pagefault IP mismatch");
-    }
+    recv_expect_pagefault(child, expect_addr, expect_ip, expect_reason);
     itest_thread_delete(slot);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pager resolve-and-resume (L4 X.2 §7.3): children in a fresh AS            */
+/* ------------------------------------------------------------------------- */
+
+/* The pager protocol's second half: the pager REPLIES to the pagefault
+ * IPC with a map/grant item (tag u=0, t=2), the kernel applies the
+ * mapping to the faulter's address space, and the faulter resumes at
+ * its stacked PC, re-executing the faulting instruction. Resolving
+ * requires the faulter to live in a DIFFERENT address space than the
+ * pager (a same-AS map is a spec no-op, L4 X.2 §5.2), so these cases
+ * build a child in a fresh AS the same way root builds programs
+ * (usr/root/exec.c): thread_control create unassigned, space_control
+ * to assign a first AS, map items through the pager-message path, then
+ * the pager start protocol.
+ *
+ * Each page below is 512-byte aligned so it forms exactly one
+ * naturally-aligned fpage/MPU region, and lies inside this binary's rw
+ * segment block (root maps the segment as one power-of-two window), so
+ * the suite holds R|W rights on it and can map it into the child's AS.
+ * Region budget of the child AS: KIP + UTCB page + stack + code +
+ * result + resolved target = 6 of 8. */
+static unsigned char resolve_utcb_page[512] __attribute__((aligned(512)));
+static unsigned char resolve_stack_page[512] __attribute__((aligned(512)));
+static volatile unsigned resolve_result_page[128] __attribute__((aligned(512)));
+static volatile unsigned resolve_target_page[128] __attribute__((aligned(512)));
+
+/* Naked entry stub for resolve children, aligned so it sits at the
+ * start of its own 512-byte code page. Pure asm: no globals, no calls,
+ * no literal pool, so the whole stub stays inside that page.
+ *
+ * Stack layout prepared by the parent at mr[2] (SP after the exception
+ * return, see pager_start_thread in kern/syscall/ipc.c):
+ *   [SP+0]  value to store       -> r0
+ *   [SP+4]  target address        -> r1
+ *   [SP+8]  result page address   -> r2
+ *
+ * The store at mpu_resolve_store_ip is the faulting instruction: the
+ * target page is unmapped in the child's AS until the pager's map-item
+ * reply arrives. The value travels in r0 on purpose: a kernel that
+ * clobbered the stacked r0 with the reply's message tag (the normal
+ * L4_ipc return-value write) would store the wrong value after the
+ * resolve, which the parent detects via the result page. */
+asm(".global mpu_resolve_store_ip\n\t");
+
+__attribute__((naked, aligned(512))) static void resolve_child_entry(void)
+{
+    asm volatile(
+        "pop {r0, r1}\n\t" /* r0 = value, r1 = target address */
+        "mpu_resolve_store_ip:\n\t"
+        "str r0, [r1]\n\t" /* faulting store; re-executed after resolve */
+        "pop {r2}\n\t"     /* r2 = result page address */
+        "movs r3, #1\n\t"
+        "str r3, [r2]\n\t"     /* result[0] = 1: reached past the store */
+        "str r0, [r2, #4]\n\t" /* result[1] = fault-time r0 */
+        "b .\n\t");            /* park; the parent deletes us */
+}
+
+extern char mpu_resolve_store_ip[];
+
+/* Thread number for resolve children: own number + 3 framework strides,
+ * outside the framework's slots (1..2) so it can never collide with a
+ * framework child. */
+#define RESOLVE_THREAD_SLOT 3u
+
+struct resolve_child_params
+{
+    unsigned value;
+    unsigned target;
+};
+
+/* Delete a resolve child, freeing its TCB slot and its address space
+ * (the AS refcount drops to zero when its last thread dies). */
+static void delete_resolve_child(L4_thread_id child)
+{
+    L4_thread_control(child, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
+                      (void *)-1);
+}
+
+/* Create a child in a FRESH address space with this suite as pager and
+ * scheduler, map its stack and code pages into that AS, nil its
+ * acceptor, and start it via the pager start protocol. On failure
+ * returns L4_NILTHREAD, sets *stage to a static diagnostic string and
+ * *err to the L4 error code (when a syscall failed). */
+static L4_thread_id spawn_resolve_child(const struct resolve_child_params *p,
+                                        const char **stage, unsigned *err)
+{
+    const L4_thread_id my_id = L4_my_global_id();
+    const L4_thread_id child_id = L4_global_id(
+        L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
+    const unsigned child_utcb = (unsigned)resolve_utcb_page;
+    L4_thread_id from;
+
+    /* Create the thread UNASSIGNED (dest == space_specifier): no address
+     * space yet, TS_INACTIVE. Us as scheduler and pager. */
+    if (L4_thread_control(child_id, child_id, my_id, my_id,
+                          (void *)child_utcb) != 1)
+    {
+        *stage = "resolve: thread_control create failed";
+        *err = L4_error_code();
+        return L4_NILTHREAD;
+    }
+
+    /* Assign a first address space: the kernel maps the pinned KIP
+     * fpage (ro) and the UTCB area (fixed rw) into it and activates the
+     * thread. The UTCB area must lie inside memory we hold R|W on (the
+     * kernel rights-bounds it for unprivileged callers). */
+    const L4_fpage_t kip_area =
+        L4_fpage_add_rights(L4_fpage_log2(kip_addr, 10), L4_readable);
+    const L4_fpage_t utcb_area = L4_fpage_add_rights(
+        L4_fpage_log2(child_utcb, 9), L4_readable | L4_writable);
+    unsigned old_control = 0;
+    if (L4_space_control(child_id, 0, kip_area, utcb_area, L4_NILTHREAD,
+                         &old_control) == 0)
+    {
+        *stage = "resolve: space_control failed";
+        *err = L4_error_code();
+        delete_resolve_child(child_id);
+        return L4_NILTHREAD;
+    }
+
+    /* Map the stack page (rw), the code page (r+x) and the result page
+     * (rw) into the child's AS. The child is TS_ACTIVE with us as its
+     * pager, so the kernel delivers this through the pager-message path
+     * and applies the map items (usr/root/exec.c send_map_item does the
+     * same). The kernel-initialized acceptor (complete address space)
+     * still accepts them. */
+    const unsigned code_base = (unsigned)&resolve_child_entry & ~0x1FFu;
+    const struct L4_map_item items[3] = {
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)resolve_stack_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)resolve_stack_page),
+        L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base, 9),
+                                        L4_readable | L4_executable),
+                    code_base),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)resolve_result_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)resolve_result_page),
+    };
+    L4_set_msg_tag((L4_msg_tag_t){.u = 0, .t = 6, .flags = 0, .label = 1});
+    L4_load_map_item(1, &items[0]);
+    L4_load_map_item(3, &items[1]);
+    L4_load_map_item(5, &items[2]);
+    if (L4_ipc_failed(L4_ipc(child_id, L4_NILTHREAD,
+                             L4_timeouts(L4_zero_time, L4_zero_time), &from)))
+    {
+        *stage = "resolve: map-item message failed";
+        *err = L4_error_code();
+        delete_resolve_child(child_id);
+        return L4_NILTHREAD;
+    }
+
+    /* Nil the child's acceptor. The pager's LATER reply must still be
+     * accepted: per L4 X.2 §7.3 the kernel accepts a pager's reply into
+     * the complete address space on behalf of the faulting thread, so
+     * the faulter's own acceptor does not apply. (The initial mappings
+     * above were sent while the kernel-initialized acceptor was still
+     * in place.) */
+    ((L4_utcb_t *)resolve_utcb_page)->br[0] = 0;
+
+    /* Pager start protocol: u=2, label=0, mr[1] = entry, mr[2] = SP.
+     * The kernel places the exception frame below mr[2]; after the
+     * exception return SP == mr[2], where the stub pops its arguments.
+     * Leave headroom below mr[2] for the frame and above the arguments
+     * so SP stays strictly inside the stack page. */
+    unsigned *const top =
+        (unsigned *)(resolve_stack_page + sizeof resolve_stack_page);
+    unsigned *const sp = top - 4;
+    sp[0] = p->value;
+    sp[1] = p->target;
+    sp[2] = (unsigned)resolve_result_page;
+    L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
+    L4_load_mr(1, (unsigned)&resolve_child_entry);
+    L4_load_mr(2, (unsigned)sp);
+    if (L4_ipc_failed(L4_ipc(child_id, L4_NILTHREAD,
+                             L4_timeouts(L4_zero_time, L4_zero_time), &from)))
+    {
+        *stage = "resolve: start message failed";
+        *err = L4_error_code();
+        delete_resolve_child(child_id);
+        return L4_NILTHREAD;
+    }
+    return child_id;
+}
+
+/* Send the pager's reply to a fault-parked child: tag u=0, t=2 with one
+ * map item in MR1..2 mapping `map_base` (512-byte fpage) with `rights`
+ * into the child's AS. Returns true when the send completed. */
+static bool send_resolve_reply(L4_thread_id child, unsigned map_base,
+                               unsigned rights)
+{
+    const struct L4_map_item item = L4_map_item(
+        L4_fpage_add_rights(L4_fpage_log2(map_base, 9), rights), map_base);
+    L4_set_msg_tag((L4_msg_tag_t){.u = 0, .t = 2, .flags = 0, .label = 0});
+    L4_load_map_item(1, &item);
+    L4_thread_id from;
+    return !L4_ipc_failed(L4_ipc(
+        child, L4_NILTHREAD, L4_timeouts(IPC_TIMEOUT, L4_zero_time), &from));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -306,7 +519,11 @@ static void case_no_as_escalation(void)
  * KIP/UTCB areas into the target AS; before the privileged-caller guard
  * an unprivileged thread could map arbitrary rights over arbitrary
  * ranges (e.g. RWX over kernel memory) into a fresh AS. Must be
- * rejected. */
+ * rejected. The self-service exception (a pager initializing the AS of
+ * a thread it created) is bounded too: it must not work for threads
+ * with a different pager, nor with a UTCB area outside the caller's own
+ * R|W memory. The positive path is exercised by the pager_resolve_*
+ * cases. */
 static void case_space_control_denied(void)
 {
     const L4_fpage_t kip_area =
@@ -319,6 +536,55 @@ static void case_space_control_denied(void)
     ITEST_CHECK_MSG(ret == 0, "space_control: unprivileged call accepted");
     ITEST_CHECK_MSG(L4_error_code() == L4_error_no_privilege,
                     "space_control: wrong error code");
+
+    /* Self-service boundary 1: a thread whose pager is NOT the caller
+     * must not be initializable by the caller. Create an unassigned
+     * thread with root as its pager and try to assign it an AS. */
+    const L4_thread_id my_id = L4_my_global_id();
+    const L4_thread_id foreign = L4_global_id(
+        L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
+    if (L4_thread_control(foreign, foreign, my_id, MPU_ROOT_THREAD,
+                          (void *)resolve_utcb_page) == 1)
+    {
+        const unsigned ret2 = L4_space_control(foreign, 0, kip_area, utcb_area,
+                                               L4_NILTHREAD, &old_control);
+        ITEST_CHECK_MSG(ret2 == 0,
+                        "space_control: foreign-pager thread accepted");
+        ITEST_CHECK_MSG(L4_error_code() == L4_error_no_privilege,
+                        "space_control: foreign-pager wrong error code");
+        L4_thread_control(foreign, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
+                          (void *)-1);
+    }
+    else
+    {
+        ITEST_CHECK_MSG(false, "space_control: foreign thread create failed");
+    }
+
+    /* Self-service boundary 2: the UTCB area must lie inside memory the
+     * caller holds R|W on. An unassigned thread with us as pager plus a
+     * UTCB area over a range we have no rights on must be rejected with
+     * L4_error_utcb_area (the fixed R|W mapping must not become a
+     * backdoor for mapping arbitrary ranges into a fresh AS). */
+    const L4_thread_id own = L4_global_id(
+        L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
+    if (L4_thread_control(own, own, my_id, my_id, (void *)resolve_utcb_page) ==
+        1)
+    {
+        const L4_fpage_t bad_utcb = L4_fpage_add_rights(
+            L4_fpage_log2(UNMAPPED_ADDR, 9), L4_readable | L4_writable);
+        const unsigned ret3 = L4_space_control(own, 0, kip_area, bad_utcb,
+                                               L4_NILTHREAD, &old_control);
+        ITEST_CHECK_MSG(ret3 == 0,
+                        "space_control: out-of-rights UTCB area accepted");
+        ITEST_CHECK_MSG(L4_error_code() == L4_error_utcb_area,
+                        "space_control: out-of-rights UTCB wrong error code");
+        L4_thread_control(own, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
+                          (void *)-1);
+    }
+    else
+    {
+        ITEST_CHECK_MSG(false, "space_control: own thread create failed");
+    }
 }
 
 /* Attack: delete the root thread. Must be rejected (and root must stay
@@ -392,6 +658,118 @@ static void case_exec_xn(void)
                    (unsigned)xn_target, L4_executable);
 }
 
+/* Pager resolve-and-resume (L4 X.2 §7.3): a child in a FRESH address
+ * space faults on a store to an unmapped page; the suite (its pager)
+ * verifies the pagefault IPC and replies with a map item; the kernel
+ * must apply the mapping, wake the child, and the child re-executes
+ * the store successfully. The child's acceptor was nilled before the
+ * start, so this also verifies the §7.3 acceptor bypass (the kernel
+ * accepts a pager's reply into the complete address space on behalf of
+ * the faulter), and the stored value traveling in r0 verifies the
+ * kernel preserved the fault-time stacked r0 (it must not write the
+ * reply's message tag into it). */
+static void case_pager_resolve_map(void)
+{
+    resolve_result_page[0] = 0;
+    resolve_result_page[1] = 0;
+    resolve_target_page[0] = 0;
+
+    const struct resolve_child_params p = {
+        .value = 0xC0DEF00Du,
+        .target = (unsigned)resolve_target_page,
+    };
+    const char *stage = NULL;
+    unsigned err = 0;
+    const L4_thread_id child = spawn_resolve_child(&p, &stage, &err);
+    if (child == L4_NILTHREAD)
+    {
+        itest_print_line(stage);
+        itest_print_hex_line("resolve: error ", err);
+        ITEST_CHECK_MSG(false, "pager_resolve_map: child setup failed");
+        return;
+    }
+
+    /* 1. The child faults on the store; verify the pagefault IPC. */
+    if (!recv_expect_pagefault(child, p.target, (unsigned)mpu_resolve_store_ip,
+                               L4_writable))
+    {
+        delete_resolve_child(child);
+        return;
+    }
+
+    /* 2. Resolve: reply with a map item for the target page (rw). */
+    ITEST_CHECK_MSG(
+        send_resolve_reply(child, p.target, L4_readable | L4_writable),
+        "pager_resolve_map: reply send failed");
+
+    /* 3. The child never sends IPCs: any message now would be a
+     * re-fault pagefault, meaning the resolve did not take. */
+    L4_thread_id from;
+    const L4_msg_tag_t tag = recv_child(child, &from);
+    ITEST_CHECK_MSG(L4_ipc_failed(tag),
+                    "pager_resolve_map: child re-faulted after the reply");
+
+    /* 4. The store was re-executed successfully with the fault-time r0,
+     * and the result marker was written. */
+    ITEST_CHECK_MSG(resolve_result_page[0] == 1,
+                    "pager_resolve_map: child did not resume");
+    ITEST_CHECK_MSG(resolve_result_page[1] == p.value,
+                    "pager_resolve_map: fault-time r0 was clobbered");
+    ITEST_CHECK_MSG(resolve_target_page[0] == p.value,
+                    "pager_resolve_map: target page holds wrong value");
+
+    delete_resolve_child(child);
+}
+
+/* Rights bounding on the resolve path: the pager replies with a map
+ * item for a range it holds NO rights on. Effective rights are
+ * snd AND the mapper's own rights (L4 X.2 §4.1) -- zero here -- so no
+ * mapping may be applied and the child must re-fault. A pager reply
+ * must never be usable to escalate rights. */
+static void case_pager_resolve_denied(void)
+{
+    resolve_result_page[0] = 0;
+    resolve_target_page[0] = 0;
+
+    const struct resolve_child_params p = {
+        .value = 0x0BADF00Du,
+        .target = (unsigned)resolve_target_page,
+    };
+    const char *stage = NULL;
+    unsigned err = 0;
+    const L4_thread_id child = spawn_resolve_child(&p, &stage, &err);
+    if (child == L4_NILTHREAD)
+    {
+        itest_print_line(stage);
+        itest_print_hex_line("resolve: error ", err);
+        ITEST_CHECK_MSG(false, "pager_resolve_denied: child setup failed");
+        return;
+    }
+
+    if (!recv_expect_pagefault(child, p.target, (unsigned)mpu_resolve_store_ip,
+                               L4_writable))
+    {
+        delete_resolve_child(child);
+        return;
+    }
+
+    /* Reply mapping UNMAPPED_ADDR -- a range this AS holds no rights
+     * on -- with rw rights. Effective rights are zero: nothing may be
+     * mapped. */
+    ITEST_CHECK_MSG(
+        send_resolve_reply(child, UNMAPPED_ADDR, L4_readable | L4_writable),
+        "pager_resolve_denied: reply send failed");
+
+    /* The child must re-fault on the same store: the reply mapped
+     * nothing. */
+    ITEST_CHECK_MSG(recv_expect_pagefault(child, p.target,
+                                          (unsigned)mpu_resolve_store_ip,
+                                          L4_writable),
+                    "pager_resolve_denied: child did not re-fault");
+
+    delete_resolve_child(child);
+}
+
 static void case_unmap_kip(void)
 {
     /* Revoke the KIP mapping from our own address space, then verify a
@@ -456,6 +834,11 @@ void itest_suite_main(void)
         {"unmapped_read", case_unmapped_read},
         {"unmapped_write", case_unmapped_write},
         {"exec_xn", case_exec_xn},
+        /* Pager resolve-and-resume: the pager replies to a pagefault
+         * with a map item and the faulter resumes. Runs before
+         * unmap_kip, which revokes this AS's KIP mapping. */
+        {"pager_resolve_map", case_pager_resolve_map},
+        {"pager_resolve_denied", case_pager_resolve_denied},
         /* unmap_kip revokes the KIP mapping for the whole address space;
          * keep it after every case that still needs the KIP. */
         {"unmap_kip", case_unmap_kip},
