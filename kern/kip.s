@@ -29,7 +29,14 @@ the_kip:
 .Lkip_memory_info:
 	.word 0 /* Memory info, needs dynamic initialization */
 
-	.zero 0x50
+	/* BradypOS extension in the L4-reserved area: kernel stack
+	 * high-water marks in bytes, written on every systick by
+	 * kern/stack_canary.c (issue #59). Offsets must match
+	 * kern_stack_high_water / kern_thread_stack_high_water in
+	 * include/l4/kip.h. */
+	.word 0 /* kern_stack_high_water (exception stack) */
+	.word 0 /* kern_thread_stack_high_water (kernel thread stack) */
+	.zero 0x48
 	// Minimal UTCB area size is 512 bytes, UTCBs are 2^3 byte
 	// aligned and are sizeof(L4_utcb_t) = 140 bytes large
 	.word (9 << 16) | (3 << 10) | (140 / 4)

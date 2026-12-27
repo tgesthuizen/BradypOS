@@ -1,6 +1,7 @@
 #include <kern/debug.h>
 #include <kern/interrupts.h>
 #include <kern/softirq.h>
+#include <kern/stack_canary.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 #include <l4/bootinfo.h>
@@ -17,12 +18,6 @@ static L4_thread_id kern_id;
 static L4_thread_id idle_id;
 static L4_thread_id root_id;
 
-enum
-{
-    IDLE_STACK_SIZE = 128,
-    KERN_STACK_SIZE = 512,
-};
-
 static unsigned char idle_stack[IDLE_STACK_SIZE] __attribute__((aligned(8)));
 static void idle_task()
 {
@@ -30,7 +25,7 @@ static void idle_task()
         asm volatile("wfi\n\t");
 }
 
-static unsigned char kern_stack[KERN_STACK_SIZE] __attribute__((aligned(8)));
+unsigned char kern_stack[KERN_STACK_SIZE] __attribute__((aligned(8)));
 static void kern_task()
 {
     while (1)
@@ -52,6 +47,10 @@ void create_sys_threads()
     kern_tcb = create_thread(kern_id);
     kern_tcb->scheduler = kern_id;
     kern_tcb->pager = kern_id;
+    /* Fill the kernel thread stack with the high-water canary pattern
+     * before its initial context frame is written below; the canary
+     * (kern/stack_canary.c) scans this stack on every systick. */
+    stack_canary_fill(kern_stack, KERN_STACK_SIZE);
     unsigned *kern_sp = (unsigned *)(kern_stack + KERN_STACK_SIZE);
     kern_sp -= THREAD_CTX_STACK_WORD_COUNT;
     kern_sp[THREAD_CTX_STACK_R0] = 0;
