@@ -48,7 +48,12 @@ struct as_t *create_as(struct tcb_t *owner)
     unsigned as_idx = alloc_as();
     if (as_idx == MAX_ADDRESS_SPACES)
     {
-        panic("Could not allocate new address space");
+        /* Address-space pool exhausted. Fail cleanly instead of
+         * panicking: with the space_control self-service case
+         * (kern/syscall/space_control.c) unprivileged pagers can
+         * create address spaces, so exhaustion must be a recoverable
+         * error, not a kernel panic. */
+        return NULL;
     }
     struct as_t *result = &as_pool[as_idx];
     result->first_thread = owner;

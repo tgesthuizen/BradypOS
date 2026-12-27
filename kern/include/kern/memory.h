@@ -72,6 +72,8 @@ struct as_t
 };
 
 void init_memory();
+/* Creates an address space owned by `owner`, or NULL when the
+ * address-space pool is exhausted (recoverable error, not a panic). */
 struct as_t *create_as(struct tcb_t *owner);
 
 /* --- address-space mapping list (L4 X.2 §5.2/§5.3/§4.2 side effects) --- */

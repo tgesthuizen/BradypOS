@@ -26,20 +26,6 @@ void syscall_space_control()
     // TODO: Implement
     (void)redirector;
 
-    /* Space control configures address spaces (KIP/UTCB areas and,
-     * below, the mappings recorded for them). With the MPU those
-     * mappings are protection-relevant -- a caller-chosen utcb_area is
-     * mapped into the target AS with the caller-chosen rights -- so
-     * only privileged callers (kernel threads and the root task) may
-     * invoke this syscall. Root is the only legitimate caller: it
-     * configures every address space it creates. */
-    if (caller->as != NULL && !caller->as->privileged)
-    {
-        sp[THREAD_CTX_STACK_R0] = 0;
-        caller->utcb->error = L4_error_no_privilege;
-        return;
-    }
-
     struct tcb_t *target_thread = find_thread_by_global_id(space_specifier);
     if (target_thread == NULL)
     {
@@ -54,9 +40,73 @@ void syscall_space_control()
         return;
     }
 
+    /* Space control configures address spaces (KIP/UTCB areas and,
+     * below, the mappings recorded for them). With the MPU those
+     * mappings are protection-relevant, so reconfiguring a LIVE address
+     * space stays privileged-only (root configures every AS it creates).
+     *
+     * Self-service exception (L4 X.2 specifies no authorization for
+     * SpaceControl; BradypOS adds boundaries only where the MPU makes
+     * address spaces protection domains): an unprivileged PAGER may
+     * initialize the address space of a thread it created -- either a
+     * still-unassigned thread (as == NULL, the thread_control
+     * dest==space_specifier path) or one whose AS exists but has no
+     * UTCB area yet (a retried, previously failed initialization). This
+     * is what lets a pager resolve pagefaults with map-item replies: the
+     * faulter must live in a DIFFERENT address space than the pager
+     * (a same-AS map is a spec no-op), and creating that space needs
+     * space_control. The caller gains nothing it did not already have:
+     * the fresh AS is unprivileged, the KIP area is pinned to the
+     * kernel's own KIP fpage (checked above), and the UTCB area must
+     * lie inside memory the caller could map itself (rights-bounded
+     * below). Joining, leaving or reconfiguring existing address spaces
+     * remains privileged-only. */
+    const bool privileged_caller = caller->as == NULL || caller->as->privileged;
+    if (!privileged_caller)
+    {
+        const bool unassigned_or_uninitialized =
+            target_thread->as == NULL ||
+            (target_thread->as->utcb_page.raw == 0 &&
+             !target_thread->as->privileged);
+        if (!unassigned_or_uninitialized || target_thread == get_root_tcb() ||
+            L4_thread_no(target_thread->global_id) < L4_USER_THREAD_START ||
+            !L4_same_threads(target_thread->pager, caller->global_id))
+        {
+            sp[THREAD_CTX_STACK_R0] = 0;
+            caller->utcb->error = L4_error_no_privilege;
+            return;
+        }
+        /* The UTCB area is mapped with fixed R|W rights regardless of
+         * the rights bits the caller encoded (UTCBs must be writable),
+         * so bound it to memory the caller could map itself: the fpage
+         * must be well-formed (as_map re-checks) and fully covered by a
+         * single mapping of the caller's own address space carrying at
+         * least R|W. This keeps the fixed-rights mapping from becoming
+         * a backdoor for mapping peripherals or flash R|W into a fresh
+         * AS. */
+        const unsigned utcb_base = L4_address(utcb_area);
+        const unsigned utcb_size_log2 = L4_size_log2(utcb_area);
+        if (utcb_size_log2 < 9 || utcb_size_log2 > 31 ||
+            (utcb_base & ((1u << utcb_size_log2) - 1)) != 0 ||
+            utcb_base + (1u << utcb_size_log2) < utcb_base ||
+            (as_rights_on(caller->as, utcb_base, utcb_size_log2) &
+             (L4_readable | L4_writable)) != (L4_readable | L4_writable))
+        {
+            sp[THREAD_CTX_STACK_R0] = 0;
+            caller->utcb->error = L4_error_utcb_area;
+            return;
+        }
+    }
+
     if (target_thread->as == NULL)
     {
         struct as_t *new_as = create_as(target_thread);
+        if (new_as == NULL)
+        {
+            sp[THREAD_CTX_STACK_R0] = 0;
+            caller->utcb->error = L4_error_no_memory;
+            return;
+        }
         target_thread->next_sibling = NULL;
         target_thread->prev_sibling = NULL;
         new_as->utcb_page = L4_nilpage;
