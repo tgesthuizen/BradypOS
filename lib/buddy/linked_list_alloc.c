@@ -23,6 +23,7 @@
  */
 
 #include <linked_list_alloc.h>
+#include <stdint.h>
 
 struct linked_list_node
 {
@@ -169,4 +170,48 @@ void linked_list_free_pages(struct linked_list_alloc_state *state, void *base,
         state->first_free_item = node;
     if (next != NULL)
         next->prev = node;
+}
+
+void *linked_list_alloc_pages_aligned(struct linked_list_alloc_state *state,
+                                      size_t num_pages, unsigned align_log2)
+{
+    if (num_pages == 0)
+        return NULL;
+    /* Alignment in pages; align_log2 is the log2 of the byte
+     * alignment and must be >= the page size log2. */
+    const size_t align_pages =
+        align_log2 > LINKED_LIST_ALLOC_PAGE_SIZE_LOG2
+            ? (size_t)1 << (align_log2 - LINKED_LIST_ALLOC_PAGE_SIZE_LOG2)
+            : 1;
+    const uintptr_t align_bytes = align_pages * PAGE_SIZE;
+
+    /* First-fit over free blocks that contain a sufficiently aligned
+     * sub-range. */
+    struct linked_list_node **link = &state->first_free_item;
+    while (*link != NULL)
+    {
+        struct linked_list_node *const block = *link;
+        const uintptr_t block_start = (uintptr_t)block;
+        const size_t block_pages = block->num_pages;
+        const uintptr_t aligned =
+            (block_start + align_bytes - 1) & ~(align_bytes - 1);
+        const size_t skip_pages = (aligned - block_start) / PAGE_SIZE;
+        if (skip_pages <= block_pages && skip_pages + num_pages <= block_pages)
+        {
+            void *const result = (void *)aligned;
+            remove_from_list(state, link);
+            /* Return the prefix and suffix around the allocation to
+             * the free list; linked_list_free_pages coalesces them
+             * with adjacent free blocks. */
+            if (skip_pages > 0)
+                linked_list_free_pages(state, (void *)block_start, skip_pages);
+            if (skip_pages + num_pages < block_pages)
+                linked_list_free_pages(
+                    state, (unsigned char *)result + num_pages * PAGE_SIZE,
+                    block_pages - skip_pages - num_pages);
+            return result;
+        }
+        link = &(*link)->next;
+    }
+    return NULL;
 }
