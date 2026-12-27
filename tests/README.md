@@ -155,16 +155,28 @@ userspace, through the L4 X.2 §7.3 pagefault protocol:
 | `write_ro`, `write_kip` | stores to read-only memory fault; the pager receives a pagefault IPC with reason=w, the exact fault address (MR1) and the exact faulting instruction address (MR2, verified against exported asm labels) |
 | `unmapped_read`, `unmapped_write` | accesses to unmapped memory fault with the right reason bits and address |
 | `exec_xn` | instruction fetch from an XN (RW data) region faults with reason=x and MR1 == MR2 == the fetch target |
+| `pager_resolve_map` | the pager protocol's second half: a child in a **fresh address space** faults, the suite (its pager) replies with a map item (u=0, t=2), and the child resumes and re-executes the faulting store successfully -- with its fault-time stacked r0 preserved and despite its nilled acceptor (§7.3 bypass) |
+| `pager_resolve_denied` | rights bounding on the resolve path: a reply mapping a range the pager holds no rights on applies nothing (effective rights = snd AND mapper rights) and the child re-faults -- pager replies cannot escalate rights |
 | `unmap_kip` | `L4_unmap` with f=1 revokes a mapping; a later access faults as unmapped (exercises revocation -> MPU reprogramming) |
+| `no_as_escalation`, `space_control_denied`, `delete_root_denied` | attack attempts against the authorization boundaries (joining root's privileged AS, unprivileged space_control -- including the self-service boundaries: foreign pager, UTCB area outside the caller's R|W memory -- and deleting root) are rejected with `L4_error_no_privilege` |
 | `survive_reuse` | after all the faults and thread deletes, freshly spawned children still run -- kernel, address space and TCB slots survive |
+
+The `pager_resolve_*` cases build their child in a fresh AS the same
+way root builds programs (`usr/root/exec.c`): `thread_control` create
+unassigned, `space_control` to assign a first AS (the kernel's
+self-service case for unprivileged pagers, rights-bounded), map items
+through the pager-message path, then the pager start protocol. A
+same-AS child could not test resolution -- a same-AS map is a spec
+no-op (L4 X.2 §5.2).
 
 **Environment requirement:** these cases need an MPU-enforcing target.
 On a target without MPU enforcement the kernel degrades gracefully
-(everything runs privileged), no fault ever occurs and the seven
-enforcement cases FAIL with "child completed without faulting (MPU not
-enforced?)" -- by design, cleanly, without hanging. That is why the
-suite lives in its own spec (`tests/dist/mpu.yaml`) and is **not** part
-of the default sequential image.
+(everything runs privileged), no fault ever occurs and the eight
+enforcement cases FAIL with "no pagefault IPC (timeout; MPU not
+enforced?)" / "child completed without faulting" -- by design,
+cleanly, without hanging. That is why the suite lives in its own spec
+(`tests/dist/mpu.yaml`) and is **not** part of the default sequential
+image.
 
 MPU-enforcing targets:
 

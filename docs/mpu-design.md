@@ -203,7 +203,25 @@ size-aligned, i.e. **one fpage mapping = one MPU region**.
   leave privileged address spaces or reconfigure them:
   - `space_control` requires a privileged caller (kernel threads and
     root; root is the only legitimate caller -- it configures every AS
-    it creates). This also bounds the caller-chosen UTCB-area mapping.
+    it creates), **with one self-service exception**: an unprivileged
+    pager may initialize the address space of a thread it created
+    (pager == caller, user-numbered, not root) when that thread is
+    still unassigned (`as == NULL`, the thread_control
+    dest==space_specifier path) or its AS exists but has no UTCB area
+    yet (a retried, previously failed initialization). The fresh AS is
+    unprivileged, the KIP area is pinned to the kernel's own KIP
+    fpage, and the UTCB area must be well-formed and fully covered by
+    a single mapping of the caller's own AS carrying at least R|W --
+    so the fixed-R|W UTCB mapping cannot become a backdoor for mapping
+    peripherals or flash into a fresh AS, and the caller gains no
+    access it did not already have. This exception is what makes the
+    L4 pager model usable from unprivileged tasks: resolving a
+    pagefault with a map-item reply requires the faulter to live in a
+    different AS than the pager (a same-AS map is a spec no-op), and
+    creating that AS needs space_control. Reconfiguring a live AS
+    stays privileged-only. `alloc_as` exhaustion returns an error
+    instead of panicking, since unprivileged callers can now create
+    address spaces.
   - `thread_control` create/modify/delete reject unprivileged callers
     targeting privileged threads or using a privileged AS as space
     specifier (joining root's AS would otherwise be a trivial
@@ -446,6 +464,23 @@ pager can supply a page at a chosen address.
     KIP mapping; a later child read faults as unmapped. Runs late
     because the KIP stays revoked; write probes use non-destructive
     values so no-MPU targets stay uncorrupted.
+  - `pager_resolve_map`, `pager_resolve_denied`: the pager protocol's
+    second half (added after review found the resolve path untested
+    and unreachable from unprivileged tasks). A child in a FRESH
+    address space (built like root builds programs: thread_control
+    create unassigned, space_control self-service, map items through
+    the pager-message path, pager start protocol) faults on a store;
+    the suite -- its pager -- verifies the pagefault IPC and replies
+    with a map item (u=0, t=2). `pager_resolve_map` checks the child
+    resumes, re-executes the store successfully, preserved its
+    fault-time stacked r0 (the value travels in r0 on purpose), and
+    that the reply was accepted despite the child's nilled acceptor
+    (§7.3 bypass). `pager_resolve_denied` replies with a map item for
+    a range the pager holds no rights on: effective rights are zero,
+    nothing may be mapped, and the child must re-fault -- a pager
+    reply must never escalate rights. `space_control_denied` also
+    covers the self-service boundaries (foreign pager, UTCB area
+    outside the caller's R|W memory).
   - `no_as_escalation`, `space_control_denied`, `delete_root_denied`:
     attack attempts against the authorization boundaries (joining
     root's privileged AS via thread_control modify, unprivileged
@@ -453,13 +488,15 @@ pager can supply a page at a chosen address.
     L4_error_no_privilege.
   - `survive_reuse`: after all faults/deletes/attack attempts, fresh
     children still run (kernel, AS and TCB slots survive).
-- **Verified**: all 13 cases PASS on rp2040js 1.4.4 +
-  tests/emulator/rp2040js-mpu.patch (13 suites / 81 cases for the whole
+- **Verified**: all 15 cases PASS on rp2040js 1.4.4 +
+  tests/emulator/rp2040js-mpu.patch (13 suites / 83 cases for the whole
   mpu image; the patch's own 9 MPU unit tests and the stock 333 vitest
-  tests also pass). On the unpatched emulator the seven
-  enforcement-dependent cases FAIL cleanly ("child completed without
-  faulting (MPU not enforced?)") without hanging, and the owned-access
-  cases PASS -- the graceful no-MPU path works.
+  tests also pass), on a MinSizeRel+LTO release build in the emulator,
+  and **on real RP2040 hardware** (see below). On the unpatched
+  emulator the eight enforcement-dependent cases FAIL cleanly
+  ("no pagefault IPC (timeout; MPU not enforced?)" / "child completed
+  without faulting") without hanging, and the owned-access and
+  security cases PASS -- the graceful no-MPU path works.
 - **Regression**: the default sequential image stays green (12 suites /
   67 cases) on both the patched and the unpatched emulator; `--standard`
   and `--libc` (26/26, grant items now delivered) also pass, as does a
@@ -490,9 +527,28 @@ pager can supply a page at a chosen address.
   global revocation scan (deviation 10); handle_ipc_free frees
   client-supplied ranges without validation; multi-item IPC is not
   atomic on failure; space_control on kernel-thread targets.
-- **Still open**: real-hardware verification via OpenOCD/GDB. The
-  emulator simplifies exception stacking/unstacking MPU checks and
-  multi-access fault atomicity, and the data-fault address decoder
-  assumes synchronous faults stack ThisInstrAddr() (architecturally
-  correct per DDI0419E B1.5.8 ReturnAddress(), but worth confirming on
-  hardware).
+- **Found during real-hardware verification, NOT fixed here**
+  (pre-existing, reproduced on the unmodified baseline): the
+  term-service output path loses UART bytes when lines are emitted
+  faster than 115200 baud drains. pl011's TERM_WRITE handler fills the
+  HW TX FIFO once, non-blocking, and replies with the count written;
+  the client (tests/framework/itest.c term_write) retries short writes
+  but gives up when an attempt writes 0 bytes (FIFO still full)
+  instead of yielding and retrying, and itest_print_line ignores the
+  return value. Invisible in the emulator (its UART drains
+  instantly); on hardware at release-build speed, back-to-back protocol
+  lines lose content. Observed on both the MPU branch and the
+  pre-MPU baseline release image.
+- **Real-hardware verification: DONE.** RP2040 Pico + Raspberry Pi
+  Debugprobe (CMSIS-DAP), OpenOCD 0.12 (`rp2040.core0/1`), GDB
+  `monitor program <image> 0x10000000 verify` + `monitor reset run`;
+  UART0 TX (GP0, 115200 8N1) captured through the probe's CDC-ACM
+  (/dev/ttyACM0). Both the Debug and the MinSizeRel+LTO release mpu
+  images boot and run the full distribution: **all 15 itest_mpu cases
+  PASS on silicon** (Debug build captured completely; release build
+  driver-confirmed 0 suite failures, with 3 protocol lines lost to the
+  UART issue above). The exact fault-IP checks (MR2 == the faulting
+  instruction) pass on hardware, confirming the synchronous-fault
+  ThisInstrAddr() assumption the emulator simplifies; the only
+  failures in the run are the 3 known expected failures (pshint,
+  presvd, pctrl).
