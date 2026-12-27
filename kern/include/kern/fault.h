@@ -23,8 +23,7 @@ struct fault_info
  * Returns false when the fault cannot be classified (undecodable
  * faulting instruction); the caller then kills the thread. */
 bool fault_classify(struct tcb_t *tcb, const unsigned *frame,
-                    const unsigned *saved_r4_r11,
-                    struct fault_info *out);
+                    const unsigned *saved_r4_r11, struct fault_info *out);
 
 /* The HardFault C handler (__isr_hardfault) is static to kern/fault.c:
  * its only reference is the `bl __isr_hardfault` inside the naked

@@ -58,8 +58,8 @@
 /* AP[2:0] encodings (ARM DDI0419E table B3-31). All regions used by
  * BradypOS grant privileged read/write so that leftover regions never
  * hinder privileged (kernel/root) execution. */
-#define MPU_AP_FULL_ACCESS 0b011  /* priv RW, user RW */
-#define MPU_AP_USER_RO 0b010      /* priv RW, user RO */
+#define MPU_AP_FULL_ACCESS 0b011 /* priv RW, user RW */
+#define MPU_AP_USER_RO 0b010     /* priv RW, user RO */
 
 /* Number of MPU regions on the RP2040 (MPU_TYPE.DREGION). */
 #define MPU_REGION_COUNT 8
@@ -79,8 +79,7 @@ void mpu_init(void);
  * the remaining regions. `count` must be <= MPU_REGION_COUNT. Each
  * mapping must be power-of-two sized and naturally aligned (validated
  * when the mapping is added to the address space). */
-void mpu_program_regions(const struct as_mapping *mappings,
-                         unsigned count);
+void mpu_program_regions(const struct as_mapping *mappings, unsigned count);
 
 /* Set CONTROL.nPRIV for the thread that is about to be resumed.
  * Must be called in handler mode before the exception return; the
