@@ -167,6 +167,16 @@ const suites = new Map<string, SuiteState>();
 const problems: string[] = [];
 const expectedFailureLog: string[] = [];
 
+/* Delayed UART0 RX feeds scheduled via the ITEST-FEED magic line
+ * (see handleLine): processed in the main loop once `executed`
+ * reaches `at`. */
+const pendingFeeds: { byte: number; at: number }[] = [];
+
+/* Delayed IRQ pends scheduled via the ITEST-PEND magic line (see
+ * handleLine): processed in the main loop once `executed` reaches
+ * `at`. */
+const pendingPends: { irq: number; at: number }[] = [];
+
 function getSuite(name: string): SuiteState {
   let st = suites.get(name);
   if (!st) {
@@ -178,7 +188,62 @@ function getSuite(name: string): SuiteState {
 
 function handleLine(line: string) {
   let m: RegExpMatchArray | null;
-  if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
+  if ((m = line.match(/^ITEST-FEED ([0-9a-fA-F]{2})(?: (\d+))?$/))) {
+    // Host-side test trigger (used by itest_irq): feed one byte into
+    // UART0 RX, simulating an external serial source typing into the
+    // console. This is the RX direction of the same UART0 wiring that
+    // forwards TX to stdout above -- guest test binaries never touch
+    // hardware themselves. If the pl011 driver has unmasked RX
+    // interrupts and the kernel has enabled IRQ 20, this raises the
+    // UART0 interrupt in the emulator.
+    //
+    // Without a delay the feed happens synchronously while the guest
+    // writes the magic line's final byte to UART0 TX (i.e. while pl011
+    // is running). With a delay (in executed instructions) the feed
+    // fires later, when the driver has returned to its blocking
+    // receive -- which exercises the kernel's softirq delivery path
+    // (IRQ fires while the handler is recv-blocked) instead of the
+    // latch-and-deliver-on-next-receive path.
+    const byte = parseInt(m[1], 16);
+    const delay = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+    if (delay > 0) {
+      pendingFeeds.push({ byte, at: executed + delay });
+    } else {
+      mcu.uart[0].feedByte(byte);
+    }
+  } else if ((m = line.match(/^ITEST-PEND (\d+)(?: (\d+))?$/))) {
+    // Host-side test trigger (used by itest_irq): pend an arbitrary
+    // external IRQ (0..31) via the emulator core, simulating a
+    // peripheral raising its interrupt line. This is the interrupt
+    // counterpart of ITEST-FEED: guest test binaries never touch
+    // hardware themselves, so the host raises the line for them.
+    //
+    // rp2040js interrupt model notes (src/cortex-m0-core.ts,
+    // src/peripherals/ppb.ts):
+    // - A pended IRQ only fires while its NVIC line is ENABLED
+    //   (pendingInterrupts & enabledInterrupts), exactly like real
+    //   hardware -- pending a masked line is inert.
+    // - On exception entry the pending bit is NOT cleared for IRQs
+    //   0..25 (level-triggered semantics: an enabled+pending line
+    //   re-enters the ISR immediately after the exception return),
+    //   while IRQs 26..31 self-clear (no peripheral exists for them).
+    //   Tests that want the masking behavior to be observable must
+    //   therefore use an IRQ <= 25 that no peripheral model drives
+    //   (IRQ 12 is reserved on the RP2040 and unused by rp2040js).
+    // - setInterrupt() also wakes a CPU waiting in WFI when the pend
+    //   is taken, like real hardware.
+    // The optional second argument delays the pend by that many
+    // executed instructions (same semantics as ITEST-FEED's delay).
+    const irq = parseInt(m[1], 10);
+    const delay = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+    if (irq < 0 || irq > 31) {
+      problems.push(`ITEST-PEND irq ${irq} out of range 0..31`);
+    } else if (delay > 0) {
+      pendingPends.push({ irq, at: executed + delay });
+    } else {
+      mcu.core.setInterrupt(irq, true);
+    }
+  } else if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
     const suite = m[1];
     const st = getSuite(suite);
     if (!expectedSuites.includes(suite))
@@ -406,6 +471,23 @@ console.log(
 );
 
 while (true) {
+  // Fire delayed UART0 RX feeds whose time has come (ITEST-FEED with a
+  // delay argument). Feeding while the CPU is waiting in WFI wakes it
+  // via the core's setInterrupt path if the line is enabled.
+  for (let i = pendingFeeds.length - 1; i >= 0; i--) {
+    if (executed >= pendingFeeds[i].at) {
+      mcu.uart[0].feedByte(pendingFeeds[i].byte);
+      pendingFeeds.splice(i, 1);
+    }
+  }
+  // Fire delayed IRQ pends whose time has come (ITEST-PEND with a
+  // delay argument).
+  for (let i = pendingPends.length - 1; i >= 0; i--) {
+    if (executed >= pendingPends[i].at) {
+      mcu.core.setInterrupt(pendingPends[i].irq, true);
+      pendingPends.splice(i, 1);
+    }
+  }
   if (allSuitesDone()) {
     const code = evaluate();
     if (code === 0) {

@@ -148,6 +148,7 @@ static void accept_nothing(void) { L4_load_br(0, 0); }
 static int term_write_all(const unsigned char *buf, size_t size)
 {
     const L4_thread_id server = term_service();
+    unsigned zero_replies = 0;
     while (size)
     {
         size_t chunk = size;
@@ -178,9 +179,19 @@ static int term_write_all(const unsigned char *buf, size_t size)
         L4_store_mr(TERM_WRITE_RET_SIZE, &written);
         if (written == 0)
         {
-            errno = EIO;
-            return -1;
+            /* 0-byte reply is transient (TX FIFO still full -- the
+             * server's TX path is non-blocking): yield and retry, bounded
+             * by TERM_WRITE_ZERO_RETRY_LIMIT, before failing with EIO
+             * instead of silently dropping output. See include/term.h. */
+            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+            {
+                errno = EIO;
+                return -1;
+            }
+            L4_yield();
+            continue;
         }
+        zero_replies = 0;
         buf += written;
         size -= written;
     }
@@ -682,9 +693,19 @@ __attribute__((noreturn)) void _exit(int status)
          * it to the spawn requester.  A non-blocking send could silently
          * fail, losing the exit code and hanging the requester. */
         L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
+        /* Root deletes our thread and reclaims our pages when it
+         * processes the EXIT_NOTIFY (usr/root/root.c) -- we must NOT
+         * delete ourselves here: root frees our stack pages as part of
+         * the reclaim, and running on freed pages would corrupt them.
+         * Park without burning CPU (blocked receive from ourselves;
+         * nobody ever sends to us) until root deletes us. */
+        while (1)
+            L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+                   L4_timeouts(L4_never, L4_never), &from);
     }
-    /* Delete our own thread; same pattern as usr/root/romfs_server.c
-     * delete_romfs_thread(). */
+    /* No pager to notify: no one else will delete us, so delete our own
+     * thread (L4_my_global_id() is valid here -- the pager start
+     * protocol no longer clobbers the UTCB global_id word). */
     L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,
                       (L4_thread_id)-1, (void *)-1);
     while (1)

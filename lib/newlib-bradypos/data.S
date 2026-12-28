@@ -4,9 +4,12 @@
  * __utcb area the kernel maps the thread's UTCB into.
  *
  * Layout contract with usr/root/exec.c (load_executable):
- *   - __sp must be 512-byte aligned; root writes the loaded &__utcb value
- *     to *(&__sp) and the loaded GOT base to *(&__sp - 1) and starts the
- *     thread with SP = &__sp - 2 words (see crt0.c).
+ *   - __sp must be 512-byte aligned; root starts the thread with
+ *     SP = &__sp - 2 words (mr[2]) and writes the loaded &__utcb value to
+ *     *(&__sp - 2) and the loaded GOT base to *(&__sp - 1) -- the two
+ *     words the entry point pops as {utcb, got} (see crt0.c). The kernel
+ *     places the exception frame at [mr[2] - 32, mr[2]), so the stack
+ *     area must extend at least 40 bytes below &__sp.
  *   - __utcb must be 512-byte aligned and 512 bytes in size: root maps a
  *     512-byte fpage at &__utcb as the thread's UTCB area
  *     (L4_fpage_log2(utcb, 9) in exec.c) and the kernel requires the UTCB

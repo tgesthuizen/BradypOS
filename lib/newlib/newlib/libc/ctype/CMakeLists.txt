@@ -1,3 +1,5 @@
+# iswspace.c: vfscanf.c references iswspace() in its (wide) skip-space
+# path whenever scanf/sscanf/fscanf is linked.
 target_sources(
   newlib_libc
   PRIVATE
@@ -11,6 +13,8 @@ target_sources(
   isprint.c
   ispunct.c
   isspace.c
+  iswspace.c
+  iswspace_l.c
   isxdigit.c
   tolower.c
   toupper.c

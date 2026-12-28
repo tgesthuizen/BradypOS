@@ -23,13 +23,11 @@
  *     telldir/fdopendir/..., on top of the VFS readdir operation with
  *     a static DIR pool): these PASS today and need no malloc.
  *   - Memory allocation (malloc/calloc/realloc/free, stdio fopen): these
- *     check the behavior required by the C standard and currently FAIL
- *     because malloc maps memory with root's ROOT_ALLOC_MEM grant-item
- *     reply, which the kernel's copy_payload does not deliver yet (known
- *     kernel conformance gap, see lib/newlib-bradypos/memory.c). The
- *     failure is clean (malloc returns NULL), so the suite reports red
- *     memory cases instead of hanging; they turn green once the kernel
- *     implements grant-item delivery. Run with:
+ *     check the behavior required by the C standard and PASS: malloc maps
+ *     memory with root's ROOT_ALLOC_MEM grant-item reply, which the
+ *     kernel's copy_payload delivers as two MR words (no MMU, so item-word
+ *     delivery is the entire implementable semantics; see
+ *     lib/newlib-bradypos/memory.c). Run with:
  *         tests/run-integration-tests.sh --libc
  */
 
@@ -42,6 +40,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Minimal L4 declarations for case_my_global_id. The standard-program
+ * build deliberately does not add the l4 include path (the newlib
+ * sysroot must come first in the include order), and only these two
+ * symbols are needed; both are provided by lib/l4 sources compiled into
+ * newlib_bradypos. */
+typedef unsigned L4_thread_id;
+extern L4_thread_id L4_my_global_id(void);
+extern unsigned char __utcb[]; /* only the address is used */
 
 /* ----- mini reporting framework (same wire protocol as itest.h) -------- */
 
@@ -454,7 +461,40 @@ static const char *case_stat_path(void)
     return NULL;
 }
 
-/* ----- memory cases (FAIL today: kernel grant-item gap, see header) ----- */
+/* ----- thread identity case (pager start protocol / UTCB hygiene) ------ */
+
+/* L4_my_global_id() reads the UTCB global_id word, which the kernel
+ * initializes via write_utcb() when the thread is created. Root's pager
+ * start protocol (usr/root/exec.c) used to write the loaded UTCB address
+ * at [&__sp] when starting a program; for standard C programs __sp ==
+ * __utcb (lib/newlib-bradypos/data.S places __utcb exactly at __sp), so
+ * that write clobbered the UTCB's first word -- global_id -- with the
+ * UTCB address itself. Every standard C program therefore saw a garbage
+ * L4_my_global_id(); its exit path then failed to delete its own thread
+ * (L4_thread_control targeted a nonexistent id), leaving a zombie thread
+ * spinning in the exit loop -- which is what wedged the sequential test
+ * distribution after this suite ran. */
+static const char *case_my_global_id(void)
+{
+    const L4_thread_id id = L4_my_global_id();
+    /* Valid global ids are L4_global_id(number, 1) = (number << 14) | 1:
+     * the version occupies the low 14 bits (bit 14 already belongs to
+     * the thread number), so the low 14 bits must be exactly 1. The
+     * clobbered value is the UTCB address: 512-aligned, so its low 14
+     * bits are a multiple of 512 and can never be 1. */
+    if ((id & 0x3fff) != 1)
+        return "global_id version field != 1 (UTCB global_id clobbered?)";
+    if ((id >> 14) < 0x40)
+        return "global_id thread number below L4_USER_THREAD_START";
+    if ((id >> 14) >= 0x1000)
+        return "global_id thread number implausibly large";
+    if (id == (L4_thread_id)(unsigned)&__utcb[0])
+        return "global_id equals the UTCB address (clobbered)";
+    return NULL;
+}
+
+/* ----- memory cases (malloc works: grant items are delivered, see header)
+ * ----- */
 
 static const char *case_free_null_noop(void)
 {
@@ -468,7 +508,7 @@ static const char *case_malloc_free(void)
 {
     char *const p = malloc(64);
     if (p == NULL)
-        return "malloc(64) returned NULL (kernel grant-item gap)";
+        return "malloc(64) returned NULL";
     memset(p, 0xAB, 64);
     for (unsigned i = 0; i < 64; ++i)
     {
@@ -486,7 +526,7 @@ static const char *case_calloc_zeroed(void)
 {
     unsigned char *const p = calloc(16, 4);
     if (p == NULL)
-        return "calloc(16,4) returned NULL (kernel grant-item gap)";
+        return "calloc(16,4) returned NULL";
     for (unsigned i = 0; i < 64; ++i)
     {
         if (p[i] != 0)
@@ -503,13 +543,13 @@ static const char *case_realloc_grows(void)
 {
     char *p = malloc(32);
     if (p == NULL)
-        return "malloc(32) returned NULL (kernel grant-item gap)";
+        return "malloc(32) returned NULL";
     memset(p, 0x5A, 32);
     char *const q = realloc(p, 200);
     if (q == NULL)
     {
         free(p);
-        return "realloc to 200 returned NULL (kernel grant-item gap)";
+        return "realloc to 200 returned NULL";
     }
     for (unsigned i = 0; i < 32; ++i)
     {
@@ -1001,7 +1041,11 @@ static const struct libc_case cases[] = {
     {"dirent_pool_exhaustion", case_dirent_pool_exhaustion},
     {"dirent_readdir_r", case_dirent_readdir_r},
     {"dirent_bad_args", case_dirent_bad_args},
-    /* Memory: fail today (kernel grant-item gap), pass once fixed. */
+    /* Thread identity: L4_my_global_id() must not be clobbered by the
+     * pager start protocol (regression test for the UTCB global_id
+     * clobber, see case_my_global_id). */
+    {"my_global_id", case_my_global_id},
+    /* Memory: malloc works (grant items delivered), see header. */
     {"free_null_noop", case_free_null_noop},
     {"malloc_free", case_malloc_free},
     {"calloc_zeroed", case_calloc_zeroed},

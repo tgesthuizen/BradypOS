@@ -65,6 +65,7 @@ static L4_thread_id wait_for_service(const char *svc)
 bool term_write(L4_thread_id term_service, const unsigned char *buf,
                 size_t size)
 {
+    unsigned zero_replies = 0;
     while (size)
     {
         L4_load_mr(
@@ -87,6 +88,25 @@ bool term_write(L4_thread_id term_service, const unsigned char *buf,
         }
         unsigned written;
         L4_store_mr(TERM_WRITE_RET_SIZE, &written);
+        if (written > size)
+        {
+            return false;
+        }
+        if (written == 0)
+        {
+            /* 0-byte reply is transient (TX FIFO still full -- the
+             * server's TX path is non-blocking). Spinning without a yield
+             * would never let the FIFO drain, so yield and retry, bounded
+             * by TERM_WRITE_ZERO_RETRY_LIMIT, instead of dropping output
+             * or livelocking. See include/term.h. */
+            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+            {
+                return false;
+            }
+            L4_yield();
+            continue;
+        }
+        zero_replies = 0;
         buf += written;
         size -= written;
     }

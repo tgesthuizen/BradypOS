@@ -28,6 +28,8 @@ CF=${CLANG_FORMAT:-clang-format}
 #   lib/tinyprintf/  cjlano/tinyprintf (Kustaa Nyholm; LGPL-2.1/BSD-new)
 #   lib/elf/elf.h    glibc elf.h (FSF; LGPL-2.1)
 #   lib/newlib/      newlib upstream sources (when present on a branch)
+#   lib/libyaml/     libyaml 0.2.5 upstream sources (Ingy döt Net /
+#                    Kirill Simonov; MIT)
 
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     # Local development: check exactly the tracked files.
@@ -44,7 +46,7 @@ echo "clang-format version: $($CF --version 2>&1)"
 
 fail=0
 count=0
-for f in $(echo "$FILES" | grep -v -e '^lib/tinyprintf/' -e '^lib/elf/elf\.h$' -e '^lib/newlib/'); do
+for f in $(echo "$FILES" | grep -v -e '^lib/tinyprintf/' -e '^lib/elf/elf\.h$' -e '^lib/newlib/' -e '^lib/libyaml/'); do
     count=$((count + 1))
     if ! $CF "$f" 2>/dev/null | cmp -s "$f" -; then
         echo "NOT FORMATTED: $f"

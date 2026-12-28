@@ -52,6 +52,44 @@
  *    machine wedge/panic (runner timeout or fault), not a clean wrong
  *    result.
  *
+ * 6. NULL deref in the ipc_send() not-ready log (kern/syscall/ipc.c,
+ *    find_ipc_partner): the global-id search returned notready
+ *    WITHOUT setting *tcb_out when the thread existed but was not in
+ *    the required state, and the notready dbg_log dereferenced
+ *    to_tcb->global_id -- NULL on exactly that path. Latent in
+ *    practice (dbg_log is runtime-gated by debug_should_log[], which
+ *    nothing sets), but wrong and faulting on platforms that trap
+ *    near-0 reads. find_ipc_partner now sets *tcb_out whenever the
+ *    requested thread exists, and the log falls back to the requested
+ *    specifier. The zero_send_timeout_poll case exercises this path
+ *    (send to an existing but busy-polling partner) and must keep
+ *    passing.
+ *
+ * 7. timepoint timeout panic (kern/syscall/ipc.c set_thread_timeout):
+ *    any userspace program could reset the machine by passing an
+ *    absolute-timeout (point=1) encoding -- the kernel panicked on
+ *    it. The kernel now fails the phase cleanly with a timeout error
+ *    in the respective phase (no dedicated error code exists: the
+ *    L4_ipc_error_t err field is 3 bits, all eight codes assigned).
+ *    Case: timepoint_timeout_error. Expected fail-before mode on the
+ *    old kernel: kernel panic -> processor reset (runner
+ *    timeout/fault), not a clean wrong result.
+ *
+ * 8. thread-mode heap-mutation atomicity (kern/syscall/ipc.c
+ *    do_ipc()/do_ipc_receive_phase(), kern/syscall/space_control.c,
+ *    kern/syscall/thread_control.c and all previously plain
+ *    cpsid/cpsie critical sections): kernel-thread (thread-mode)
+ *    scheduler-heap/kalarm mutations ran unprotected and could be
+ *    suspended mid-RMW by SysTick (every tick) or PendSV (every 10
+ *    ticks, via the reschedule kalarm event) preemption, interleaving
+ *    with the preemptor's own heap ops. All thread-mode mutation
+ *    sites are now wrapped in nestable PRIMASK save/restore critical
+ *    sections (kern/platform.h). Case: ipc_resched_stress -- an
+ *    IPC-heavy ping-pong + churn workload that samples the race window
+ *    at every tick; whether the race reproduces within a bounded run
+ *    is timing-dependent (see the case comment and the commit
+ *    report).
+ *
  * Local-id finding (research result, why no case addresses children by
  * local id): tcb->local_id is set to the UTCB location at create
  * (kern/syscall/thread_control.c: local_id = utcb_location). The
@@ -85,8 +123,10 @@
  * zero timeout and polls -- the kernel compares the raw encoding in
  * set_thread_timeout() because L4_is_time_equal() (lib/l4/schedule.c)
  * cannot distinguish the two (both adjust to value 0). Every finite
- * timeout here uses m > 0 and point == 0 (the kernel panics on
- * timepoints); the zero-timeout poll behavior itself is covered by the
+ * timeout here uses m > 0 and point == 0; timepoint (point=1)
+ * encodings are covered separately by timepoint_timeout_error (the
+ * kernel rejects them with a clean phase error instead of panicking);
+ * the zero-timeout poll behavior itself is covered by the
  * zero_*_timeout_poll cases. Encodings used (m << e is
  * always an exact multiple of 10):
  *   50 ticks:  m = 500,  e = 0   (raw 500)
@@ -1016,6 +1056,252 @@ static void case_zero_timeout_poll_success(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* timepoint_timeout_error (user-reachable kernel reset via timepoint        */
+/* timeout encodings)                                                        */
+/* ------------------------------------------------------------------------- */
+
+/* Absolute-timeout (timepoint) encoding: point=1, m=100. The kernel
+ * does not support timepoints; before the fix set_thread_timeout()
+ * panicked on any timepoint encoding -- and the encoding arrives
+ * straight from a userspace register, so ANY program could reset the
+ * machine by passing one. The fixed kernel fails the phase cleanly
+ * with a timeout error in the respective phase (the L4_ipc_error_t
+ * err field is 3 bits and all eight codes are assigned, so no
+ * dedicated code exists; see set_thread_timeout() in
+ * kern/syscall/ipc.c). Expected fail-before mode on the old kernel:
+ * kernel panic -> processor reset -> the distribution restarts or
+ * wedges (runner timeout/fault), not a clean wrong result. */
+#define TIMEPOINT_T ((L4_time_t){.m = 100, .e = 0, .point = 1})
+
+static volatile unsigned tp_go;
+static volatile unsigned tp_done;
+
+/* Busy-polling partner: never blocks, so it is verifiably not ready
+ * as an IPC partner (neither recv- nor send-blocked). Releases on
+ * tp_go, records tp_done, then parks recv-blocked on itself. */
+static void timepoint_partner_fn(void *arg)
+{
+    (void)arg;
+    L4_thread_id from;
+    const unsigned long start = itest_clock();
+    while (!tp_go && itest_clock() - start < GO_BOUND)
+        ;
+    tp_done = 1;
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
+}
+
+static void timepoint_probe_fn(void *arg)
+{
+    (void)arg;
+    itest_thread_exit(0);
+}
+
+static void case_timepoint_timeout_error(void)
+{
+    tp_go = 0;
+    tp_done = 0;
+    const L4_thread_id partner =
+        itest_thread_spawn(1, timepoint_partner_fn, NULL);
+    ITEST_CHECK_MSG(partner != L4_NILTHREAD, "timepoint partner spawn failed");
+    if (partner == L4_NILTHREAD)
+        return;
+
+    /* The partner must be verifiably running (not blocked) so both
+     * phases below take the not-ready path that consults the timeout. */
+    ITEST_CHECK_MSG(child_tstate_is(partner, L4_tstate_running),
+                    "timepoint partner not running");
+
+    L4_thread_id from;
+
+    /* Send phase with a timepoint timeout to the existing but
+     * not-ready partner: must fail immediately with a send-phase
+     * timeout error (p=0) -- not reset the machine. */
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_REQ});
+    const unsigned long t0 = itest_clock();
+    const L4_msg_tag_t stag = L4_ipc(partner, L4_NILTHREAD,
+                                     L4_timeouts(TIMEPOINT_T, L4_never), &from);
+    const unsigned long sdelta = itest_clock() - t0;
+    ITEST_CHECK_MSG(L4_ipc_failed(stag), "timepoint send did not fail cleanly");
+    ITEST_CHECK_MSG(((L4_error_code() >> 1) & 7) == L4_ipc_error_timeout &&
+                        (L4_error_code() & 1) == 0,
+                    "timepoint send reported wrong error code/phase");
+    ITEST_CHECK_MSG(sdelta <= TICKS_50, "timepoint send not immediate");
+
+    /* Receive phase with a timepoint timeout from the same not-ready
+     * partner: receive-phase timeout error (p=1). */
+    const unsigned long t1 = itest_clock();
+    const L4_msg_tag_t rtag = L4_ipc(L4_NILTHREAD, partner,
+                                     L4_timeouts(L4_never, TIMEPOINT_T), &from);
+    const unsigned long rdelta = itest_clock() - t1;
+    ITEST_CHECK_MSG(L4_ipc_failed(rtag), "timepoint recv did not fail cleanly");
+    ITEST_CHECK_MSG(((L4_error_code() >> 1) & 7) == L4_ipc_error_timeout &&
+                        (L4_error_code() & 1) == 1,
+                    "timepoint recv reported wrong error code/phase");
+    ITEST_CHECK_MSG(rdelta <= TICKS_50, "timepoint recv not immediate");
+
+    /* The machine must have survived both timepoint IPCs: the clock
+     * advances, the partner releases and deletes cleanly, and a full
+     * spawn/join/delete cycle (thread management + IPC roundtrip)
+     * still works. */
+    const unsigned long t2 = itest_clock();
+    unsigned long waited = 0;
+    while (itest_clock() == t2 && waited < POLL_BOUND)
+        waited = itest_clock() - t2;
+    ITEST_CHECK_MSG(itest_clock() > t2, "timepoint IPCs wedged the machine");
+
+    tp_go = 1;
+    waited = 0;
+    const unsigned long t3 = itest_clock();
+    while (!tp_done && waited < POLL_BOUND)
+        waited = itest_clock() - t3;
+    ITEST_CHECK_MSG(tp_done == 1, "timepoint partner never released");
+    ITEST_CHECK_MSG(itest_thread_delete(1), "timepoint partner delete failed");
+
+    const L4_thread_id probe = itest_thread_spawn(2, timepoint_probe_fn, NULL);
+    ITEST_CHECK_MSG(probe != L4_NILTHREAD, "timepoint probe spawn failed");
+    if (probe != L4_NILTHREAD)
+    {
+        ITEST_CHECK_MSG(itest_thread_join(2) == 0,
+                        "timepoint probe join failed (IPC broken after "
+                        "timepoint IPCs)");
+        ITEST_CHECK_MSG(itest_thread_delete(2),
+                        "timepoint probe delete failed");
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* ipc_resched_stress (thread-mode heap-mutation atomicity against           */
+/* SysTick/PendSV preemption)                                                */
+/* ------------------------------------------------------------------------- */
+
+/* Rounds of IPC ping-pong with finite timeouts plus periodic thread
+ * churn. Every roundtrip drives several kernel-thread (thread-mode)
+ * scheduler-heap and kalarm mutations -- block/unblock transitions in
+ * do_ipc()/ipc_send()/ipc_recv()/set_thread_timeout() -- while SysTick
+ * preempts thread mode EVERY tick and the reschedule kalarm event
+ * pends PendSV every 10 ticks. Each preemption samples the mid-RMW
+ * interleaving window that the PRIMASK save/restore wraps close (see
+ * the concurrency note in kern/include/kern/irq.h): on a kernel
+ * without the wraps, a preemption landing inside a half-finished heap
+ * op lets the preemptor's own heap ops interleave and corrupts the
+ * scheduler heap or kalarm list -- expected fail-before mode: wedge,
+ * panic or mis-scheduling (runner timeout/fault or cascading case
+ * failures), not a clean wrong result. Reproduction status (honest):
+ * NOT reproduced on the unpatched base kernel (588202a95) in the
+ * rp2040js emulator -- 4 runs, two workload designs (this ping-pong +
+ * churn at 400 and 3000 rounds; a timeout-firing variant where both
+ * sides block on 5-tick timeouts so do_ipc_timeout() mutates the heap
+ * from ISR context, at 300 and 2000 rounds). The emulator is
+ * deterministic, so each run is one sample; the mid-RMW window is
+ * small relative to the tick period and a hit only corrupts for
+ * specific interleavings. The fix is therefore verified by
+ * construction (the call-site audit and wraps, see
+ * kern/include/kern/irq.h) plus absence of regressions, not by an
+ * observed fail-before; reproducing the race likely needs real
+ * hardware or a fault-injection harness. */
+#define RESCHED_STRESS_ROUNDS 400
+#define RESCHED_STRESS_CHURN_EVERY 25
+
+#define LABEL_RSPING 0x9B1u
+#define LABEL_RSPONG 0x9B2u
+
+static void resched_echo_child_fn(void *arg)
+{
+    const L4_thread_id parent = (L4_thread_id)arg;
+    L4_thread_id from;
+    for (int i = 0; i < RESCHED_STRESS_ROUNDS; ++i)
+    {
+        const L4_msg_tag_t tag = L4_ipc(
+            L4_NILTHREAD, parent, L4_timeouts(L4_never, TIMEOUT_100T), &from);
+        if (L4_ipc_failed(tag) || tag.label != LABEL_RSPING)
+            itest_thread_exit(1);
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_RSPONG});
+        const L4_msg_tag_t stag = L4_ipc(
+            parent, L4_NILTHREAD, L4_timeouts(TIMEOUT_100T, L4_never), &from);
+        if (L4_ipc_failed(stag))
+            itest_thread_exit(2);
+    }
+    itest_thread_exit(0);
+}
+
+static void resched_churn_child_fn(void *arg)
+{
+    (void)arg;
+    itest_thread_exit(0);
+}
+
+static void case_ipc_resched_stress(void)
+{
+    const L4_thread_id echo =
+        itest_thread_spawn(1, resched_echo_child_fn, (void *)L4_my_global_id());
+    ITEST_CHECK_MSG(echo != L4_NILTHREAD,
+                    "ipc_resched_stress: echo spawn failed");
+    if (echo == L4_NILTHREAD)
+        return;
+
+    int ipc_failures = 0;
+    int churn_failures = 0;
+    for (int round = 0; round < RESCHED_STRESS_ROUNDS; ++round)
+    {
+        /* Ping-pong roundtrip with finite timeouts: each block
+         * registers a kalarm timeout event and each wake removes it,
+         * on top of the scheduler-heap insert/delete per transition.
+         */
+        L4_set_msg_tag(
+            (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = LABEL_RSPING});
+        L4_thread_id from;
+        const L4_msg_tag_t tag =
+            L4_ipc(echo, echo, L4_timeouts(TIMEOUT_100T, TIMEOUT_100T), &from);
+        if (L4_ipc_failed(tag) || tag.label != LABEL_RSPONG)
+            ++ipc_failures;
+
+        /* Thread churn: spawn, join, delete a slot-2 thread (thread-list
+         * and sibling-list mutations on top of the IPC load). */
+        if (round % RESCHED_STRESS_CHURN_EVERY == 0)
+        {
+            const L4_thread_id churn =
+                itest_thread_spawn(2, resched_churn_child_fn, NULL);
+            if (churn == L4_NILTHREAD || itest_thread_join(2) != 0 ||
+                !itest_thread_delete(2))
+                ++churn_failures;
+        }
+    }
+
+    const int echo_code = itest_thread_join(1);
+    ITEST_CHECK_MSG(echo_code == 0, "ipc_resched_stress: echo child failed");
+    ITEST_CHECK_MSG(itest_thread_delete(1),
+                    "ipc_resched_stress: echo delete failed");
+    ITEST_CHECK_MSG(ipc_failures == 0,
+                    "ipc_resched_stress: IPC failures under reschedule load");
+    ITEST_CHECK_MSG(churn_failures == 0,
+                    "ipc_resched_stress: churn failures under reschedule load");
+
+    /* Post-stress sanity: thread management, IPC and the clock must
+     * all still work (the suites running after this one are the
+     * broader check -- heap corruption would wedge or mis-schedule
+     * them). */
+    const L4_thread_id probe =
+        itest_thread_spawn(2, resched_churn_child_fn, NULL);
+    ITEST_CHECK_MSG(probe != L4_NILTHREAD,
+                    "ipc_resched_stress: post-stress spawn failed");
+    if (probe != L4_NILTHREAD)
+    {
+        ITEST_CHECK_MSG(itest_thread_join(2) == 0,
+                        "ipc_resched_stress: post-stress join failed");
+        ITEST_CHECK_MSG(itest_thread_delete(2),
+                        "ipc_resched_stress: post-stress delete failed");
+    }
+    const unsigned long t0 = itest_clock();
+    L4_yield();
+    ITEST_CHECK_MSG(itest_clock() > t0,
+                    "ipc_resched_stress: clock stuck after stress");
+}
+
+/* ------------------------------------------------------------------------- */
 /* anylocal_send_cycle (bug 5: chained send completion recursed without      */
 /* bound and overflowed the kernel stack)                                    */
 /* ------------------------------------------------------------------------- */
@@ -1172,6 +1458,12 @@ void itest_suite_main(void)
         {"zero_send_timeout_poll", case_zero_send_timeout_poll},
         {"zero_recv_timeout_poll", case_zero_recv_timeout_poll},
         {"zero_timeout_poll_success", case_zero_timeout_poll_success},
+        /* ipc_resched_stress runs before timepoint_timeout_error so
+         * that a fail-before run on an unpatched kernel (where the
+         * timepoint case panics and wedges the machine) still
+         * observes the stress case's result first. */
+        {"ipc_resched_stress", case_ipc_resched_stress},
+        {"timepoint_timeout_error", case_timepoint_timeout_error},
         {"anylocal_send_cycle", case_anylocal_send_cycle},
     };
     itest_run("itest_kipc", cases, sizeof(cases) / sizeof(cases[0]));

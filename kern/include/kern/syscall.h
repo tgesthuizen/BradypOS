@@ -10,9 +10,12 @@ extern struct tcb_t *caller;
 
 inline void unblock_caller()
 {
-    disable_interrupts();
+    /* Runs on the kernel thread (thread mode) from the syscall
+     * handlers: nestable PRIMASK save/restore, see the concurrency
+     * note in kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     set_thread_state(caller, TS_RUNNABLE);
-    enable_interrupts();
+    restore_interrupts(primask);
 }
 
 void syscall_thread_control();
