@@ -929,7 +929,8 @@ static void case_hardfault_kill(void)
  *   verified by running this suite against a kernel built without
  *   kern/stack_canary.c);
  * - they must not decrease between the two reads;
- * - they must stay below the 90% panic threshold (460 of 512 bytes) --
+ * - they must stay below the 90% panic threshold (460 of the 512-byte
+ *   exception stack region, 921 of the 1024-byte kernel thread stack) --
  *   at or above it the kernel panics, which wedges the machine, so
  *   reaching these checks at all also proves the canary does not
  *   false-positive on a normal boot/load. */
@@ -991,13 +992,17 @@ static void case_stack_canary(void)
                     "stack_canary: exception stack high-water decreased");
     ITEST_CHECK_MSG(thread_after >= thread_before,
                     "stack_canary: kernel thread stack high-water decreased");
-    /* 90% of the 512-byte stacks = 460 bytes; at or above that the kernel
-     * panics (see STACK_CANARY_PANIC_PERCENT in kern/stack_canary.c). */
+    /* Panic thresholds at 90% (STACK_CANARY_PANIC_PERCENT in
+     * kern/stack_canary.c): the exception stack region is still 512
+     * bytes (KERN_STACK_REGION_SIZE in kern/include/kern/hardware.h)
+     * -> 460; the kernel thread stack was enlarged to 1024 bytes
+     * (KERN_STACK_SIZE in kern/include/kern/systhread.h) -> 921. At or
+     * above the threshold the kernel panics. */
     ITEST_CHECK_MSG(
         exc_after < 460,
         "stack_canary: exception stack high-water at panic threshold");
     ITEST_CHECK_MSG(
-        thread_after < 460,
+        thread_after < 921,
         "stack_canary: kernel thread stack high-water at panic threshold");
 }
 

@@ -190,6 +190,8 @@ userspace, through the L4 X.2 §7.3 pagefault protocol:
 | `pager_resolve_map` | the pager protocol's second half: a child in a **fresh address space** faults, the suite (its pager) replies with a map item (u=0, t=2), and the child resumes and re-executes the faulting store successfully -- with its fault-time stacked r0 preserved and despite its nilled acceptor (§7.3 bypass) |
 | `pager_resolve_denied` | rights bounding on the resolve path: a reply mapping a range the pager holds no rights on applies nothing (effective rights = snd AND mapper rights) and the child re-faults -- pager replies cannot escalate rights |
 | `unmap_kip` | `L4_unmap` with f=1 revokes a mapping; a later access faults as unmapped (exercises revocation -> MPU reprogramming) |
+| `unmap_provenance_cascade` | spec-conformant recursive unmap (L4 X.2 §4.2): a fresh-AS child's mapping derived from the suite's AS (mapper provenance) survives an unrelated-range unmap (negative), survives a partial (r-only) revoke with its w right intact (fixpoint termination), and is revoked by a full (rw) revoke -- the child faults on its next store |
+| `unmap_broad_noop` | regression for the cross-AS unmap DoS (issue #60): broad nuke fpages (base=0, size_log2=31) that no single mapping of the caller covers must be no-ops -- a looping child in another AS keeps looping through both an f=0 and an f=1 attempt, and the caller's own AS and KIP stay intact |
 | `no_as_escalation`, `space_control_denied`, `delete_root_denied` | attack attempts against the authorization boundaries (joining root's privileged AS, unprivileged space_control -- including the self-service boundaries: foreign pager, UTCB area outside the caller's R|W memory -- and deleting root) are rejected with `L4_error_no_privilege` |
 | `survive_reuse` | after all the faults and thread deletes, freshly spawned children still run -- kernel, address space and TCB slots survive |
 
@@ -203,10 +205,12 @@ no-op (L4 X.2 §5.2).
 
 **Environment requirement:** these cases need an MPU-enforcing target.
 On a target without MPU enforcement the kernel degrades gracefully
-(everything runs privileged), no fault ever occurs and the eight
-enforcement cases FAIL with "no pagefault IPC (timeout; MPU not
-enforced?)" / "child completed without faulting" -- by design,
-cleanly, without hanging. That is why the suite lives in its own spec
+(everything runs privileged), no fault ever occurs and the
+enforcement-dependent cases FAIL with "no pagefault IPC (timeout; MPU
+not enforced?)" / "child completed without faulting" -- by design,
+cleanly, without hanging (verified against the pre-MPU baseline
+kernel: the owned-access cases pass, the enforcement cases fail with
+those messages). That is why the suite lives in its own spec
 (`tests/dist/mpu.yaml`) and is **not** part of the default sequential
 image.
 

@@ -67,6 +67,7 @@ map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
     const unsigned base = L4_address(snd_fpage);
     const unsigned size_log2 = L4_size_log2(snd_fpage);
     const unsigned snd_rights = L4_rights(snd_fpage) & 0x7u;
+    const unsigned snd_base = L4_map_item_snd_base(&item);
 
     if (size_log2 < 9 || size_log2 > 31)
         return L4_ipc_error_message_overflow; /* malformed fpage */
@@ -112,8 +113,14 @@ map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
      * keeps its mapping. Only a successfully delivered grant revokes
      * the granter's rights (L4 X.2 §5.3). as_revoke() is a no-op for
      * NULL/privileged granters, which keep their hardware access -- it
-     * cannot be revoked by region programming. */
-    if (as_map(recv_as, base, size_log2, effective) != 0)
+     * cannot be revoked by region programming. The new entry records
+     * its provenance (mapper AS + send base) for spec-conformant
+     * recursive unmap (L4 X.2 §4.2). The mapper is always the real
+     * sender AS (from->as), never the phase-1 scratch copy, so the
+     * dry run and delivery make identical mapping-list decisions;
+     * recv_as is the scratch copy during phase-1 validation and the
+     * receiver's real AS during phase-2 delivery. */
+    if (as_map(recv_as, base, size_log2, effective, from->as, snd_base) != 0)
         /* Malformed fpage or MPU region budget exhausted: fail the IPC
          * cleanly instead of letting the receiver run unprotected. */
         return L4_ipc_error_message_overflow;
@@ -125,10 +132,11 @@ map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
 /* Scratch address spaces for the copy_payload phase-1 validation dry
  * run (issue #51: a multi-item IPC must be atomic on hard errors).
  *
- * Static instead of on the stack because the kernel thread's stack is
- * only 512 bytes (KERN_STACK_SIZE in kern/systhread.c) and the deepest
- * syscall path already consumes most of it; two struct as_t copies
- * (~240 bytes) do not fit there. This is safe because copy_payload
+ * Static instead of on the stack so the kernel thread's stack (1024
+ * bytes, KERN_STACK_SIZE in kern/include/kern/systhread.h) keeps its
+ * headroom for the syscall path itself; two struct as_t copies
+ * (~240 bytes) would otherwise come out of that budget on every IPC.
+ * This is safe because copy_payload
  * never executes concurrently with itself: it is reached only from
  * softirq handlers (softirq_svc -> syscall_ipc -> ipc_send/ipc_recv and
  * softirq_pagefault), which softirq_execute() invokes strictly
