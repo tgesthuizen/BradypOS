@@ -173,9 +173,12 @@ sections B3.5 (PMSAv6), B2.3.3 (CheckPermission), B1.5 (exception model).
 BradypOS has a single physical address space (no MMU); L4 "address
 spaces" are logical protection domains. Each `struct as_t` now carries a
 **mapping list**: up to `AS_MAX_MAPPINGS = 8` entries
-`{ base, size_log2, rights }` — one entry per MPU region, since L4
-fpages are power-of-two sized and (when constructed correctly)
-size-aligned, i.e. **one fpage mapping = one MPU region**.
+`{ base, size_log2, rights, mapper_as, snd_base }` — one entry per MPU
+region, since L4 fpages are power-of-two sized and (when constructed
+correctly) size-aligned, i.e. **one fpage mapping = one MPU region**.
+`mapper_as`/`snd_base` record **mapping provenance** (which AS mapped
+this entry in, and from which source address) for spec-conformant
+recursive unmap (see 3.5).
 
 - Mapping lists are maintained **only for unprivileged address spaces**.
   Privileged ASes (the root task's AS; kernel threads have no AS) have
@@ -184,6 +187,16 @@ size-aligned, i.e. **one fpage mapping = one MPU region**.
   is not running (all changes happen on the kernel thread during
   syscall/IPC processing), so regions programmed at context switch are
   always consistent.
+
+**Memory budget (static pools only — the kernel has no dynamic
+allocator):** `struct as_mapping` grew from 12 to 20 bytes with
+provenance, `sizeof(as_t)` from 116 to 180 bytes, and the static
+`as_pool[16]` from 1856 to 2880 bytes (+1024 B). The kernel's release
+bss grew from 5144 to 6168 bytes (+20%; 2.3% of the RP2040's 264 KiB
+SRAM). Kernel bss shrinks root's program heap 1:1 (root's heap starts
+at the highest loaded bss), so the provenance investment costs programs
+~1 KiB of heap — the price of spec-conformant recursive unmap without
+a global scan (issue #60).
 
 ### 3.2 Privilege separation
 
@@ -294,12 +307,29 @@ effects dictated by L4 X.2 §5.2/§5.3 when delivering map/grant items:
 
 `syscall_unmap()` implements L4 X.2 §4.2 for the mapping lists:
 per-fpage right revocation (rwx bits), `f=1` also revokes in the
-caller's AS, `f=0` revokes in all other ASes; entries whose rights drop
-to zero are removed. Status bits R/W/X are returned as 0 (ARMv6-M has no
-accessed/dirty bits) — documented deviation. Entries partially
-overlapping an unmap fpage have the revoked bits cleared on the whole
-entry (documented approximation; exact-fpage unmaps — the case root
-uses — are exact).
+caller's AS, `f=0` leaves the caller's AS unchanged and revokes
+**recursively in the address spaces holding mappings derived from the
+caller's** — follows the `mapper_as` provenance chain transitively
+(`as_unmap_recursive` in `kern/memory.c`, a fixpoint over a bitmask of
+AS pool indices, bounded by the total entry count) instead of scanning
+all address spaces blindly. Entries whose rights drop to zero are
+removed. Two gates keep the operation bounded and safe:
+
+- **Possession gate**: an fpage no single mapping of the caller's AS
+  covers (with at least one of the revoked rights) is a no-op.
+  Privileged callers hold everything. This closes the cross-AS denial
+  of service of issue #60 (a broad fpage like base=0/size_log2=31
+  cannot revoke anything anywhere) and matches the spec's "no
+  pagefaults will happen" (unmap never affects what the caller does
+  not possess).
+- **Provenance gate**: only entries whose `mapper_as` chain reaches the
+  caller (directly or transitively) are cascade-revoked; unrelated
+  address spaces are never touched.
+
+Status bits R/W/X are returned as 0 (ARMv6-M has no accessed/dirty
+bits) — documented deviation. Entries partially overlapping an unmap
+fpage have the revoked bits cleared on the whole entry (documented
+approximation; exact-fpage unmaps — the case root uses — are exact).
 
 ### 3.6 Fault handling (pagefault protocol, L4 X.2 §7.3)
 
@@ -422,9 +452,16 @@ pager can supply a page at a chosen address.
    DDI0419E for testing. Simplifications there: no memory-attribute
    modeling, no MPU checks on exception stacking/unstacking/vector
    fetches.
-10. **No access-right tracking for the R/W/X status bits** and no
-    recursive-mapping provenance tracking for `f=0` unmaps (all other
-    ASes are scanned instead).
+10. **Unmap provenance approximations** (all safe-direction —
+    under-revocation or range-limited, never a blind global scan):
+    orphaned entries (NULL mapper, e.g. after their mapper AS was
+    freed) are never cascade-revoked; the provenance of a mapping
+    covered by an existing superset entry is not recorded (covered
+    no-op in `as_map`); the cascade is range-limited to the unmap
+    fpage (plus whole-entry spillover from the partial-overlap
+    approximation); and the possession gate requires a SINGLE mapping
+    covering the whole fpage, so an fpage covered only by the union of
+    several adjacent mappings counts as not possessed (no-op).
 11. Pages of exited programs are not reclaimed by root yet (pre-existing
     limitation, amplified by power-of-two rounding; the test
     distributions fit the heap with margin).
@@ -444,7 +481,7 @@ pager can supply a page at a chosen address.
 
 ## 5. Test strategy and verification status
 
-- Suite `tests/itest_mpu.c` (13 cases, image spec `tests/dist/mpu.yaml`,
+- Suite `tests/itest_mpu.c` (17 cases, image spec `tests/dist/mpu.yaml`,
   runner mode `tests/run-integration-tests.sh --mpu`). Framework child
   threads share the binary's AS and the parent is the children's pager,
   so pagefault IPCs are received directly by the test; all waits use a
@@ -464,6 +501,25 @@ pager can supply a page at a chosen address.
     KIP mapping; a later child read faults as unmapped. Runs late
     because the KIP stays revoked; write probes use non-destructive
     values so no-MPU targets stay uncorrupted.
+  - `unmap_provenance_cascade`: spec-conformant recursive unmap
+    (L4 X.2 §4.2). A child in a fresh AS faults on its first store;
+    the suite resolves it with a map item, so the child's mapping
+    records the suite's AS as its mapper (provenance). The child loops
+    incrementing a result page; the suite then (1) unmaps (f=0) an
+    unrelated range it holds but the child never received -- negative
+    test, the child must keep looping and no fault may arrive,
+    (2) partially revokes the target range (r only) -- the child's
+    derived entry keeps w, stores keep succeeding (exercises the
+    partial-clear path and proves the cascade fixpoint terminates),
+    (3) fully revokes (rw) -- the cascade must revoke the child's
+    derived mapping and the child faults on its next store.
+  - `unmap_broad_noop`: regression for issue #60 (cross-AS DoS). Broad
+    nuke fpages (base=0, size_log2=31, rwx; f=0 and f=1) that no
+    single mapping of the caller covers must be no-ops: a looping
+    child in another AS keeps looping, and the caller's own AS and
+    KIP stay intact. Fail-before verified: with the possession gate
+    removed, the case FAILs with "child stopped (cross-AS
+    revocation!)".
   - `pager_resolve_map`, `pager_resolve_denied`: the pager protocol's
     second half (added after review found the resolve path untested
     and unreachable from unprivileged tasks). A child in a FRESH
@@ -488,19 +544,24 @@ pager can supply a page at a chosen address.
     L4_error_no_privilege.
   - `survive_reuse`: after all faults/deletes/attack attempts, fresh
     children still run (kernel, AS and TCB slots survive).
-- **Verified**: all 15 cases PASS on rp2040js 1.4.4 +
-  tests/emulator/rp2040js-mpu.patch (13 suites / 83 cases for the whole
+- **Verified**: all 17 cases PASS on rp2040js 1.4.4 +
+  tests/emulator/rp2040js-mpu.patch (13 suites / 85 cases for the whole
   mpu image; the patch's own 9 MPU unit tests and the stock 333 vitest
   tests also pass), on a MinSizeRel+LTO release build in the emulator,
-  and **on real RP2040 hardware** (see below). On the unpatched
-  emulator the eight enforcement-dependent cases FAIL cleanly
-  ("no pagefault IPC (timeout; MPU not enforced?)" / "child completed
-  without faulting") without hanging, and the owned-access and
-  security cases PASS -- the graceful no-MPU path works.
+  and **on real RP2040 hardware** (see below; the hardware run predates
+  the provenance change — re-verification on silicon is pending,
+  hardware currently detached). On the unpatched emulator (pre-MPU
+  baseline kernel + current mpu image) the owned-access cases PASS and
+  the enforcement-dependent cases FAIL cleanly with "MPU not
+  enforced?" messages — the graceful no-MPU path works and the suite
+  has teeth. Fail-before verified for the new cases: with the
+  possession gate removed, `unmap_broad_noop` FAILs with "child stopped
+  (cross-AS revocation!)".
 - **Regression**: the default sequential image stays green (12 suites /
   67 cases) on both the patched and the unpatched emulator; `--standard`
-  and `--libc` (26/26, grant items now delivered) also pass, as does a
-  MinSizeRel+LTO release build run in the emulator.
+  (6/6) and `--libc` (26/26, grant items now delivered) also pass, as
+  does a MinSizeRel+LTO release build run in the emulator (17/17
+  itest_mpu cases, 85 cases total).
 - **Independent review fixes** (fresh-eyes review of the full diff):
   - copy_payload MR-file bound (u+t must fit MR1..MR15; odd t rejected)
     -- fixes an out-of-bounds write into the receiver's BR0 that
@@ -520,13 +581,18 @@ pager can supply a page at a chosen address.
   - romfs VFS_MAP replies now send naturally aligned power-of-two
     fpages (previously misaligned/under-sized via floorlog2).
 - **Pre-existing issues found during review, NOT fixed here** (out of
-  scope; filed for follow-up): no authorization on thread_control
-  beyond the privileged-AS guards (L4-style cooperative model --
-  e.g. cross-AS pager_start messages, L5); AS sibling-list maintenance
-  on delete/AS-move (stale first_thread, missing relink); unmap's
-  global revocation scan (deviation 10); handle_ipc_free frees
-  client-supplied ranges without validation; multi-item IPC is not
-  atomic on failure; space_control on kernel-thread targets.
+  scope; filed as Gitea issues #48-#59 for follow-up): no authorization
+  on thread_control beyond the privileged-AS guards (L4-style
+  cooperative model -- e.g. cross-AS pager_start messages, #52); AS
+  sibling-list maintenance on delete/AS-move (stale first_thread,
+  missing relink, #48); handle_ipc_free frees client-supplied ranges
+  without validation (#50); multi-item IPC is not atomic on failure
+  (#51); space_control on kernel-thread targets (#53, fixed in PR #61);
+  unmap status bits always 0 (#56, hardware limit); partial-overlap
+  revocation whole-entry (#57); 8-mappings-per-AS cap (#58); no
+  kernel-stack high-water monitoring (#59, fixed in PR #62). The
+  unmap global revocation scan (#49) and the cross-AS unmap DoS (#60)
+  are fixed by the provenance change described in 3.5.
 - **Found during real-hardware verification, NOT fixed here**
   (pre-existing, reproduced on the unmodified baseline): the
   term-service output path loses UART bytes when lines are emitted
@@ -539,7 +605,10 @@ pager can supply a page at a chosen address.
   instantly); on hardware at release-build speed, back-to-back protocol
   lines lose content. Observed on both the MPU branch and the
   pre-MPU baseline release image.
-- **Real-hardware verification: DONE.** RP2040 Pico + Raspberry Pi
+- **Real-hardware verification: DONE** (for the pre-provenance state,
+  15 cases; the provenance change adding cases 16-17 is emulator-
+  verified only so far — hardware detached, re-run pending).
+  RP2040 Pico + Raspberry Pi
   Debugprobe (CMSIS-DAP), OpenOCD 0.12 (`rp2040.core0/1`), GDB
   `monitor program <image> 0x10000000 verify` + `monitor reset run`;
   UART0 TX (GP0, 115200 8N1) captured through the probe's CDC-ACM

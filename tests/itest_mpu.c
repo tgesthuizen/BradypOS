@@ -349,6 +349,38 @@ __attribute__((naked, aligned(512))) static void resolve_child_entry(void)
 
 extern char mpu_resolve_store_ip[];
 
+/* Looping variant of the resolve child: stores `value` to `target`
+ * forever, incrementing result[0] after each successful store. The
+ * first store faults until the pager resolves it; after an unmap
+ * revokes the derived mapping, the store faults again. Used by the
+ * unmap provenance tests. Same stack layout as resolve_child_entry:
+ * [SP]=value, [SP+4]=target, [SP+8]=result page. */
+asm(".global mpu_loop_store_ip\n\t");
+
+__attribute__((naked, aligned(512))) static void resolve_loop_entry(void)
+{
+    asm volatile(
+        "pop {r0, r1}\n\t" /* r0 = value, r1 = target address */
+        "pop {r2}\n\t"     /* r2 = result page address */
+        "mpu_loop_store_ip:\n"
+        "1:\n\t"
+        "str r0, [r1]\n\t" /* faulting store (at the exported label) */
+        "ldr r3, [r2]\n\t"
+        /* Divided syntax (cortex-m0plus default): no "adds"
+         * mnemonic; "add rD, #imm" is the flag-setting
+         * Thumb-16 add-immediate. */
+        "add r3, #1\n\t"
+        "str r3, [r2]\n\t" /* result[0]++ after each successful store */
+        "b 1b\n\t");
+}
+
+extern char mpu_loop_store_ip[];
+
+/* A page this AS holds (rw segment block) that is never mapped into
+ * the resolve children — used by the unmap provenance tests as a
+ * held-but-not-shared range. */
+static unsigned char resolve_unrelated_page[512] __attribute__((aligned(512)));
+
 /* Thread number for resolve children: own number + 3 framework strides,
  * outside the framework's slots (1..2) so it can never collide with a
  * framework child. */
@@ -369,11 +401,12 @@ static void delete_resolve_child(L4_thread_id child)
 }
 
 /* Create a child in a FRESH address space with this suite as pager and
- * scheduler, map its stack and code pages into that AS, nil its
- * acceptor, and start it via the pager start protocol. On failure
- * returns L4_NILTHREAD, sets *stage to a static diagnostic string and
- * *err to the L4 error code (when a syscall failed). */
-static L4_thread_id spawn_resolve_child(const struct resolve_child_params *p,
+ * scheduler, map its stack, code and result pages into that AS, nil
+ * its acceptor, and start it at `entry` via the pager start protocol.
+ * On failure returns L4_NILTHREAD, sets *stage to a static diagnostic
+ * string and *err to the L4 error code (when a syscall failed). */
+static L4_thread_id spawn_resolve_child(unsigned entry,
+                                        const struct resolve_child_params *p,
                                         const char **stage, unsigned *err)
 {
     const L4_thread_id my_id = L4_my_global_id();
@@ -416,7 +449,7 @@ static L4_thread_id spawn_resolve_child(const struct resolve_child_params *p,
      * and applies the map items (usr/root/exec.c send_map_item does the
      * same). The kernel-initialized acceptor (complete address space)
      * still accepts them. */
-    const unsigned code_base = (unsigned)&resolve_child_entry & ~0x1FFu;
+    const unsigned code_base = entry & ~0x1FFu;
     const struct L4_map_item items[3] = {
         L4_map_item(
             L4_fpage_add_rights(L4_fpage_log2((unsigned)resolve_stack_page, 9),
@@ -463,7 +496,7 @@ static L4_thread_id spawn_resolve_child(const struct resolve_child_params *p,
     sp[1] = p->target;
     sp[2] = (unsigned)resolve_result_page;
     L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
-    L4_load_mr(1, (unsigned)&resolve_child_entry);
+    L4_load_mr(1, entry);
     L4_load_mr(2, (unsigned)sp);
     if (L4_ipc_failed(L4_ipc(child_id, L4_NILTHREAD,
                              L4_timeouts(L4_zero_time, L4_zero_time), &from)))
@@ -680,7 +713,8 @@ static void case_pager_resolve_map(void)
     };
     const char *stage = NULL;
     unsigned err = 0;
-    const L4_thread_id child = spawn_resolve_child(&p, &stage, &err);
+    const L4_thread_id child =
+        spawn_resolve_child((unsigned)&resolve_child_entry, &p, &stage, &err);
     if (child == L4_NILTHREAD)
     {
         itest_print_line(stage);
@@ -737,7 +771,8 @@ static void case_pager_resolve_denied(void)
     };
     const char *stage = NULL;
     unsigned err = 0;
-    const L4_thread_id child = spawn_resolve_child(&p, &stage, &err);
+    const L4_thread_id child =
+        spawn_resolve_child((unsigned)&resolve_child_entry, &p, &stage, &err);
     if (child == L4_NILTHREAD)
     {
         itest_print_line(stage);
@@ -770,6 +805,182 @@ static void case_pager_resolve_denied(void)
     delete_resolve_child(child);
 }
 
+/* Poll the looping child's result counter until it advances (the child
+ * is looping successfully) or the bounded poll budget runs out.
+ * `*last` carries the previously observed value. Returns true when the
+ * counter advanced. */
+static bool wait_child_looping(unsigned *last)
+{
+    for (unsigned i = 0; i < 20000; ++i)
+    {
+        const unsigned v = resolve_result_page[0];
+        if (v != *last)
+        {
+            *last = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Spec-conformant recursive unmap (L4 X.2 §4.2) with mapping
+ * provenance: revoking a range this AS holds with f=0 must revoke the
+ * fresh-AS child's DERIVED mapping of that range (provenance cascade)
+ * — the child faults on its next store — while revoking a held range
+ * the child never received must leave the child running. */
+static void case_unmap_provenance_cascade(void)
+{
+    resolve_result_page[0] = 0;
+    resolve_target_page[0] = 0;
+
+    const struct resolve_child_params p = {
+        .value = 0x5EED1234u,
+        .target = (unsigned)resolve_target_page,
+    };
+    const char *stage = NULL;
+    unsigned err = 0;
+    const L4_thread_id child =
+        spawn_resolve_child((unsigned)&resolve_loop_entry, &p, &stage, &err);
+    if (child == L4_NILTHREAD)
+    {
+        itest_print_line(stage);
+        itest_print_hex_line("unmap_provenance: error ", err);
+        ITEST_CHECK_MSG(false, "unmap_provenance: child setup failed");
+        return;
+    }
+
+    /* 1. The child faults on its first store (target unmapped in its
+     * AS); resolve it with a map item. The child's resulting mapping
+     * records this AS as its mapper (provenance). */
+    if (!recv_expect_pagefault(child, p.target, (unsigned)mpu_loop_store_ip,
+                               L4_writable))
+    {
+        delete_resolve_child(child);
+        return;
+    }
+    ITEST_CHECK_MSG(
+        send_resolve_reply(child, p.target, L4_readable | L4_writable),
+        "unmap_provenance: reply send failed");
+
+    /* 2. The child now loops, incrementing result[0]. */
+    unsigned last = 0;
+    ITEST_CHECK_MSG(wait_child_looping(&last),
+                    "unmap_provenance: child did not start looping");
+
+    /* 3. Negative: unmap (f=0) a range this AS holds but the child
+     * never received — the possession gate passes, but no derived
+     * mapping overlaps it, so the child must keep looping and no
+     * pagefault may arrive. */
+    const L4_fpage_t unrelated =
+        L4_fpage_add_rights(L4_fpage_log2((unsigned)resolve_unrelated_page, 9),
+                            L4_readable | L4_writable);
+    L4_load_mr(0, unrelated.raw);
+    L4_unmap(0u /* k=0, f=0 */);
+    ITEST_CHECK_MSG(wait_child_looping(&last),
+                    "unmap_provenance: child stopped after unrelated unmap");
+    L4_thread_id from;
+    ITEST_CHECK_MSG(L4_ipc_failed(recv_child(child, &from)),
+                    "unmap_provenance: unexpected fault after unrelated unmap");
+
+    /* 4. Partial revocation: unmap (f=0) the target range revoking
+     * only r. The child's derived entry keeps w, so its stores keep
+     * succeeding — this exercises the partial-clear path (entry
+     * survives with reduced rights) and proves the cascade fixpoint
+     * terminates instead of re-revoking the same entry forever. */
+    const L4_fpage_t target_r =
+        L4_fpage_add_rights(L4_fpage_log2(p.target, 9), L4_readable);
+    L4_load_mr(0, target_r.raw);
+    L4_unmap(0u /* k=0, f=0 */);
+    ITEST_CHECK_MSG(wait_child_looping(&last),
+                    "unmap_provenance: child stopped after partial revoke");
+    ITEST_CHECK_MSG(L4_ipc_failed(recv_child(child, &from)),
+                    "unmap_provenance: unexpected fault after partial revoke");
+
+    /* 5. Positive: unmap (f=0) the target range revoking rw. The
+     * child's mapping was derived from this AS (mapper provenance),
+     * so the cascade must revoke it and the child must fault on its
+     * next store. */
+    const L4_fpage_t target_fpage = L4_fpage_add_rights(
+        L4_fpage_log2(p.target, 9), L4_readable | L4_writable);
+    L4_load_mr(0, target_fpage.raw);
+    L4_unmap(0u /* k=0, f=0 */);
+    ITEST_CHECK_MSG(recv_expect_pagefault(child, p.target,
+                                          (unsigned)mpu_loop_store_ip,
+                                          L4_writable),
+                    "unmap_provenance: cascade did not revoke the mappee");
+
+    delete_resolve_child(child);
+}
+
+/* Regression for issue #60 (cross-AS denial of service via unmap): a
+ * broad unmap fpage that no single mapping of the caller covers must
+ * be a no-op (possession gate) — it must revoke nothing in this AS and
+ * nothing in any other AS. Verified with a looping fresh-AS child
+ * whose derived mappings must survive both an f=0 and an f=1 broad
+ * nuke attempt, plus own-AS owned access and KIP readback. */
+static void case_unmap_broad_noop(void)
+{
+    resolve_result_page[0] = 0;
+    resolve_target_page[0] = 0;
+
+    const struct resolve_child_params p = {
+        .value = 0x0BADF00Du,
+        .target = (unsigned)resolve_target_page,
+    };
+    const char *stage = NULL;
+    unsigned err = 0;
+    const L4_thread_id child =
+        spawn_resolve_child((unsigned)&resolve_loop_entry, &p, &stage, &err);
+    if (child == L4_NILTHREAD)
+    {
+        itest_print_line(stage);
+        itest_print_hex_line("unmap_broad_noop: error ", err);
+        ITEST_CHECK_MSG(false, "unmap_broad_noop: child setup failed");
+        return;
+    }
+
+    if (!recv_expect_pagefault(child, p.target, (unsigned)mpu_loop_store_ip,
+                               L4_writable))
+    {
+        delete_resolve_child(child);
+        return;
+    }
+    ITEST_CHECK_MSG(
+        send_resolve_reply(child, p.target, L4_readable | L4_writable),
+        "unmap_broad_noop: reply send failed");
+    unsigned last = 0;
+    ITEST_CHECK_MSG(wait_child_looping(&last),
+                    "unmap_broad_noop: child did not start looping");
+
+    /* Broad nuke attempts: fpage(base=0, size_log2=31, rwx) covers
+     * flash, SRAM and peripherals, but no single mapping of this AS
+     * covers 2 GiB — the possession gate must make both f=0 and f=1
+     * no-ops. */
+    const L4_fpage_t nuke =
+        L4_fpage_add_rights(L4_fpage_log2(0u, 31), L4_fully_accessible);
+    L4_load_mr(0, nuke.raw);
+    L4_unmap(0u /* k=0, f=0 */);
+    L4_load_mr(0, nuke.raw);
+    L4_unmap(1u << 6 /* f=1 */ | 0u /* k=0 */);
+
+    /* The child's derived mappings must have survived: it keeps
+     * looping and no pagefault arrives. */
+    ITEST_CHECK_MSG(wait_child_looping(&last),
+                    "unmap_broad_noop: child stopped (cross-AS revocation!)");
+    L4_thread_id from;
+    ITEST_CHECK_MSG(L4_ipc_failed(recv_child(child, &from)),
+                    "unmap_broad_noop: unexpected fault after broad unmap");
+
+    /* Own AS intact: owned access and KIP readback still work. */
+    rw_scratch = 0x1234u;
+    ITEST_CHECK_MSG(rw_scratch == 0x1234u,
+                    "unmap_broad_noop: own rw mapping revoked");
+    ITEST_CHECK_MSG(*(volatile unsigned *)kip_addr == KIP_MAGIC,
+                    "unmap_broad_noop: KIP revoked by broad unmap");
+
+    delete_resolve_child(child);
+}
+
 static void case_unmap_kip(void)
 {
     /* Revoke the KIP mapping from our own address space, then verify a
@@ -780,6 +991,12 @@ static void case_unmap_kip(void)
      * recursively in other address spaces), so the spec's own
      * Unmap(fpage) convenience function -- which passes control=0, like
      * L4_unmap_fpage -- would not revoke anything here.
+     *
+     * The possession gate passes: this AS holds the KIP fpage read-only
+     * via a single covering mapping, and the revoke bits (rwx) overlap
+     * the held rights (r). f=1 revokes the entry directly; the
+     * provenance cascade does not touch other ASes' KIP mappings (their
+     * mapper is root's AS, not this one).
      *
      * The KIP fpage is exactly one 1 KiB mapping (the_kip is 1024-byte
      * aligned, see kern/kip.s), so the revocation is exact and cannot
@@ -839,6 +1056,10 @@ void itest_suite_main(void)
          * unmap_kip, which revokes this AS's KIP mapping. */
         {"pager_resolve_map", case_pager_resolve_map},
         {"pager_resolve_denied", case_pager_resolve_denied},
+        /* Unmap provenance (L4 X.2 §4.2 recursive unmap) and the
+         * issue-#60 broad-nuke regression. Run before unmap_kip. */
+        {"unmap_provenance_cascade", case_unmap_provenance_cascade},
+        {"unmap_broad_noop", case_unmap_broad_noop},
         /* unmap_kip revokes the KIP mapping for the whole address space;
          * keep it after every case that still needs the KIP. */
         {"unmap_kip", case_unmap_kip},

@@ -14,13 +14,21 @@
  *   10a c_bit_correct            SPEC-MANDATED  (p.51 C bits, control)
  *   10b c_bit_all_clear         SPEC-MANDATED  (p.51 C bits)
  *   10c c_bit_last_set          SPEC-MANDATED  (p.51 C bits)
+ *   12a atomic_malformed_item   SPEC-MANDATED  (§5.2/§5.3 side effects
+ *                                               only on delivery; issue #51)
+ *   12b atomic_budget_item      SPEC-MANDATED  (same, budget variant)
  *
- * One child thread receives all 9 messages (see payload_common.h for the
- * blocking request-response protocol). All 9 cases PASS on the current
- * kernel: the MR-file boundary (8a) and odd-t (9) messages are rejected
- * with E=1 + message overflow since the copy_payload bounds fix
- * (kern/syscall/ipc.c), and the C-bit regeneration cases comply. None of
- * these cases hangs the current kernel.
+ * One child thread receives all 9 messages of cases 1..10c (see
+ * payload_common.h for the blocking request-response protocol); cases
+ * 12a/12b build their own child in a fresh address space (same
+ * construction as itest_mpu's pager_resolve_* cases) because a same-AS
+ * map is a spec no-op and cannot exercise address-space side effects.
+ * All 11 cases PASS on the current kernel: the MR-file boundary (8a)
+ * and odd-t (9) messages are rejected with E=1 + message overflow since
+ * the copy_payload bounds fix (kern/syscall/ipc.c), the C-bit
+ * regeneration cases comply, and multi-item sends are atomic on hard
+ * errors since the copy_payload two-phase delivery fix (issue #51).
+ * None of these cases hangs the current kernel.
  *
  * NOTE on the suite name: binary names must be at most 15 characters —
  * the romfs driver (lib/romfs/romfs.c) reads only the first 16 bytes of
@@ -29,6 +37,7 @@
  */
 
 #include "payload_common.h"
+#include <l4/kip.h>
 
 #define LABEL_MAP 0x201u
 #define LABEL_STR 0x202u
@@ -36,6 +45,9 @@
 #define LABEL_BOUNDS 0x204u
 #define LABEL_ODDT 0x205u
 #define LABEL_CBIT 0x206u
+#define LABEL_ATOMIC_SETUP 0x20Cu
+#define LABEL_ATOMIC_PROBE 0x20Du
+#define LABEL_ATOMIC_VERIFY 0x20Eu
 
 #define PAYCTL_SENDS 9
 
@@ -376,8 +388,409 @@ static void case_c_bit_last_set(void)
                     "c-bit: thread-control delete failed");
 }
 
+/* ------------------------------------------------------------------ */
+/* Cases 12a/12b: multi-item IPC is atomic on hard errors (issue #51)  */
+/* ------------------------------------------------------------------ */
+
+/* A message whose first typed item is a valid map item and whose second
+ * item hits a hard error (malformed fpage, or MPU region budget
+ * exhausted) must fail WITHOUT side effects: the valid first item must
+ * not be applied to the receiver's address space (L4 X.2 §5.2/§5.3 side
+ * effects happen on delivery; a failed send delivers nothing).
+ *
+ * These cases need a receiver in a DIFFERENT address space than the
+ * sender (a same-AS map is a spec no-op, §5.2), so -- like itest_mpu's
+ * pager_resolve_* cases -- they build a child in a fresh AS via
+ * thread_control create-unassigned + space_control (the kernel's
+ * self-service case for unprivileged pagers) + map items through the
+ * pager-message path. The fresh AS then holds exactly 5 mappings (KIP +
+ * UTCB area from space_control, stack + code + result from the setup
+ * message), leaving 3 of the 8 MPU region slots free.
+ *
+ * Verification has two layers:
+ * - Region-budget probe (MPU-independent, authoritative): after the
+ *   failed send, 3 further valid map items must be ACCEPTED (5 + 3 = 8
+ *   fits the budget exactly). On a non-atomic kernel the failed send's
+ *   valid items consumed region slots, so the probe overflows the
+ *   budget and fails with E=1. This works with or without MPU
+ *   enforcement because the kernel tracks mapping lists (and enforces
+ *   the region budget) for every unprivileged address space.
+ * - Access/fault behavior (MPU-enforcing targets only): the child is
+ *   started and its first store targets the page the failed send's
+ *   first item would have mapped. On an unchanged AS the store faults
+ *   and the kernel sends a pagefault IPC to this suite (the pager) with
+ *   MR1 = the target address and MR2 = the store's IP. Without MPU
+ *   enforcement no fault occurs; the child then completes the store and
+ *   sets a result marker, and the budget probe remains authoritative.
+ *
+ * Each page is 512-byte aligned so it forms exactly one naturally
+ * aligned fpage/MPU region and lies inside this binary's segments, so
+ * the suite holds rights on it and can map it into the child's AS. */
+static unsigned char atom_utcb_page[512] __attribute__((aligned(512)));
+static unsigned char atom_stack_page[512] __attribute__((aligned(512)));
+static volatile unsigned atom_result_page[128] __attribute__((aligned(512)));
+static unsigned char atom_target_page[512] __attribute__((aligned(512)));
+static unsigned char atom_v1_page[512] __attribute__((aligned(512)));
+static unsigned char atom_v2_page[512] __attribute__((aligned(512)));
+static unsigned char atom_v3_page[512] __attribute__((aligned(512)));
+/* Verification pages for case 12b: must be DISTINCT from the probe
+ * pages -- re-mapping an identical fpage merges into the existing
+ * entry (rights OR) instead of consuming a region slot, which would
+ * mask a non-atomic kernel. */
+static unsigned char atom_w1_page[512] __attribute__((aligned(512)));
+static unsigned char atom_w2_page[512] __attribute__((aligned(512)));
+static unsigned char atom_w3_page[512] __attribute__((aligned(512)));
+
+/* KIP address, resolved once at suite start via SYS_KERNEL_INTERFACE
+ * (space_control pins the KIP area to the kernel's own KIP fpage). */
+static unsigned atom_kip_addr;
+
+/* Finite relative IPC timeout of 200 systick ticks (same encoding as
+ * itest_mpu/itest_kthread) so a missing pagefault fails the case
+ * instead of hanging the suite. */
+#define ATOMIC_IPC_TIMEOUT ((L4_time_t){.m = 1000, .e = 1, .point = 0})
+
+/* Thread number for the fresh-AS child: own number + 3 framework
+ * strides, outside the framework's slots (1..2). */
+#define ATOMIC_THREAD_SLOT 3u
+
+/* Naked entry stub for the fresh-AS child, aligned so it sits at the
+ * start of its own 512-byte code page. Pure asm: no globals, no calls,
+ * no literal pool, so the whole stub stays inside that page.
+ *
+ * Stack layout prepared by the parent at mr[2] (SP after the exception
+ * return, see pager_start_thread in kern/syscall/ipc.c):
+ *   [SP+0]  probe target address  -> r0
+ *   [SP+4]  result page address    -> r1
+ *
+ * The store at atom_probe_store_ip is the probe access: it faults iff
+ * the target page is unmapped in the child's AS (MPU-enforcing targets)
+ * -- i.e. iff the failed send did NOT apply its valid first item. The
+ * result marker is written only when the store completed. */
+asm(".global atom_probe_store_ip\n\t");
+
+__attribute__((naked, aligned(512))) static void atom_child_entry(void)
+{
+    asm volatile("pop {r0, r1}\n\t" /* r0 = target, r1 = result page */
+                 "atom_probe_store_ip:\n\t"
+                 "str r0, [r0]\n\t" /* probe store; faults iff unmapped */
+                 "movs r2, #1\n\t"
+                 "str r2, [r1]\n\t" /* result[0] = 1: store completed */
+                 "b .\n\t");        /* park; the parent deletes us */
+}
+
+extern char atom_probe_store_ip[];
+
+static void atom_delete_child(L4_thread_id child)
+{
+    L4_thread_control(child, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
+                      (void *)-1);
+}
+
+/* Send `count` map items (two MR words each) to the fresh-AS child
+ * through the pager-message path (the child is TS_ACTIVE with this
+ * suite as its pager, so the kernel delivers the message and applies
+ * the items to the child's AS). Returns the sender-side MR0 tag; on
+ * E=1 the TCR error word is read via L4_error_code(). */
+static L4_msg_tag_t atom_send_items(L4_thread_id child,
+                                    const struct L4_map_item *items,
+                                    unsigned count, unsigned label)
+{
+    L4_set_msg_tag(
+        (L4_msg_tag_t){.u = 0, .t = 2 * count, .flags = 0, .label = label});
+    for (unsigned i = 0; i < count; ++i)
+        L4_load_map_item(1 + 2 * i, &items[i]);
+    L4_thread_id from;
+    return L4_ipc(child, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time),
+                  &from);
+}
+
+/* Create a child thread in a FRESH address space with this suite as
+ * pager and scheduler, and map its stack, code and result pages into
+ * that AS. On failure returns L4_NILTHREAD, sets *stage to a static
+ * diagnostic string and *err to the L4 error code. */
+static L4_thread_id atom_spawn_child(const char **stage, unsigned *err)
+{
+    const L4_thread_id my_id = L4_my_global_id();
+    const L4_thread_id child_id = L4_global_id(
+        L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * ATOMIC_THREAD_SLOT, 1);
+    const unsigned child_utcb = (unsigned)atom_utcb_page;
+
+    /* Create the thread UNASSIGNED (dest == space_specifier): no address
+     * space yet, TS_INACTIVE. Us as scheduler and pager. */
+    if (L4_thread_control(child_id, child_id, my_id, my_id,
+                          (void *)child_utcb) != 1)
+    {
+        *stage = "atomic: thread_control create failed";
+        *err = L4_error_code();
+        return L4_NILTHREAD;
+    }
+
+    /* Assign a first address space: the kernel maps the pinned KIP
+     * fpage (ro) and the UTCB area (fixed rw) into it and activates the
+     * thread. The UTCB area lies inside memory this suite holds R|W on. */
+    const L4_fpage_t kip_area =
+        L4_fpage_add_rights(L4_fpage_log2(atom_kip_addr, 10), L4_readable);
+    const L4_fpage_t utcb_area = L4_fpage_add_rights(
+        L4_fpage_log2(child_utcb, 9), L4_readable | L4_writable);
+    unsigned old_control = 0;
+    if (L4_space_control(child_id, 0, kip_area, utcb_area, L4_NILTHREAD,
+                         &old_control) == 0)
+    {
+        *stage = "atomic: space_control failed";
+        *err = L4_error_code();
+        atom_delete_child(child_id);
+        return L4_NILTHREAD;
+    }
+
+    /* Map the stack page (rw), the code page (r+x) and the result page
+     * (rw) into the child's AS through the pager-message path. The
+     * kernel-initialized acceptor (complete address space) accepts
+     * them. After this the child's AS holds exactly 5 mappings. */
+    const unsigned code_base = (unsigned)&atom_child_entry & ~0x1FFu;
+    const struct L4_map_item items[3] = {
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_stack_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_stack_page),
+        L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base, 9),
+                                        L4_readable | L4_executable),
+                    code_base),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_result_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_result_page),
+    };
+    if (L4_ipc_failed(atom_send_items(child_id, items, 3, LABEL_ATOMIC_SETUP)))
+    {
+        *stage = "atomic: setup map-item message failed";
+        *err = L4_error_code();
+        atom_delete_child(child_id);
+        return L4_NILTHREAD;
+    }
+    return child_id;
+}
+
+/* Start the child via the pager start protocol (u=2, t=0, label=0,
+ * flags=0): mr[1] = entry, mr[2] = SP. The exception frame is placed
+ * below mr[2]; after the exception return SP == mr[2], where the stub
+ * pops its arguments. */
+static int atom_start_child(L4_thread_id child)
+{
+    unsigned *const top =
+        (unsigned *)(atom_stack_page + sizeof atom_stack_page);
+    unsigned *const sp = top - 4;
+    sp[0] = (unsigned)atom_target_page; /* r0: probe target address */
+    sp[1] = (unsigned)atom_result_page; /* r1: result page address */
+    sp[2] = 0;
+    sp[3] = 0;
+    L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
+    L4_load_mr(1, (unsigned)&atom_child_entry);
+    L4_load_mr(2, (unsigned)sp);
+    L4_thread_id from;
+    return !L4_ipc_failed(L4_ipc(
+        child, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time), &from));
+}
+
+/* Case 12a: valid first item + malformed second item. The second item's
+ * snd fpage encodes size_log2 = 32 (> 31), a hard error (malformed
+ * fpage). The send must fail with E=1 + e=4 (message overflow) and must
+ * not apply the valid first item to the receiver's AS. */
+static void case_atomic_malformed_item(void)
+{
+    atom_result_page[0] = 0;
+    const char *stage = NULL;
+    unsigned err = 0;
+    const L4_thread_id child = atom_spawn_child(&stage, &err);
+    if (child == L4_NILTHREAD)
+    {
+        itest_print_line(stage);
+        itest_print_hex_line("atomic-malformed: error ", err);
+        ITEST_CHECK_MSG(false, "atomic-malformed: child setup failed");
+        return;
+    }
+
+    /* Probe message: item 1 is a valid map of the target page (rw;
+     * would become the 6th of 8 region slots), item 2 is malformed
+     * (size_log2 = 32 > 31). */
+    const struct L4_map_item probe[2] = {
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_target_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_target_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_target_page, 32),
+                                L4_readable),
+            (unsigned)atom_target_page),
+    };
+    const L4_msg_tag_t probe_tag =
+        atom_send_items(child, probe, 2, LABEL_ATOMIC_PROBE);
+    ITEST_CHECK_MSG(L4_ipc_failed(probe_tag),
+                    "atomic-malformed: send with malformed second item "
+                    "not rejected");
+    ITEST_CHECK_MSG(payload_err_e(L4_error_code()) == 4u,
+                    "atomic-malformed: sender error code != 4 (message "
+                    "overflow)");
+
+    /* Verification 1 (region-budget probe, MPU-independent): the
+     * receiver AS must still hold exactly 5 mappings, so 3 further
+     * valid map items (filling the budget to exactly 8) must be
+     * accepted. On a non-atomic kernel the probe's valid first item
+     * consumed a slot and the third verification item overflows the
+     * budget => E=1. */
+    const struct L4_map_item verify[3] = {
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_v1_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_v1_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_v2_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_v2_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_v3_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_v3_page),
+    };
+    const L4_msg_tag_t verify_tag =
+        atom_send_items(child, verify, 3, LABEL_ATOMIC_VERIFY);
+    ITEST_CHECK_MSG(!L4_ipc_failed(verify_tag),
+                    "atomic-malformed: receiver AS changed by the failed "
+                    "send (region slot consumed by the valid first item)");
+
+    /* Verification 2 (access/fault behavior, MPU-enforcing targets):
+     * the child's first store targets the page the failed send's first
+     * item would have mapped. On an unchanged AS it faults and the
+     * kernel sends a pagefault IPC to this suite (the pager). Without
+     * MPU enforcement no fault occurs and the child sets the result
+     * marker instead; verification 1 remains authoritative then. */
+    if (!atom_start_child(child))
+    {
+        ITEST_CHECK_MSG(false, "atomic-malformed: start message failed");
+        atom_delete_child(child);
+        return;
+    }
+    L4_thread_id from;
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, child,
+               L4_timeouts(L4_zero_time, ATOMIC_IPC_TIMEOUT), &from);
+    if (!L4_ipc_failed(tag) && L4_is_pagefault_tag(tag))
+    {
+        /* The store faulted: the target page is NOT mapped in the
+         * child's AS -- the failed send applied nothing. */
+        unsigned addr = 0;
+        unsigned ip = 0;
+        L4_store_mr(1, &addr);
+        L4_store_mr(2, &ip);
+        ITEST_CHECK_MSG(addr == (unsigned)atom_target_page,
+                        "atomic-malformed: pagefault address != probe "
+                        "target");
+        ITEST_CHECK_MSG(ip == (unsigned)atom_probe_store_ip,
+                        "atomic-malformed: pagefault IP != probe store");
+        ITEST_CHECK_MSG(L4_PAGEFAULT_REASON(tag) == L4_writable,
+                        "atomic-malformed: pagefault reason != write");
+    }
+    else if (L4_ipc_failed(tag) && atom_result_page[0] == 1u)
+    {
+        /* No pagefault IPC and the store completed: either the target
+         * has no MPU enforcement (verification 1 is authoritative) or
+         * the target was mapped after all (non-atomic kernel -- then
+         * verification 1 already failed). */
+        ITEST_CHECK_MSG(!L4_ipc_failed(verify_tag),
+                        "atomic-malformed: probe store completed -- the "
+                        "failed send mapped the target page");
+    }
+    else
+    {
+        ITEST_CHECK_MSG(false, "atomic-malformed: child neither faulted nor "
+                               "completed the probe store");
+    }
+    atom_delete_child(child);
+}
+
+/* Case 12b: valid items + region-budget exhaustion. Four valid map
+ * items are sent to a fresh AS holding 5 mappings: the first three fit
+ * (5 + 3 = 8 = budget), the fourth exhausts the MPU region budget -- a
+ * hard error. The send must fail atomically: none of the first three
+ * items may be applied. Verified by sending three fresh valid items,
+ * which must be accepted (AS still at 5 mappings; on a non-atomic
+ * kernel the AS is full at 8 and the first verification item
+ * overflows the budget). */
+static void case_atomic_budget_item(void)
+{
+    const char *stage = NULL;
+    unsigned err = 0;
+    const L4_thread_id child = atom_spawn_child(&stage, &err);
+    if (child == L4_NILTHREAD)
+    {
+        itest_print_line(stage);
+        itest_print_hex_line("atomic-budget: error ", err);
+        ITEST_CHECK_MSG(false, "atomic-budget: child setup failed");
+        return;
+    }
+
+    const struct L4_map_item probe[4] = {
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_v1_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_v1_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_v2_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_v2_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_v3_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_v3_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_target_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_target_page),
+    };
+    const L4_msg_tag_t probe_tag =
+        atom_send_items(child, probe, 4, LABEL_ATOMIC_PROBE);
+    ITEST_CHECK_MSG(L4_ipc_failed(probe_tag),
+                    "atomic-budget: send overflowing the region budget "
+                    "not rejected");
+    ITEST_CHECK_MSG(payload_err_e(L4_error_code()) == 4u,
+                    "atomic-budget: sender error code != 4 (message "
+                    "overflow)");
+
+    /* Verification (region-budget probe): the failed send must have
+     * applied nothing, so three fresh valid items (which fit exactly
+     * into the remaining 3 region slots) must be accepted now. On a
+     * non-atomic kernel the first three probe items were already
+     * applied by the failed send (AS full at 8) and the first
+     * verification item overflows the budget => E=1. The verification
+     * items use fresh pages: re-mapping an identical fpage would merge
+     * into the existing entry (rights OR) instead of consuming a
+     * region slot and could not detect the side effect. */
+    const struct L4_map_item verify[3] = {
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_w1_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_w1_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_w2_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_w2_page),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)atom_w3_page, 9),
+                                L4_readable | L4_writable),
+            (unsigned)atom_w3_page),
+    };
+    const L4_msg_tag_t verify_tag =
+        atom_send_items(child, verify, 3, LABEL_ATOMIC_VERIFY);
+    ITEST_CHECK_MSG(!L4_ipc_failed(verify_tag),
+                    "atomic-budget: receiver AS changed by the failed "
+                    "send (region slots consumed by the valid items)");
+    atom_delete_child(child);
+}
+
 void itest_suite_main(void)
 {
+    atom_kip_addr = (unsigned)L4_kernel_interface(NULL, NULL, NULL);
+
     /* Fill in the spec-table words that need runtime addresses. Message
      * order must match the send order of the cases above. */
     const L4_acceptor_t map_acc = L4_map_grant_items(test_fpage());
@@ -409,6 +822,8 @@ void itest_suite_main(void)
         {"c_bit_correct", case_c_bit_correct},
         {"c_bit_all_clear", case_c_bit_all_clear},
         {"c_bit_last_set", case_c_bit_last_set},
+        {"atomic_malformed_item", case_atomic_malformed_item},
+        {"atomic_budget_item", case_atomic_budget_item},
     };
     itest_run("itest_payctl", cases, sizeof(cases) / sizeof(cases[0]));
 }

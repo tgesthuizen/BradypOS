@@ -10,10 +10,20 @@
  * The control word (R0) holds k (bits 0..5: highest MR holding an
  * fpage) and f (bit 6). MR 0..k hold the fpages to process; their rwx
  * bits select the rights to revoke (1 = revoke, 0 = leave unchanged).
- * f=0 revokes in all other address spaces (approximating the spec's
- * recursive unmap of address spaces the caller mapped into -- mapping
- * provenance is not tracked), f=1 additionally revokes in the caller's
- * own address space.
+ * f=1 additionally revokes in the caller's own address space; f=0
+ * leaves the current AS unchanged and revokes recursively only in
+ * address spaces holding mappings DERIVED from the caller's (mapper
+ * provenance chain, as_unmap_recursive in kern/memory.c) — no more
+ * blind global scan.
+ *
+ * Possession gate: an fpage the caller does not hold (no single
+ * mapping of its AS covers the whole fpage with at least one of the
+ * revoked rights) is a no-op. Privileged callers hold everything
+ * (as_rights_on returns full rights). Besides being spec-plausible
+ * ("no pagefaults will happen" — unmap never affects what the caller
+ * does not possess), this closes the cross-AS denial of service of
+ * issue #60: a broad fpage no single mapping covers cannot revoke
+ * anything anywhere.
  *
  * Deviations (documented in docs/mpu-design.md): the R/W/X status bits
  * are always reported as 0 (ARMv6-M has no accessed/dirty bits), and
@@ -54,9 +64,11 @@ void syscall_unmap()
         if (base + (1u << size_log2) < base)
             continue; /* wraps the address space */
 
-        if (control.f)
-            as_revoke(caller->as, base, size_log2, revoke);
-        as_revoke_all(base, size_log2, revoke, control.f ? NULL : caller->as);
+        /* Possession gate (see header comment). */
+        if ((as_rights_on(caller->as, base, size_log2) & revoke) == 0)
+            continue;
+
+        as_unmap_recursive(caller->as, base, size_log2, revoke, control.f);
     }
     unblock_caller();
 }

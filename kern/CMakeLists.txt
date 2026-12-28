@@ -28,6 +28,7 @@ add_executable(
   mpu.c
   platform.c
   softirq.c
+  stack_canary.c
   start.s
   syscall.c
   syscall/ipc.c
