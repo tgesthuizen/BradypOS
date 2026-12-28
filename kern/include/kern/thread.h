@@ -90,7 +90,15 @@ struct tcb_t
 };
 
 void init_thread_system();
+/* Find a thread by full global ID, checking version bits (L4 X.2
+ * p.14: "The microkernel checks version fields whenever a thread is
+ * accessed through its global thread ID"). */
 struct tcb_t *find_thread_by_global_id(L4_thread_id id);
+/* Find a thread by thread number only, ignoring version bits.
+ * L4 X.2 p.23 (ThreadControl): "Only the thread number is effectively
+ * used to address the thread." Used exclusively by the ThreadControl
+ * syscall handler. */
+struct tcb_t *find_thread_by_thread_no(L4_thread_id id);
 struct tcb_t *get_thread_by_index(unsigned idx);
 unsigned get_thread_count();
 unsigned get_tcb_index(struct tcb_t *tcb);

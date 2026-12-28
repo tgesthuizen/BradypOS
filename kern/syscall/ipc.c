@@ -608,9 +608,13 @@ static enum ipc_partner_search_result find_ipc_partner(struct tcb_t *target,
         *tcb_out = tcb;
         return ipc_partner_found;
     }
-    struct tcb_t *const pager_tcb = find_thread_by_global_id(tcb->pager);
-    if (sending && tcb->state == TS_ACTIVE && pager_tcb != NULL &&
-        pager_tcb->as == target->as)
+    /* L4 X.2 p.23: "The activated thread expects a start message
+     * (MsgTag and two untyped words) from its pager." Only the pager
+     * itself may send the start message -- not just any thread sharing
+     * the pager's address space. The sender's global ID must match the
+     * target's pager field exactly (the pager TCR stores a full global
+     * ID, version bits included). */
+    if (sending && tcb->state == TS_ACTIVE && target->global_id == tcb->pager)
     {
         *tcb_out = tcb;
         return ipc_partner_pager_msg;

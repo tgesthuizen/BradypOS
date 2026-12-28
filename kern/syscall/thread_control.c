@@ -113,7 +113,7 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
                                           void *utcb_location)
 {
     struct tcb_t *space_specifier_tcb =
-        find_thread_by_global_id(space_specifier);
+        find_thread_by_thread_no(space_specifier);
     struct tcb_t *scheduler_tcb = NULL;
     if (!space_specifier_tcb || space_specifier_tcb->as == NULL)
     {
@@ -139,7 +139,7 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
 
     if (!L4_is_nil_thread(scheduler))
     {
-        scheduler_tcb = find_thread_by_global_id(scheduler);
+        scheduler_tcb = find_thread_by_thread_no(scheduler);
         if (scheduler_tcb == NULL)
         {
             sp[THREAD_CTX_STACK_R0] = 0;
@@ -215,7 +215,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
                                           L4_thread_id pager,
                                           void *utcb_location)
 {
-    struct tcb_t *space_control_tcb = find_thread_by_global_id(space_control);
+    struct tcb_t *space_control_tcb = find_thread_by_thread_no(space_control);
     if (space_control_tcb == NULL && !L4_same_threads(dest, space_control))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
@@ -240,7 +240,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     struct tcb_t *scheduler_tcb = NULL;
     if (!L4_is_nil_thread(scheduler))
     {
-        scheduler_tcb = find_thread_by_global_id(scheduler);
+        scheduler_tcb = find_thread_by_thread_no(scheduler);
         if (!scheduler_tcb)
         {
             sp[THREAD_CTX_STACK_R0] = 0;
@@ -337,7 +337,7 @@ void syscall_thread_control()
         return;
     }
 
-    struct tcb_t *const dest_tcb = find_thread_by_global_id(dest);
+    struct tcb_t *const dest_tcb = find_thread_by_thread_no(dest);
     if (dest_tcb)
     {
         if (L4_same_threads(space_specifier, L4_NILTHREAD))

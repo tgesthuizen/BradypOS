@@ -21,10 +21,10 @@
  * - exec_xn: a child calls a function pointer into its RW data (XN
  *   region); the instruction fetch must fault with reason "execute" and
  *   MR1 == MR2 == the target address.
- * - unmap_kip: the main thread revokes the KIP mapping from its own
- *   address space with L4_unmap; a subsequent child read of the KIP must
- *   fault as unmapped. Runs last-but-one because the KIP stays unmapped
- *   afterwards.
+ * - unmap_kip: the main thread attempts to revoke the KIP mapping from
+ *   its own address space with L4_unmap; per L4 X.2 §2 the KIP "can not
+ *   be unmapped", so the unmap must be a no-op and the KIP stays
+ *   readable by both the main thread and a child.
  * - survive_reuse: after all the faults and thread deletes above, a
  *   freshly spawned child still runs normally -- the kernel, the address
  *   space and the TCB slots survive repeated faults.
@@ -980,46 +980,29 @@ static void case_unmap_broad_noop(void)
 
 static void case_unmap_kip(void)
 {
-    /* Revoke the KIP mapping from our own address space, then verify a
-     * child faults reading it.
+    /* L4 X.2 §2 (p.4): the kernel-interface page "can not be
+     * unmapped". Attempt to revoke the KIP mapping from our own
+     * address space (f=1) and verify the unmap is a no-op: the KIP
+     * stays mapped and readable by both the main thread and a child.
      *
-     * The control word needs f=1 (bit 6): per L4 X.2 §4.2 an unmap with
-     * f=0 leaves the CURRENT address space unchanged (it only revokes
-     * recursively in other address spaces), so the spec's own
-     * Unmap(fpage) convenience function -- which passes control=0, like
-     * L4_unmap_fpage -- would not revoke anything here.
-     *
-     * The possession gate passes: this AS holds the KIP fpage read-only
-     * via a single covering mapping, and the revoke bits (rwx) overlap
-     * the held rights (r). f=1 revokes the entry directly; the
-     * provenance cascade does not touch other ASes' KIP mappings (their
-     * mapper is root's AS, not this one).
-     *
-     * The KIP fpage is exactly one 1 KiB mapping (the_kip is 1024-byte
-     * aligned, see kern/kip.s), so the revocation is exact and cannot
-     * take unrelated mappings down with it (the MVP kernel revokes whole
-     * entries on partial overlaps -- docs/mpu-design.md). Nothing below
-     * may touch the KIP again.
-     *
-     * Spec deviation being exercised: L4 X.2 §2 says the kernel-interface
-     * page "can not be unmapped", but BradypOS records the KIP as a
-     * regular mapping (root maps it via space_control), so unmap revokes
-     * it like any other fpage. This case pins the current behavior and
-     * verifies the revocation -> MPU reprogramming -> fault path; if the
-     * kernel ever special-cases the KIP, this case must be re-targeted at
-     * another disposable mapping. Root only reads the KIP during boot
-     * (usr/root/memory.c find_heap_start, usr/root/romfs_server.c
-     * locate_romfs_start), so revoking it here is safe for the rest of
-     * the run; suites spawned afterwards get a fresh KIP mapping from
-     * root's space_control at load time. */
+     * The control word needs f=1 (bit 6): per L4 X.2 §4.2 an unmap
+     * with f=0 leaves the CURRENT address space unchanged. The
+     * possession gate would pass (this AS holds the KIP fpage
+     * read-only via a single covering mapping), but the kernel
+     * special-cases the KIP per spec and skips any fpage overlapping
+     * it (memory_range_overlaps_kip in kern/memory.c, checked in
+     * syscall_unmap). */
     const L4_fpage_t kip_fpage =
         L4_fpage_add_rights(L4_fpage_log2(kip_addr, 10), L4_fully_accessible);
     L4_load_mr(0, kip_fpage.raw);
     L4_unmap((1u << 6) /* f: also revoke in the current AS */ | 0u /* k */);
 
-    struct probe_args p = {.addr = kip_addr, .value = 0};
-    run_fault_case(1, child_load, &p, kip_addr, (unsigned)mpu_probe_load_ip,
-                   L4_readable);
+    /* The KIP must still be readable -- the unmap was refused. */
+    ITEST_CHECK_MSG(*(volatile unsigned *)kip_addr == KIP_MAGIC,
+                    "unmap_kip: KIP revoked despite spec prohibition");
+
+    /* A child must also still be able to read the KIP. */
+    run_owned_case(1, child_owned_kip, NULL, "unmap_kip: spawn failed");
 }
 
 static void case_survive_reuse(void)
@@ -1057,8 +1040,8 @@ void itest_suite_main(void)
          * issue-#60 broad-nuke regression. Run before unmap_kip. */
         {"unmap_provenance_cascade", case_unmap_provenance_cascade},
         {"unmap_broad_noop", case_unmap_broad_noop},
-        /* unmap_kip revokes the KIP mapping for the whole address space;
-         * keep it after every case that still needs the KIP. */
+        /* unmap_kip verifies the KIP survives an unmap attempt
+         * (L4 X.2 §2: the KIP "can not be unmapped"). */
         {"unmap_kip", case_unmap_kip},
         /* Authorization boundaries: attack attempts must be rejected
          * without destabilizing the system. */
