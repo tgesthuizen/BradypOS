@@ -106,6 +106,33 @@ endforeach()
 # tests/run-integration-tests.sh --libc stamps and runs it.
 bradypos_add_standard_program(itest_libc DIST_DIR libexec/tests itest_libc.c)
 
+# libyaml integration suite: a STANDARD C program (like itest_libc) that
+# links the vendored libyaml (lib/libyaml, parser-only variant) and
+# parses a boot configuration with the event-based API. See the header
+# of itest_yaml.c and lib/libyaml/README.md. It needs:
+#   * LIBS libyaml_parser: linked INSIDE the newlib rescan group so
+#     libyaml's malloc/memcpy references resolve (see
+#     cmake/BradyposProgram.cmake),
+#   * the L4 headers (include/) for L4_system_clock (parse-time
+#     measurement in systick ticks),
+#   * BRADYPOS_PROGRAM_STACK_SIZE for the stack high-water measurement
+#     (same definition the crt0 data.S gets),
+#   * --wrap=malloc/free/realloc: the heap high-water accounting
+#     wrappers in itest_yaml.c (only cross-object references are
+#     wrapped, i.e. exactly libyaml's allocations; newlib-internal
+#     _malloc_r calls are not).
+# NB: sources must precede the LIBS keyword -- cmake_parse_arguments
+# multi-value keywords consume every following argument.
+bradypos_add_standard_program(
+  itest_yaml itest_yaml.c DIST_DIR libexec/tests LIBS libyaml_parser)
+target_include_directories(
+  itest_yaml PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(
+  itest_yaml PRIVATE BRADYPOS_PROGRAM_STACK_SIZE=${BRADYPOS_PROGRAM_STACK_SIZE})
+target_link_options(
+  itest_yaml PRIVATE -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc
+    -Wl,--wrap=strdup)
+
 # Sequential test driver: auto-discovers test binaries by listing
 # /libexec/tests/ via the VFS (romfs) service, then spawns each one via
 # ROOT_SPAWN, waits for ROOT_EXIT_NOTIFY, then spawns the next. Output
