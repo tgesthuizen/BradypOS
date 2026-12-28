@@ -151,6 +151,48 @@ map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
 static struct as_t payload_dryrun_recv_as;
 static struct as_t payload_dryrun_snd_as;
 
+/* Parse the compound-string chain that starts at mr[from_mr_offset]
+ * (L4 X.2 §5.5 p.59-60): a logical string gathered from multiple
+ * substrings, each described by a descriptor/pointer word pair. The
+ * first descriptor has the continuation bit (bit 9) set; the chain
+ * ends at the first descriptor with the bit clear. Every descriptor
+ * must itself be a string item (type field 0hhC, spec p.51 -- bit 3
+ * clear) and every pair must lie inside the declared typed section
+ * mr[u+1..u+t] (typed_end is the end-exclusive bound u+t+1). Returns
+ * the gathered total length via *total_length and the chain's word
+ * count via *chain_words; malformed chains (overrunning the declared
+ * section, non-string descriptor, gathered length exceeding the
+ * 22-bit length field of the delivered simple string item) yield
+ * L4_ipc_error_message_overflow. Both copy_payload phases call this
+ * helper, so validation and delivery always agree on the chain
+ * layout. */
+static enum L4_ipc_error_code compound_chain_info(const struct tcb_t *from,
+                                                  unsigned from_mr_offset,
+                                                  unsigned typed_end,
+                                                  unsigned *total_length,
+                                                  unsigned *chain_words)
+{
+    unsigned off = from_mr_offset;
+    unsigned total = 0;
+    for (;;)
+    {
+        if (off + 1 >= typed_end)
+            return L4_ipc_error_message_overflow;
+        const unsigned word0 = from->utcb->mr[off];
+        if ((word0 & 0x8u) != 0)
+            return L4_ipc_error_message_overflow;
+        total += word0 >> 10; /* substring_length, bits 31:10 */
+        if (total > 0x3FFFFFu)
+            return L4_ipc_error_message_overflow;
+        off += 2;
+        if ((word0 & (1u << 9)) == 0) /* cont clear: last substring */
+            break;
+    }
+    *total_length = total;
+    *chain_words = off - from_mr_offset;
+    return L4_ipc_error_none;
+}
+
 static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
 {
     L4_msg_tag_t msg_tag = {.raw = from->utcb->mr[0]};
@@ -170,7 +212,6 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
     L4_acceptor_t to_acceptor = {.raw = to->utcb->br[0]};
     /* Locals shared by the two item walks below (declared once to keep
      * the kernel-stack frame small). */
-    struct L4_map_item map_item;
     struct L4_simple_string_item item;
     struct L4_simple_string_item to_item;
     unsigned words[2];
@@ -199,50 +240,96 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
     struct as_t *const dry_snd_as =
         from->as != NULL ? &payload_dryrun_snd_as : NULL;
     to_br_offset = 1;
-    for (from_mr_offset = msg_tag.u + 1;
-         from_mr_offset < msg_tag.u + msg_tag.t + (unsigned)1;
-         from_mr_offset += 2)
+    from_mr_offset = msg_tag.u + 1;
+    while (from_mr_offset < msg_tag.u + msg_tag.t + (unsigned)1)
     {
-        memcpy(&map_item, &from->utcb->mr[from_mr_offset], sizeof map_item);
-        switch (map_item.type)
+        const unsigned word0 = from->utcb->mr[from_mr_offset];
+        /* Type field: bits 3:1 of the descriptor word (spec p.51:
+         * 0hhC StringItem / 100C MapItem / 101C GrantItem / 110C
+         * CtrlXferItem / 111C Reserved). */
+        const unsigned type = (word0 >> 1) & 0x7u;
+        /* MR words this item occupies; compound strings occupy a
+         * variable number of descriptor/pointer pairs. */
+        unsigned item_words = 2;
+        if (type < 4u)
         {
-        case L4_data_type_map_item:
-        case L4_data_type_grant_item:
+            /* String item for EVERY cacheability hint hh (spec p.51:
+             * the type field 0hhC is a StringItem for all four hh
+             * values; §5.5 p.59: hh only parameterizes a cache
+             * strategy and may be ignored on this target -- it must
+             * not change the item's type or cause rejection). */
+            memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
+            if (to_acceptor.s == 0)
+                return L4_ipc_error_message_overflow;
+            unsigned total_length = item.length;
+            if (item.compound != 0)
+            {
+                /* Compound string (spec §5.5 p.59-60): a chain of
+                 * substring descriptor/pointer pairs that is gathered
+                 * into ONE logical string. */
+                err = compound_chain_info(from, from_mr_offset,
+                                          msg_tag.u + msg_tag.t + 1,
+                                          &total_length, &item_words);
+                if (err != L4_ipc_error_none)
+                    return err;
+            }
+            /* The receiver's buffer string item from the BR file. The
+             * BR file is bounded (L4_BR_COUNT words, br[0] is the
+             * acceptor): more string items than the receiver has
+             * buffer descriptors for is a message overflow (spec p.68
+             * e=4, "not enough buffer string items are present"). */
+            if (to_br_offset + 2 > L4_BR_COUNT)
+                return L4_ipc_error_message_overflow;
+            memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
+            if (to_item.compound != 0)
+                /* Scatter buffers (compound receiver string items) are
+                 * not implemented; fail cleanly instead of panicking
+                 * (SPEC-SILENT, owner decision). */
+                return L4_ipc_error_message_overflow;
+            if (to_item.length < total_length)
+                return L4_ipc_error_message_overflow;
+            to_br_offset += 2;
+        }
+        else if (type == L4_data_type_map_item ||
+                 type == L4_data_type_grant_item)
+        {
             memcpy(words, &from->utcb->mr[from_mr_offset],
                    sizeof(unsigned) * 2);
             err = map_item_effect(from, to, to_acceptor, words,
-                                  map_item.type == L4_data_type_grant_item,
-                                  dry_recv_as, dry_snd_as);
+                                  type == L4_data_type_grant_item, dry_recv_as,
+                                  dry_snd_as);
             if (err != L4_ipc_error_none)
                 return err;
-            break;
-        case L4_data_type_string_item:
-            memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
-            if (to_acceptor.s == 0)
-            {
-                return L4_ipc_error_message_overflow;
-            }
-            if (item.compound != 0)
-            {
-                // TODO: Implement
-                panic("Compound strings are not yet implemented\n");
-            }
-            memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
-            if (to_item.compound != 0)
-            {
-                // TODO: Implement
-                panic("Compound strings are not yet implemented\n");
-            }
-            if (to_item.length < item.length)
-            {
-                return L4_ipc_error_message_overflow;
-            }
-            to_br_offset += 2;
-            break;
-        case L4_data_type_ctrl_xfer_item:
-            // TODO: Implement
-            break;
         }
+        else if (type == L4_data_type_ctrl_xfer_item)
+        {
+            /* CtrlXferItem (spec §5.4 p.58) is accepted iff the
+             * acceptor c bit is set (spec p.66). */
+            if (to_acceptor.c == 0)
+                /* Not accepted: fail the IPC with a defined error
+                 * code. The exact code is SPEC-SILENT; message
+                 * overflow is this kernel's generic undeliverable-
+                 * message code (cf. string items with s=0, spec p.68
+                 * e=4). */
+                return L4_ipc_error_message_overflow;
+            /* Register selection mask (descriptor bits 31:12). This
+             * spec revision defines NO ARM register ids (the ARM
+             * appendix was removed), so a non-zero mask can neither
+             * be honored nor even counted (the item's word count is
+             * architecture-specific, spec §5.4 p.58) -- reject
+             * cleanly instead of mis-parsing the typed section. */
+            if ((word0 >> 12) != 0)
+                return L4_ipc_error_message_overflow;
+            /* mask=0: descriptor + psr word, no register words. */
+        }
+        else
+        {
+            /* Type field 0b111: Reserved (spec p.51 assigns no
+             * semantics). Reject the message with a defined error
+             * code; the exact code is SPEC-SILENT (owner decision). */
+            return L4_ipc_error_message_overflow;
+        }
+        from_mr_offset += item_words;
     }
 
     /* Phase 2: deliver. Phase 1 ran the same decisions over the same
@@ -251,21 +338,70 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
     memcpy(to->utcb->mr + 1, from->utcb->mr + 1, sizeof(unsigned) * msg_tag.u);
     to_br_offset = 1;
     to_mr_offset = msg_tag.u + 1;
-    // TODO: Properly handle typed items
-    for (from_mr_offset = msg_tag.u + 1;
-         from_mr_offset < msg_tag.u + msg_tag.t + (unsigned)1;)
+    from_mr_offset = msg_tag.u + 1;
+    while (from_mr_offset < msg_tag.u + msg_tag.t + (unsigned)1)
     {
-        memcpy(&map_item, &from->utcb->mr[from_mr_offset], sizeof map_item);
-        /* Determine whether this is the last typed item in the message.
-         * Each item occupies two MRs; the loop runs while
-         * from_mr_offset < msg_tag.u + msg_tag.t + 1, so the last item
-         * starts at msg_tag.u + msg_tag.t - 1. */
-        const bool is_last_item =
-            (from_mr_offset + 2 >= msg_tag.u + msg_tag.t + 1);
-        switch (map_item.type)
+        const unsigned word0 = from->utcb->mr[from_mr_offset];
+        const unsigned type = (word0 >> 1) & 0x7u;
+        unsigned item_words = 2;
+        if (type < 4u)
         {
-        case L4_data_type_map_item:
-        case L4_data_type_grant_item:
+            /* String item (any hh, see phase 1). A simple string is a
+             * one-pair chain; a compound string gathers its substring
+             * pairs into ONE logical string in the receiver's buffer
+             * (spec §5.5 p.59-60) and is delivered as ONE simple
+             * string item describing the gathered string. */
+            memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
+            if (to_acceptor.s == 0)
+                return L4_ipc_error_message_overflow;
+            unsigned total_length = item.length;
+            if (item.compound != 0)
+            {
+                err = compound_chain_info(from, from_mr_offset,
+                                          msg_tag.u + msg_tag.t + 1,
+                                          &total_length, &item_words);
+                if (err != L4_ipc_error_none)
+                    return err;
+            }
+            if (to_br_offset + 2 > L4_BR_COUNT)
+                return L4_ipc_error_message_overflow;
+            memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
+            if (to_item.compound != 0)
+                return L4_ipc_error_message_overflow;
+            if (to_item.length < total_length)
+                return L4_ipc_error_message_overflow;
+            /* Gather the substring chain into the receiver's buffer
+             * (phase 1 validated the chain bounds, so this walk
+             * terminates inside the declared typed section). */
+            unsigned rcv_ptr = to_item.ptr;
+            unsigned off = from_mr_offset;
+            for (;;)
+            {
+                const unsigned sub_word0 = from->utcb->mr[off];
+                const unsigned sub_length = sub_word0 >> 10;
+                memcpy((void *)rcv_ptr, (void *)from->utcb->mr[off + 1],
+                       sub_length);
+                rcv_ptr += sub_length;
+                off += 2;
+                if ((sub_word0 & (1u << 9)) == 0)
+                    break;
+            }
+            /* Deliver one simple string item for the gathered logical
+             * string, with the receiver-side C bit regenerated per
+             * spec p.51 (C=1 when more items follow, C=0 on the last
+             * item) -- the sender's C bits are ignored. */
+            const bool is_last_item =
+                (from_mr_offset + item_words >= msg_tag.u + msg_tag.t + 1);
+            struct L4_simple_string_item res_item = item;
+            res_item.c = is_last_item ? 0u : 1u;
+            res_item.compound = 0;
+            res_item.length = total_length;
+            res_item.ptr = to_item.ptr;
+            memcpy(&to->utcb->mr[to_mr_offset], &res_item, sizeof res_item);
+            to_br_offset += 2;
+        }
+        else if (type == L4_data_type_map_item ||
+                 type == L4_data_type_grant_item)
         {
             /* Map and grant items are delivered as two MR words. On
              * delivery the kernel regenerates the receiver-side C bit
@@ -273,6 +409,8 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
              * the last item) and applies the address-space side
              * effects of the mapping/grant (L4 X.2 §5.2/§5.3) to the
              * receiver's address space. */
+            const bool is_last_item =
+                (from_mr_offset + 2 >= msg_tag.u + msg_tag.t + 1);
             memcpy(words, &from->utcb->mr[from_mr_offset],
                    sizeof(unsigned) * 2);
             if (is_last_item)
@@ -281,49 +419,41 @@ static enum L4_ipc_error_code copy_payload(struct tcb_t *from, struct tcb_t *to)
                 words[0] |= 1u; /* set C bit when more items follow */
             memcpy(&to->utcb->mr[to_mr_offset], words, sizeof(unsigned) * 2);
             err = map_item_effect(from, to, to_acceptor, words,
-                                  map_item.type == L4_data_type_grant_item,
-                                  to->as, from->as);
+                                  type == L4_data_type_grant_item, to->as,
+                                  from->as);
             if (err != L4_ipc_error_none)
                 return err;
-            break;
         }
-        case L4_data_type_string_item:
+        else if (type == L4_data_type_ctrl_xfer_item)
         {
-            memcpy(&item, &from->utcb->mr[from_mr_offset], sizeof item);
-            if (to_acceptor.s == 0)
-            {
+            if (to_acceptor.c == 0)
                 return L4_ipc_error_message_overflow;
-            }
-            if (item.compound != 0)
-            {
-                // TODO: Implement
-                panic("Compound strings are not yet implemented\n");
-            }
-            memcpy(&to_item, &to->utcb->br[to_br_offset], sizeof to_item);
-            if (to_item.compound != 0)
-            {
-                // TODO: Implement
-                panic("Compound strings are not yet implemented\n");
-            }
-            if (to_item.length < item.length)
-            {
+            if ((word0 >> 12) != 0)
                 return L4_ipc_error_message_overflow;
-            }
-            memcpy((void *)to_item.ptr, (void *)item.ptr, item.length);
-            struct L4_simple_string_item res_item = item;
-            res_item.ptr = to_item.ptr;
-            memcpy(&to->utcb->mr[to_mr_offset], &res_item, sizeof res_item);
-            to_br_offset += 2;
+            /* Accepted (c=1) with mask=0: this spec revision defines
+             * no ARM register ids, so there is no register side
+             * effect to apply (SPEC-SILENT, owner decision); the item
+             * is delivered verbatim like any other typed item, with
+             * its C bit regenerated per spec p.51. */
+            const bool is_last_item =
+                (from_mr_offset + 2 >= msg_tag.u + msg_tag.t + 1);
+            memcpy(words, &from->utcb->mr[from_mr_offset],
+                   sizeof(unsigned) * 2);
+            if (is_last_item)
+                words[0] &= ~1u;
+            else
+                words[0] |= 1u;
+            memcpy(&to->utcb->mr[to_mr_offset], words, sizeof(unsigned) * 2);
         }
-        break;
-        case L4_data_type_ctrl_xfer_item:
-            // TODO: Implement
-            break;
+        else
+        {
+            /* Reserved type field 0b111 (see phase 1). */
+            return L4_ipc_error_message_overflow;
         }
-        // Every typed item occupies two MRs. Advance past all item types,
-        // including the not-yet-implemented ones, so that payload copying
-        // always terminates instead of looping forever on grant/ctrl items.
-        from_mr_offset += 2;
+        from_mr_offset += item_words;
+        /* Every item is delivered as exactly two MR words (a compound
+         * string chain contracts to one simple string item), so the
+         * receiver-side typed word count never exceeds the sender's. */
         to_mr_offset += 2;
     }
     to->utcb->sender = from->global_id;

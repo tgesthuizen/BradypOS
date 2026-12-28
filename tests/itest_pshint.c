@@ -16,14 +16,12 @@
  *   type or cause rejection.
  *
  * Expectation: each message is transferred EXACTLY like an hh=00 string
- * item (case 2 of itest_payload_controls): the bytes are delivered into
- * the receiver's buffer, no error. An error return is NOT spec-conforming
- * here. The current kernel hangs forever on these messages (its
- * copy_payload switch has no case for type-field values 1..3 and no
- * default case — kern/syscall/ipc.c), which is a spec deviation this test
- * exists to detect. The hang wedges the whole machine (copy_payload runs
- * on the kernel thread, which never yields), so this suite is isolated in
- * its own binary; the host runner reports it as a missing report.
+ * item (case 2 of itest_payctl): the bytes are delivered into the
+ * receiver's buffer, no error. An error return is NOT spec-conforming
+ * here. Before the typed-item rework in kern/syscall/ipc.c the kernel
+ * had no case for type-field values 1..3 and silently skipped these
+ * items (the bytes were not delivered); it now treats every 0hhC type
+ * field as a string item, as spec p.51 mandates.
  */
 
 #include "payload_common.h"

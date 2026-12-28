@@ -14,19 +14,25 @@
  *   10a c_bit_correct            SPEC-MANDATED  (p.51 C bits, control)
  *   10b c_bit_all_clear         SPEC-MANDATED  (p.51 C bits)
  *   10c c_bit_last_set          SPEC-MANDATED  (p.51 C bits)
+ *   10d c_bit_string_item       SPEC-MANDATED  (p.51 C bits, string items)
+ *   13  string_items_br_exhausted  SPEC-MANDATED  (p.68 e=4, BR file bound)
+ *   14  string_scatter_buffer_unsupported  SPEC-SILENT (scatter buffers)
  *   12a atomic_malformed_item   SPEC-MANDATED  (§5.2/§5.3 side effects
  *                                               only on delivery; issue #51)
  *   12b atomic_budget_item      SPEC-MANDATED  (same, budget variant)
  *
- * One child thread receives all 9 messages of cases 1..10c (see
+ * One child thread receives all 12 messages of cases 1..14 (see
  * payload_common.h for the blocking request-response protocol); cases
  * 12a/12b build their own child in a fresh address space (same
  * construction as itest_mpu's pager_resolve_* cases) because a same-AS
  * map is a spec no-op and cannot exercise address-space side effects.
- * All 11 cases PASS on the current kernel: the MR-file boundary (8a)
+ * All 14 cases PASS on the current kernel: the MR-file boundary (8a)
  * and odd-t (9) messages are rejected with E=1 + message overflow since
  * the copy_payload bounds fix (kern/syscall/ipc.c), the C-bit
- * regeneration cases comply, and multi-item sends are atomic on hard
+ * regeneration cases comply (map/grant and string items alike), string
+ * items with any cacheability hint are delivered, compound strings are
+ * gathered, ctrl-xfer items are accepted iff c=1 (mask=0) and reserved
+ * types are rejected, and multi-item sends are atomic on hard
  * errors since the copy_payload two-phase delivery fix (issue #51).
  * None of these cases hangs the current kernel.
  *
@@ -49,12 +55,17 @@
 #define LABEL_ATOMIC_PROBE 0x20Du
 #define LABEL_ATOMIC_VERIFY 0x20Eu
 
-#define PAYCTL_SENDS 9
+#define PAYCTL_SENDS 12
 
 static const unsigned char expected_string[] =
     "BradypOS-payload"; /* 17 bytes incl. NUL; only the first 16 are compared */
 static unsigned char src_buf[64] = "BradypOS-payload";
 static unsigned char rcv_buf[64];
+/* Additional receive buffers for case 13 (string_items_br_exhausted):
+ * the message carries four string items and the receiver provides three
+ * buffer descriptors, each pointing at a distinct buffer. */
+static unsigned char rcv_buf2[64];
+static unsigned char rcv_buf3[64];
 
 static L4_thread_id child;
 
@@ -79,6 +90,19 @@ static struct payload_msg_spec specs[PAYCTL_SENDS] = {
     {0, 0, 0, 0},
     {0, 0, 0, 0},
     {0, 0, 0, 0},
+    /* 9: case 10d c_bit_string_item — s=1 + 64-byte rcv buffer (br2
+     * filled below); the map item in the same message is a same-AS
+     * no-op, so no recv window is needed */
+    {1, (64u << 10), 0, 16},
+    /* 10: case 13 string_items_br_exhausted — s=1 with THREE buffer
+     * descriptors (br1..br6, ptrs filled below); the message carries
+     * FOUR string items. expected_len=4: the first item's 4 bytes
+     * ("Brad") must NOT arrive (failed sends are atomic) */
+    {1, (64u << 10), 0, 4, (64u << 10), 0, (64u << 10), 0},
+    /* 11: case 14 string_scatter_buffer_unsupported — s=1, buffer
+     * descriptor with the compound (scatter) bit 9 set; br2 filled
+     * below */
+    {1, ((64u << 10) | (1u << 9)), 0, 16},
 };
 
 static void payctl_child_fn(void *arg)
@@ -379,13 +403,116 @@ static void case_c_bit_last_set(void)
      * requires the receiver to see (1,0) — the current kernel delivers
      * (1,1) verbatim. */
     run_c_bit_variant(1u, 1u);
+}
 
-    /* The child served all 9 messages and returned; collect its completion
-     * message and delete it so the framework's leak check stays clean. */
+/* ------------------------------------------------------------------ */
+/* Case 10d: c_bit_string_item — C-bit regeneration on string items    */
+/* ------------------------------------------------------------------ */
+static void case_c_bit_string_item(void)
+{
+    /* Spec p.51: the kernel regenerates the receiver-side C bits for
+     * ALL typed items, not just map/grant items. A string item followed
+     * by a map item (t=4, sender C bits (1,1)) must arrive with C bits
+     * (1,0): the string item is not last, the map item is. The map item
+     * is a same-AS no-op (spec §5.2) but is still delivered. */
+    const struct L4_map_item item =
+        L4_map_item(test_fpage(), (unsigned)src_buf);
+    unsigned words[2];
+    memcpy(words, &item, sizeof(words));
+    L4_load_mr(1, (16u << 10) | 1u); /* string item, sender C=1 */
+    L4_load_mr(2, (unsigned)src_buf);
+    L4_load_mr(3, words[0] | 1u); /* map item, sender C=1 */
+    L4_load_mr(4, words[1]);
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 4u, LABEL_CBIT);
+    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 0u,
+                    "c-bit-string: send returned E=1");
+    ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u,
+                    "c-bit-string: receiver got E=1");
+    ITEST_CHECK_MSG(payload_tag_t(res.child_tag_raw) == 4u,
+                    "c-bit-string: receiver tag t != 4");
+    ITEST_CHECK_MSG(payload_item_c(res.child_mr[0]) == 1u,
+                    "c-bit-string: string item C bit != 1 (not last, spec "
+                    "p.51)");
+    ITEST_CHECK_MSG(res.child_mr[1] == (unsigned)rcv_buf,
+                    "c-bit-string: string item does not point at the rcv "
+                    "buffer");
+    ITEST_CHECK_MSG(res.bytes_match == 1u,
+                    "c-bit-string: string bytes not delivered");
+    ITEST_CHECK_MSG(payload_item_c(res.child_mr[2]) == 0u,
+                    "c-bit-string: map item C bit != 0 (last item, spec "
+                    "p.51)");
+    ITEST_CHECK_MSG((res.child_mr[2] & ~1u) == (words[0] & ~1u) &&
+                        res.child_mr[3] == words[1],
+                    "c-bit-string: map item words not delivered intact");
+}
+
+/* ------------------------------------------------------------------ */
+/* Case 13: string_items_br_exhausted — BR file bound                   */
+/* ------------------------------------------------------------------ */
+static void case_string_items_br_exhausted(void)
+{
+    /* Four string items (t=8) but the receiver provided only THREE
+     * buffer string descriptors (BR1..BR6; BR0 is the acceptor and the
+     * BR file has L4_BR_COUNT=8 words, include/l4/utcb.h). The fourth
+     * item has no buffer descriptor left: message overflow (spec p.68
+     * e=4 "not enough buffer string items are present"), and nothing
+     * may be delivered (a failed send is atomic). Without the kernel's
+     * BR bounds check the fourth item would read br[7] and br[8] —
+     * br[8] lies past the BR file (out-of-bounds read). */
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        L4_load_mr(1 + 2 * i, 4u << 10); /* length 4, hh=00, C=0 */
+        L4_load_mr(2 + 2 * i, (unsigned)(src_buf + 4 * i));
+    }
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 8u, LABEL_STR);
+    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
+                    "br-exhausted: send did not fail (spec p.68 e=4)");
+    ITEST_CHECK_MSG(payload_err_e(res.send_error_raw) == 4u,
+                    "br-exhausted: sender error code != 4 (spec p.68)");
+    ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
+                    "br-exhausted: receiver did not get E=1");
+    ITEST_CHECK_MSG(payload_err_defined(res.child_error_raw),
+                    "br-exhausted: undefined receiver error code");
+    ITEST_CHECK_MSG(res.bytes_match == 0u,
+                    "br-exhausted: first string item was delivered despite "
+                    "the failed send (atomicity)");
+}
+
+/* ------------------------------------------------------------------ */
+/* Case 14: string_scatter_buffer_unsupported                          */
+/* ------------------------------------------------------------------ */
+static void case_string_scatter_buffer_unsupported(void)
+{
+    /* The receiver's buffer string descriptor has the compound bit
+     * (bit 9) set — a scatter buffer (compound receiver string item,
+     * spec §5.5). Scatter buffers are not implemented (SPEC-SILENT);
+     * asserted: the IPC terminates with E=1 + a defined error code
+     * instead of panicking, and nothing is delivered. */
+    L4_load_mr(1, 16u << 10); /* simple 16-byte string item */
+    L4_load_mr(2, (unsigned)src_buf);
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 2u, LABEL_STR);
+    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
+                    "scatter-buffer: send did not fail — unsupported "
+                    "receiver buffer must be rejected cleanly (SPEC-SILENT)");
+    ITEST_CHECK_MSG(payload_err_defined(res.send_error_raw),
+                    "scatter-buffer: undefined sender error code");
+    ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
+                    "scatter-buffer: receiver did not get E=1");
+    ITEST_CHECK_MSG(payload_err_defined(res.child_error_raw),
+                    "scatter-buffer: undefined receiver error code");
+    ITEST_CHECK_MSG(res.bytes_match == 0u,
+                    "scatter-buffer: bytes were delivered");
+
+    /* The child served all twelve messages and returned; collect its
+     * completion message and delete it so the framework's leak check
+     * stays clean. */
     const int code = itest_thread_join(1);
-    ITEST_CHECK_MSG(code == 0, "c-bit: child exit code != 0");
+    ITEST_CHECK_MSG(code == 0, "payctl: child exit code != 0");
     ITEST_CHECK_MSG(itest_thread_delete(1),
-                    "c-bit: thread-control delete failed");
+                    "payctl: thread-control delete failed");
 }
 
 /* ------------------------------------------------------------------ */
@@ -794,15 +921,20 @@ void itest_suite_main(void)
     /* Fill in the spec-table words that need runtime addresses. Message
      * order must match the send order of the cases above. */
     const L4_acceptor_t map_acc = L4_map_grant_items(test_fpage());
-    specs[0].br0 = map_acc.raw;       /* case 1 */
-    specs[1].br2 = (unsigned)rcv_buf; /* case 2 */
-    specs[2].br2 = (unsigned)rcv_buf; /* case 3 */
-    specs[3].br0 = map_acc.raw;       /* case 8a */
-    specs[4].br0 = map_acc.raw;       /* case 8b */
-    specs[5].br0 = map_acc.raw;       /* case 9 */
-    specs[6].br0 = map_acc.raw;       /* case 10a */
-    specs[7].br0 = map_acc.raw;       /* case 10b */
-    specs[8].br0 = map_acc.raw;       /* case 10c */
+    specs[0].br0 = map_acc.raw;         /* case 1 */
+    specs[1].br2 = (unsigned)rcv_buf;   /* case 2 */
+    specs[2].br2 = (unsigned)rcv_buf;   /* case 3 */
+    specs[3].br0 = map_acc.raw;         /* case 8a */
+    specs[4].br0 = map_acc.raw;         /* case 8b */
+    specs[5].br0 = map_acc.raw;         /* case 9 */
+    specs[6].br0 = map_acc.raw;         /* case 10a */
+    specs[7].br0 = map_acc.raw;         /* case 10b */
+    specs[8].br0 = map_acc.raw;         /* case 10c */
+    specs[9].br2 = (unsigned)rcv_buf;   /* case 10d */
+    specs[10].br2 = (unsigned)rcv_buf;  /* case 13, buffer 1 */
+    specs[10].br4 = (unsigned)rcv_buf2; /* case 13, buffer 2 */
+    specs[10].br6 = (unsigned)rcv_buf3; /* case 13, buffer 3 */
+    specs[11].br2 = (unsigned)rcv_buf;  /* case 14 */
 
     child = itest_thread_spawn(1, payctl_child_fn, (void *)L4_my_global_id());
     if (child == L4_NILTHREAD)
@@ -822,6 +954,10 @@ void itest_suite_main(void)
         {"c_bit_correct", case_c_bit_correct},
         {"c_bit_all_clear", case_c_bit_all_clear},
         {"c_bit_last_set", case_c_bit_last_set},
+        {"c_bit_string_item", case_c_bit_string_item},
+        {"string_items_br_exhausted", case_string_items_br_exhausted},
+        {"string_scatter_buffer_unsupported",
+         case_string_scatter_buffer_unsupported},
         {"atomic_malformed_item", case_atomic_malformed_item},
         {"atomic_budget_item", case_atomic_budget_item},
     };

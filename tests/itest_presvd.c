@@ -14,11 +14,10 @@
  * (e=1..7, spec p.67-68); never a hang, never a crash, never an
  * out-of-bounds access. The owner decides the exact expected error code.
  *
- * The current kernel hangs forever on Reserved items (copy_payload's
- * switch has no case for type-field value 7 and no default case —
- * kern/syscall/ipc.c), a robustness deviation this test exists to detect.
- * The hang wedges the whole machine, so this suite is isolated in its own
- * binary.
+ * Before the typed-item rework in kern/syscall/ipc.c the kernel had no
+ * case for type-field value 7 and silently skipped Reserved items (the
+ * send succeeded); it now rejects them with E=1 + a defined error code
+ * (message overflow), so the IPC always terminates cleanly.
  */
 
 #include "payload_common.h"
