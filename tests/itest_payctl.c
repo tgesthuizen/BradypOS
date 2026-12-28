@@ -16,9 +16,11 @@
  *   10c c_bit_last_set          SPEC-MANDATED  (p.51 C bits)
  *
  * One child thread receives all 9 messages (see payload_common.h for the
- * blocking request-response protocol). On the current kernel cases 8a, 9,
- * 10b and 10c deviate from the spec and FAIL; cases 1, 2, 3, 8b and 10a
- * comply and PASS. None of these cases hangs the current kernel.
+ * blocking request-response protocol). All 9 cases PASS on the current
+ * kernel: the MR-file boundary (8a) and odd-t (9) messages are rejected
+ * with E=1 + message overflow since the copy_payload bounds fix
+ * (kern/syscall/ipc.c), and the C-bit regeneration cases comply. None of
+ * these cases hangs the current kernel.
  *
  * NOTE on the suite name: binary names must be at most 15 characters —
  * the romfs driver (lib/romfs/romfs.c) reads only the first 16 bytes of
@@ -202,11 +204,12 @@ static void case_mr_file_boundary_16(void)
      * This send claims u=14, t=2 => 1+u+t = 17 words, but only 16 MRs
      * exist (tag + MR1..MR15). The 16th payload word (MR16) aliases BR0 in
      * this implementation's UTCB layout (mr[16] is immediately followed by
-     * br[8], include/l4/utcb.h); writing it is part of the demonstration.
-     * The current kernel's bounds check is `payload_size > L4_MR_COUNT`
-     * (16 > 16 is false), so it silently accepts and transfers MR16 — an
-     * out-of-bounds read on the sender side and an out-of-bounds write
-     * into the receiver's BR0 (detected via the BR0 sentinel). */
+     * br[8], include/l4/utcb.h); writing it would clobber the receiver's
+     * acceptor. The kernel rejects the send (copy_payload bounds check:
+     * u+t must fit into MR1..MR15); the BR0 sentinel below verifies no
+     * out-of-bounds write happened. Before the bounds fix the kernel
+     * silently accepted and transferred MR16 — an out-of-bounds read on
+     * the sender side and an out-of-bounds write into the receiver's BR0. */
     const struct L4_map_item item =
         L4_map_item(test_fpage(), (unsigned)src_buf);
     unsigned item_words[2];
@@ -277,9 +280,10 @@ static void case_odd_t(void)
      * kernel must either reject the message (E=1 + defined error code,
      * spec p.67-68) or bound the transfer to the declared typed section
      * (receiver t <= 1) — it must not read or transfer words beyond
-     * MR u+t. The current kernel reads MR2 anyway (its typed loop reads
-     * two words per item without checking the item fits into the declared
-     * t words) and reports t=2 to the receiver. */
+     * MR u+t. The kernel now rejects odd t up front (copy_payload:
+     * typed items are two words each), satisfying the "rejected" branch.
+     * Before that fix the typed loop read MR2 anyway and reported t=2 to
+     * the receiver. */
     const struct L4_map_item item =
         L4_map_item(test_fpage(), (unsigned)src_buf);
     unsigned item_words[2];

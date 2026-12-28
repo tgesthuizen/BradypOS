@@ -8,16 +8,6 @@
 #
 # Format: suite.case  (one per line, '#' comments and blank lines ignored)
 
-# --- itest_payctl: IPC payload control (MR boundary / malformed tags) ---
-
-# Kernel accepts u+t=16 (words beyond the 64-byte MR file); spec p.51/p.65
-# says such a send must be rejected.
-itest_payctl.mr_file_boundary_16
-
-# Kernel neither rejects nor bounds a message with odd t=1 (malformed typed
-# section); spec p.51 requires rejection or bounding to the declared section.
-itest_payctl.odd_t
-
 # --- itest_pshint: string item cache hint ---
 
 # String bytes with hh!=00 cache hint are not delivered like hh=00;

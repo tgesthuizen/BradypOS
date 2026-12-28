@@ -90,7 +90,15 @@ static void parse(L4_thread_id romfs_server, const char *str_start,
                         map(romfs_server, file_fd, 0, file_stat.size);
                     if (!L4_is_nil_fpage(exe_mapping.fpage))
                     {
-                        load_executable(exe_mapping.addr);
+                        /* Pass the program's file name (the last path
+                         * component) for driver-specific MMIO mappings. */
+                        char name_buf[VFS_PATH_MAX];
+                        size_t name_len = (size_t)(pos - str_start);
+                        if (name_len >= sizeof(name_buf))
+                            name_len = sizeof(name_buf) - 1;
+                        memcpy(name_buf, str_start, name_len);
+                        name_buf[name_len] = '\0';
+                        load_executable(exe_mapping.addr, name_buf);
                     }
                 }
                 if (dir_fd != ROOT_FD)

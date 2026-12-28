@@ -9,17 +9,30 @@
 #include <l4/thread.h>
 #include <stddef.h>
 
+/* True when `page` fully contains [object_base, object_base+object_size).
+ * All arithmetic is 64-bit: 32-bit sums wrap (e.g. object_base == -1,
+ * the "don't change" sentinel userspace passes), which used to make the
+ * containment check pass for almost any fpage. Fpages whose size
+ * exceeds the address space (s + 9 > 31, where L4_size's shift is
+ * undefined) never contain anything. */
 bool fpage_contains_object(L4_fpage_t page, void *object_base,
                            size_t object_size)
 {
     /* Overflow-safe containment check: the object must lie entirely
-     * inside the fpage. Written without ever forming page_base +
-     * page_size or obj_base + object_size, so a wraparound cannot make
-     * an out-of-range object pass. A nil fpage contains nothing. */
+     * inside the fpage. A nil fpage contains nothing, and fpages whose
+     * size exceeds the address space (size_log2 > 31, where L4_size's
+     * shift would be undefined -- note L4_complete_address_space
+     * encodes s = 0x3F) never contain anything; fail closed. Written
+     * without ever forming page_base + page_size or obj_base +
+     * object_size, so a wraparound cannot make an out-of-range object
+     * pass. */
     if (L4_is_nil_fpage(page))
         return false;
+    const unsigned size_log2 = L4_size_log2(page);
+    if (size_log2 > 31)
+        return false;
     const unsigned page_base = L4_address(page);
-    const unsigned page_size = L4_size(page);
+    const unsigned page_size = 1u << size_log2;
     const unsigned obj_base = (unsigned)object_base;
     if (obj_base < page_base)
         return false;
@@ -28,8 +41,45 @@ bool fpage_contains_object(L4_fpage_t page, void *object_base,
     return obj_base - page_base <= page_size - object_size;
 }
 
+/* Privilege check for thread_control operations. Kernel threads
+ * (as == NULL) and threads of privileged address spaces (the root
+ * task) are trusted; every other caller is unprivileged. Unprivileged
+ * callers must not be able to move threads into or out of privileged
+ * address spaces or delete privileged threads: with the MPU, a
+ * privileged address space means full hardware access (PRIVDEFENA
+ * background region), so joining root's AS would be a trivial
+ * privilege escalation. (L4 X.2 specifies no authorization for
+ * ThreadControl; BradypOS adds this boundary because address spaces
+ * are now protection domains.) */
+static bool caller_is_privileged(void)
+{
+    return caller->as == NULL || caller->as->privileged;
+}
+
+/* Privilege class of a thread: threads of privileged address spaces
+ * and genuine kernel threads (as == NULL with a low thread number)
+ * are privileged. A user-numbered thread with as == NULL is merely
+ * UNASSIGNED (created via the dest==space_specifier path before
+ * space_control assigns its AS); it is not privileged -- it cannot
+ * run until an AS is assigned (the TS_ACTIVE invariant). */
+static bool thread_is_privileged(const struct tcb_t *tcb)
+{
+    if (tcb->as != NULL)
+        return tcb->as->privileged;
+    return L4_thread_no(tcb->global_id) < L4_USER_THREAD_START;
+}
+
 static void syscall_thread_control_delete(unsigned *sp, struct tcb_t *dest_tcb)
 {
+    /* Authorization first: an unprivileged caller gets a clean error,
+     * not the root-exited panic below. */
+    if (!caller_is_privileged() && thread_is_privileged(dest_tcb))
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_privilege;
+        unblock_caller();
+        return;
+    }
     if (dest_tcb == get_root_tcb())
     {
         panic("The root thread exited!\n");
@@ -40,7 +90,7 @@ static void syscall_thread_control_delete(unsigned *sp, struct tcb_t *dest_tcb)
      * against PendSV/SysTick preemption. Wrapped like the sites in
      * kern/syscall/ipc.c set_thread_state_threadmode(); see the concurrency
      * note there and in kern/include/kern/irq.h. (The other
-     * delete_thread() caller, the HardFault handler in kern/memory.c,
+     * delete_thread() caller, the HardFault handler in kern/fault.c,
      * needs no wrap: HardFault is synchronous to the faulting context,
      * so it only ever suspends the faulting thread itself -- userspace
      * code, never a half-finished kernel heap op -- and a fault inside
@@ -68,8 +118,23 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     struct tcb_t *scheduler_tcb = NULL;
     if (!space_specifier_tcb || space_specifier_tcb->as == NULL)
     {
+        /* Nonexistent space specifier, or a thread without an address
+         * space (kernel threads): both are invalid space specifiers.
+         * The as==NULL check also prevents the NULL dereference below
+         * and stops a modify from moving a thread into the privileged
+         * as==NULL "kernel thread" class. */
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_invalid_space;
+        return;
+    }
+    if (!caller_is_privileged() &&
+        (space_specifier_tcb->as->privileged || thread_is_privileged(dest_tcb)))
+    {
+        /* Unprivileged callers may not move threads into or out of
+         * privileged address spaces (privilege escalation / DoS on the
+         * root task). */
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_privilege;
         return;
     }
 
@@ -159,6 +224,15 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_invalid_space;
+        return;
+    }
+    if (!caller_is_privileged() && space_control_tcb != NULL &&
+        space_control_tcb->as->privileged)
+    {
+        /* Unprivileged callers may not create threads directly in a
+         * privileged address space (privilege escalation). */
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_privilege;
         return;
     }
     struct tcb_t *scheduler_tcb = NULL;

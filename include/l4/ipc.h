@@ -34,6 +34,23 @@ enum L4_msg_tag_flags
 
 #define L4_NILTAG ((L4_msg_tag_t){.raw = 0})
 
+/* L4 X.2 §7.3 (p. 82) pagefault protocol. The kernel generates a
+ * pagefault IPC to the faulting thread's pager with tag u=2, t=0 and
+ * the label field (bits 16..31 of MR0) carrying -2 in its top 12 bits
+ * plus the fault reason rwx in the low nibble (r=bit 2, w=bit 1, x=bit
+ * 0 of the nibble -- the same order as fpage rights). MR1 holds the
+ * fault address, MR2 the faulting user-level IP. The pager replies
+ * with u=0, t=2 and a map/grant item in MR1..2. */
+#define L4_PAGEFAULT_LABEL_MASK 0xFFF0u
+#define L4_PAGEFAULT_LABEL 0xFFE0u
+#define L4_PAGEFAULT_REASON(tag) ((tag).label & 0x7u)
+
+inline bool L4_is_pagefault_tag(L4_msg_tag_t tag)
+{
+    return (tag.label & L4_PAGEFAULT_LABEL_MASK) == L4_PAGEFAULT_LABEL &&
+           tag.u == 2 && tag.t == 0;
+}
+
 inline bool L4_is_msg_tag_eq(L4_msg_tag_t lhs, L4_msg_tag_t rhs)
 {
     return lhs.raw == rhs.raw;

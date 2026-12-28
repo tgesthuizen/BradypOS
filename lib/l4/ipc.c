@@ -2,6 +2,7 @@
 
 bool L4_msg_tag_eq(L4_msg_tag_t lhs, L4_msg_tag_t rhs);
 bool L4_msg_tag_ne(L4_msg_tag_t lhs, L4_msg_tag_t rhs);
+bool L4_is_pagefault_tag(L4_msg_tag_t tag);
 
 unsigned L4_untyped_words(L4_msg_tag_t tag);
 unsigned L4_typed_words(L4_msg_tag_t tag);

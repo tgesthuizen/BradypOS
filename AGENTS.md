@@ -17,6 +17,50 @@ programs.
 - `usr/root`: Source code for the init process
 - `boot`: Directory of the boot loader
 
+## MPU support (PMSAv6)
+
+The kernel enforces address-space protection with the RP2040 Cortex-M0+
+MPU (ARMv6-M PMSAv6, 8 regions, ARM DDI0419E B3.5). Design, L4 behavior
+mapping and known MVP deviations: `docs/mpu-design.md`. Key facts:
+
+- `kern/mpu.c` detects the MPU (MPU_TYPE.DREGION + an MPU_CTRL
+  write/readback check, so emulators that return 0xffffffff for
+  unimplemented registers are detected as "no MPU") and programs one
+  naturally aligned power-of-two region per address-space mapping
+  (`struct as_mapping` in `kern/memory.c`, max 8 per AS) on every
+  context switch (`switch_context` in `kern/thread.c`), before the
+  exception return.
+- Unprivileged ASes run with CONTROL.nPRIV=1; kernel threads and root's
+  AS are privileged (MPU PRIVDEFENA background region gives them full
+  access). With no MPU detected, everything stays privileged -- the
+  pre-MPU behavior.
+- MPU faults arrive as HardFault; `kern/fault.c` classifies them
+  (fetch faults use the stacked PC; data-fault addresses are recovered
+  by decoding the Thumb load/store -- ARMv6-M has no fault-address
+  register) and generates the L4 X.2 §7.3 pagefault IPC to the
+  thread's pager (MR0 tag with rwx reason bits, MR1 fault address, MR2
+  faulting IP). Root's default pager policy is record-and-delete.
+- Map/grant items apply their address-space side effects on delivery
+  (`apply_map_item` in `kern/syscall/ipc.c`); `L4_unmap` revokes
+  mappings (f=1 also revokes in the caller's own AS, per L4 X.2 §4.2).
+- A pager can resolve a pagefault by replying with a map/grant item
+  (u=0, t=2): the kernel applies the mapping to the faulter's AS and
+  resumes it at its stacked PC. The faulter must be in a different AS
+  than the pager (same-AS maps are spec no-ops), so unprivileged
+  pagers get a bounded `space_control` self-service case: they may
+  initialize the AS of a thread they created (pager == caller) when it
+  is still unassigned, with the UTCB area rights-bounded to memory the
+  caller already holds R|W on. Reconfiguring a live AS stays
+  privileged-only (root).
+- Device drivers get their MMIO windows mapped by root at load time
+  (`driver_mmios` in `usr/root/exec.c`). Windows are 16 KiB because the
+  rp2040_utils mmio helpers use the RP2040 atomic register aliases at
+  peripheral+0x1000/+0x2000/+0x3000.
+- Tests: `tests/itest_mpu.c` (run with
+  `tests/run-integration-tests.sh --mpu` on an MPU-enforcing target --
+  real hardware or rp2040js with `tests/emulator/rp2040js-mpu.patch`
+  applied; see `tests/README.md`, "MPU enforcement tests").
+
 ## Documentation
 
 Right now, documentation is not checked into `git`.
@@ -227,22 +271,19 @@ Program properties:
   malloc sources are excluded from the libc build to avoid duplicate
   symbols. `_sbrk` always fails with `ENOMEM` -- sbrk's contiguous
   growth cannot be provided; use malloc/mmap.
-- **malloc works**: root's `ROOT_ALLOC_MEM` reply carries a two-word
-  grant item (L4 X.2 p. 51: tag `u=0, t=2`; §5.3 grant semantics) and
-  the kernel's `copy_payload` (`kern/syscall/ipc.c`) delivers map/grant
-  items as their two MR words (with the receiver-side C bit
-  regenerated). Since the RP2040 has no MMU, the §5.3 mapping side
-  effect is not observable — delivery of the item words is the entire
-  implementable semantics, and it is what root's page protocol needs.
-  Consequently `malloc`/`calloc`/`realloc`/`free`, `fopen` and buffered
-  printf all work in standard programs (verified by the `itest_libc`
-  memory cases). Caveats: allocation is page-granular (512-byte pages,
-  so small allocations round up), `_sbrk` always fails with `ENOMEM`,
-  and root's reclaim of a dead child's pages on exit is limited —
-  long spawn/exit cycles can accumulate SRAM pages (known issue,
-  see the sequential-distribution notes in `tests/README.md`).
-  `setvbuf` remains available when a program wants a fixed stdio
-  buffer.
+- **malloc/mmap grant delivery**: root's `ROOT_ALLOC_MEM` reply is
+  spec-correct (L4 X.2 p. 51: tag `u=0, t=2`, two-word grant item at
+  MR 1..2; §5.3 grant semantics) and the kernel delivers it
+  (`copy_payload` -> `apply_map_item` in `kern/syscall/ipc.c` maps the
+  granted fpage into the receiver's address space, programmed as an MPU
+  region on context switch), so `malloc`/`calloc`/`realloc`/`free`,
+  `fopen` and buffered printf all work in standard programs (verified by
+  the `itest_libc` memory cases). Caveats: allocation is page-granular
+  (512-byte pages, so small allocations round up), `_sbrk` always fails
+  with `ENOMEM`, and root's reclaim of a dead child's pages on exit is
+  limited -- long spawn/exit cycles can accumulate SRAM pages (known
+  issue, see the sequential-distribution notes in `tests/README.md`).
+  `setvbuf` remains available when a program wants a fixed stdio buffer.
 - Standard programs must **not** link `libstring` or the `l4` target
   (newlib provides its own string/memory functions and the L4 wrapper
   externals are compiled into `lib/newlib-bradypos` directly --

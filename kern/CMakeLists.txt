@@ -18,12 +18,14 @@ set(KERN_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/version.ld")
 add_executable(
   kern
   debug.c
+  fault.c
   interrupts.c
   irq.c
   kalarm.c
   kip.s
   main.c
   memory.c
+  mpu.c
   platform.c
   softirq.c
   start.s

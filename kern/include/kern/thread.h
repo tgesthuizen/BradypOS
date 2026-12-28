@@ -4,6 +4,7 @@
 #include <kern/kalarm.h>
 #include <l4/thread.h>
 #include <l4/utcb.h>
+#include <stdbool.h>
 
 enum thread_state_t
 {
@@ -77,6 +78,13 @@ struct tcb_t
 
     L4_thread_id ipc_from;
     struct kalarm_event kevent;
+
+    /* Set while the thread is parked in a kernel-generated pagefault
+     * IPC (L4 X.2 §7.3): the thread looks like a blocked sender to its
+     * pager (TS_SEND_BLOCKED) and then like a blocked receiver awaiting
+     * the pager's map/grant reply (TS_RECV_BLOCKED). The IPC path
+     * diverts such threads from the normal receive-phase handling. */
+    bool fault_ipc;
 
     struct tcb_t *next_sibling;
     struct tcb_t *prev_sibling;

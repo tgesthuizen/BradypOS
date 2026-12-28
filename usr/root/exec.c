@@ -46,17 +46,30 @@ static int add_mapping(struct root_elf_load_state *state,
     return 0;
 }
 
+/* Smallest power of two >= value, at least 2^min_log2. */
+static unsigned pow2_log2_at_least(size_t value, unsigned min_log2)
+{
+    unsigned log2 = min_log2;
+    while (log2 < 31 && ((size_t)1 << log2) < value)
+        ++log2;
+    return log2;
+}
+
 static int elf_alloc_rw(void **location, size_t size, size_t align,
                         size_t align_offset, int perm, void *user)
 {
     (void)align;
-    (void)align_offset;
-    (void)perm;
     struct root_elf_load_state *state = user;
-    const size_t actual_size = size + align_offset;
-    const size_t num_pages =
-        actual_size / 512 + ((actual_size & (512 - 1)) != 0);
-    void *const addr = alloc_pages(num_pages);
+    /* MPU regions are naturally aligned power-of-two blocks: round the
+     * allocation up to a power of two and allocate it aligned to its
+     * size, so that the whole block maps as exactly one MPU region
+     * (docs/mpu-design.md). The segment itself sits at
+     * addr + align_offset inside the block. */
+    const size_t total = size + align_offset;
+    const unsigned log2 = pow2_log2_at_least(total, 9);
+    const size_t block_size = (size_t)1 << log2;
+    const size_t num_pages = block_size / 512;
+    void *const addr = alloc_pages_aligned(num_pages, log2);
     if (addr == NULL)
         return 1;
     /* Record the pages under the program's thread id so they are
@@ -68,7 +81,7 @@ static int elf_alloc_rw(void **location, size_t size, size_t align,
         return 1;
     }
     const struct L4_map_item map_item =
-        L4_map_item(L4_fpage_add_rights(L4_fpage((unsigned)addr, size),
+        L4_map_item(L4_fpage_add_rights(L4_fpage_log2((unsigned)addr, log2),
                                         elf_to_l4_perm(perm)),
                     (unsigned)addr);
     if (add_mapping(state, map_item) != 0)
@@ -84,10 +97,22 @@ static int elf_map(void **location, size_t offset, size_t size, size_t align,
     (void)align_offset;
     struct root_elf_load_state *const state = user;
     void *const addr = state->elf_base + offset;
-    const struct L4_map_item map_item =
-        L4_map_item(L4_fpage_add_rights(L4_fpage((unsigned)addr, size),
-                                        elf_to_l4_perm(perm)),
-                    (unsigned)addr);
+    /* The read-only segment is mapped straight from the romfs flash
+     * image. MPU regions are naturally aligned power-of-two blocks, so
+     * map the smallest power-of-two window that contains the segment
+     * (base aligned down, size rounded up until it fits). The window
+     * can over-cover neighboring romfs content read-only -- a
+     * documented MVP constraint (docs/mpu-design.md). */
+    unsigned log2 = pow2_log2_at_least(size, 9);
+    while (log2 < 31 &&
+           (((unsigned)addr & ((1u << log2) - 1)) + size > (1u << log2)))
+        ++log2;
+    if (((unsigned)addr & ((1u << log2) - 1)) + size > (1u << log2))
+        return 1; /* cannot be represented as one region */
+    const unsigned base = (unsigned)addr & ~((1u << log2) - 1);
+    const struct L4_map_item map_item = L4_map_item(
+        L4_fpage_add_rights(L4_fpage_log2(base, log2), elf_to_l4_perm(perm)),
+        (unsigned)addr);
     if (add_mapping(state, map_item) != 0)
         return 1;
     *location = addr;
@@ -101,16 +126,73 @@ static const struct libelf_ops elf_ops = {
     .symbol = NULL,
 };
 
+/* Known device drivers and the MMIO windows each needs mapped into its
+ * address space so that the unprivileged driver can reach its hardware
+ * (MVP mechanism; a proper L4 IO-fpage protocol is future work).
+ *
+ * Each window is 16 KiB, not 4 KiB: the rp2040_utils mmio helpers
+ * (mmio_set32/mmio_clear32/mmio_xor32/mmio_write_masked32) access the
+ * RP2040's atomic register aliases at peripheral_base + 0x1000 (XOR),
+ * + 0x2000 (SET) and + 0x3000 (CLR), which lie in the three pages
+ * following the peripheral's own page. All bases below are naturally
+ * aligned to 16 KiB and each window covers exactly one peripheral plus
+ * its aliases -- no neighboring peripheral is granted. The pl011 driver
+ * owns UART0 and drives it through the RESETS, IO_BANK0 (GPIO muxing)
+ * and PADS_BANK0 (pad controls) peripherals. */
+struct driver_mmio
+{
+    const char *name;
+    unsigned base;
+    unsigned size_log2;
+};
+
+static const struct driver_mmio driver_mmios[] = {
+    {"pl011", 0x40034000u, 14}, /* UART0 + atomic aliases, RW + XN */
+    {"pl011", 0x4000c000u, 14}, /* RESETS + atomic aliases, RW + XN */
+    {"pl011", 0x40014000u, 14}, /* IO_BANK0 + atomic aliases, RW + XN */
+    {"pl011", 0x4001c000u, 14}, /* PADS_BANK0 + atomic aliases, RW + XN */
+};
+
+static const char *path_basename(const char *path)
+{
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p)
+    {
+        if (*p == '/')
+            base = p + 1;
+    }
+    return base;
+}
+
+/* Send one map item to the (not yet started) child thread. The child
+ * is TS_ACTIVE with root as its pager, so the kernel delivers the
+ * message through the pager-message path; the child's acceptor
+ * (initialized by the kernel's write_utcb) accepts mappings into the
+ * complete address space. */
+static int send_map_item(L4_thread_id program_id, struct L4_map_item item)
+{
+    item.c = 0;
+    L4_load_map_item(1, &item);
+    __utcb.mr[0] = (L4_msg_tag_t){.u = 0, .t = 2, .flags = 0, .label = 1}.raw;
+    L4_thread_id from;
+    const L4_msg_tag_t answer_tag =
+        L4_ipc(program_id, L4_NILTHREAD,
+               L4_timeouts(L4_zero_time, L4_zero_time), &from);
+    return L4_ipc_failed(answer_tag) ? 1 : 0;
+}
+
 /* Load an ELF executable from elf_base, create a new thread/address space
  * for it, map its segments, and start it via the pager start protocol.
  * Returns the new thread's global ID, or L4_NILTHREAD on failure.
  * The new thread's pager and scheduler are set to the root thread.
+ * `path` is the program's romfs path, used to select driver-specific
+ * MMIO mappings.
  *
  * All pages allocated for the program (RW segment pages via
  * elf_alloc_rw) are recorded under the program's thread id and reclaimed
  * on every failure path below; on success they are reclaimed when the
  * program exits (root.c, ROOT_EXIT_NOTIFY). */
-L4_thread_id load_executable(unsigned char *elf_base)
+L4_thread_id load_executable(unsigned char *elf_base, const char *path)
 {
     const L4_thread_id program_id = L4_global_id(next_thread_no++, 1);
     // Load ELF file
@@ -227,6 +309,25 @@ L4_thread_id load_executable(unsigned char *elf_base)
         mem_reclaim_owner(program_id);
         return L4_NILTHREAD;
     }
+
+    /* Map MMIO pages for known device drivers (before the thread
+     * starts, so its regions are complete at the first context
+     * switch). */
+    const char *const name = path_basename(path);
+    for (unsigned i = 0; i < sizeof(driver_mmios) / sizeof(driver_mmios[0]);
+         ++i)
+    {
+        if (strcmp(name, driver_mmios[i].name) != 0)
+            continue;
+        const struct L4_map_item mmio_item = L4_map_item(
+            L4_fpage_add_rights(
+                L4_fpage_log2(driver_mmios[i].base, driver_mmios[i].size_log2),
+                L4_readable | L4_writable),
+            driver_mmios[i].base);
+        if (send_map_item(program_id, mmio_item) != 0)
+            return L4_NILTHREAD;
+    }
+
     // Pager start protocol, start the thread
     unsigned *const sp = (unsigned *)start_sp;
     sp[0] = utcb;

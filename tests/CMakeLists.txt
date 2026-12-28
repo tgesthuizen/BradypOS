@@ -90,6 +90,7 @@ set(ITEST_BINARIES
   itest_pcomp
   itest_kthread
   itest_kipc
+  itest_mpu
   itest_irq)
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})

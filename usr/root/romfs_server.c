@@ -539,17 +539,32 @@ static void handle_vfs_map(L4_thread_id from, L4_msg_tag_t msg_tag)
     const size_t file_addr =
         (unsigned)rootfs_base +
         romfs_file_content_offset(&romfs_ops, file_state->file_off, NULL);
-    const size_t mapping_addr = file_addr & ~(unsigned)(512 - 1);
-    const size_t mapping_size =
-        (file_state->file_info.size + (file_addr & (512 - 1)) + 512 - 1) &
-        ~(unsigned)(512 - 1);
+    /* The returned map item must describe a valid MPU region: a
+     * naturally aligned power-of-two window covering the whole file
+     * content. The smallest such window can over-cover neighboring
+     * romfs content read-only -- the same documented MVP constraint as
+     * root's ELF loader (usr/root/exec.c, docs/mpu-design.md). (The
+     * previous 512-granular L4_fpage() encoding produced bases that
+     * were not aligned to the fpage size and sizes rounded DOWN via
+     * floorlog2 -- invalid MPU regions that the kernel now rejects.) */
+    const size_t file_size = file_state->file_info.size;
+    unsigned log2 = 9;
+    while (log2 < 31 &&
+           ((file_addr & ((1u << log2) - 1)) + file_size > (1u << log2)))
+        ++log2;
+    if ((file_addr & ((1u << log2) - 1)) + file_size > (1u << log2))
+    {
+        make_ipc_error(EFAULT); /* cannot be represented as one region */
+        return;
+    }
+    const size_t mapping_addr = file_addr & ~(((size_t)1 << log2) - 1);
 
     L4_load_mr(
         VFS_MAP_RET_OP,
         (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = VFS_MAP_RET}.raw);
     L4_load_mr(VFS_MAP_RET_ADDR, file_addr);
     const struct L4_map_item map_item = L4_map_item(
-        L4_fpage_add_rights(L4_fpage(mapping_addr, mapping_size), perm),
+        L4_fpage_add_rights(L4_fpage_log2(mapping_addr, log2), perm),
         mapping_addr);
     L4_load_map_item(VFS_MAP_RET_MAP_ITEM, &map_item);
 }

@@ -1,6 +1,7 @@
 #include <kern/irq.h>
 #include <kern/platform.h>
 #include <kern/softirq.h>
+#include <kern/syscall.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 
@@ -10,15 +11,17 @@ struct softirq_entry_t
     void (*handler)();
 };
 
-extern void softirq_svc();
-
-/* Pending-softirq bitmask. Writers are SVC context (softirq_schedule)
- * and the external-IRQ ISR (softirq_pend), which cannot preempt each
- * other (SVC priority 1 vs IRQ priority 2; no svc instruction executes
- * in handler mode), and softirq_execute() clears bits under PRIMASK --
+/* Pending-softirq bitmask. Writers are SVC context (softirq_schedule),
+ * the external-IRQ ISR (softirq_pend) and the HardFault handler
+ * (which pends SIRQ_PAGEFAULT), which cannot preempt each other
+ * (SVC priority 1 vs IRQ priority 2; no svc instruction executes in
+ * handler mode), and softirq_execute() clears bits under PRIMASK --
  * so the read-modify-writes on this word are atomic in practice. */
 static volatile int softirq_pending;
-static void (*const softirq_func[SIRQ_LAST])() = {softirq_svc, softirq_irq};
+/* Indexed by enum softirq_type_t (SIRQ_SVC_CALL, SIRQ_PAGEFAULT,
+ * SIRQ_IRQ); keep in sync with the enum in kern/softirq.h. */
+static void (*const softirq_func[SIRQ_LAST])() = {
+    softirq_svc, softirq_pagefault, softirq_irq};
 
 void softirq_pend(enum softirq_type_t type) { softirq_pending |= 1 << type; }
 

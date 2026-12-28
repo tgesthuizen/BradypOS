@@ -1281,16 +1281,16 @@ aslist_announce_run(L4_utcb_t *utcb, L4_thread_id target)
  * [SP+12] = GOT base, installs r9 and branches to the C body.
  *
  * Entry and body live in the dedicated .text.aslist_peer input
- * subsection, which the linker keeps consecutive and 1024-byte
- * aligned; the case maps that single page into the foreign address
- * space as one fpage, so everything the runners execute -- including
- * the inlined SYS_IPC trap and any literal pools -- sits inside the
- * mapped page. The subsection must stay small enough to fit the fpage
- * window at runtime: the loader aligns load bases to 512 bytes only,
- * so the runtime section start is 512- but not necessarily 1024-
- * aligned, and the 1024-byte window then covers [start, start + 512).
- * The subsection is 348 bytes with this toolchain at -O0 (verified by
- * disassembly); keep it below 512 bytes. */
+ * subsection, which the linker keeps consecutive; the case maps the
+ * two 1024-byte fpages covering the subsection's start into the
+ * foreign address space, so everything the runners execute --
+ * including the inlined SYS_IPC trap and any literal pools -- sits
+ * inside the mapped pages. The load base of a read-only segment is
+ * its romfs file offset, which is only 16-byte aligned in general,
+ * so the subsection can start at any offset within its first
+ * 1024-byte page; two consecutive pages cover any subsection of up
+ * to 1024 bytes. The subsection is ~350 bytes with this toolchain
+ * at -O0 (verified by disassembly); keep it below 1024 bytes. */
 __attribute__((naked, section(".text.aslist_peer"), aligned(1024))) static void
 aslist_peer_entry(void)
 {
@@ -1641,20 +1641,29 @@ static void case_sibling_head_delete(void)
         goto out;
     }
 
-    /* Map the runner code page, both stack pages and the result page
+    /* Map the runner code pages, both stack pages and the result page
      * into AS3 (map items apply their side effects to the receiver's
      * AS; the runners share AS3, so one message to R1 suffices). The
      * peer entry and body share the dedicated .text.aslist_peer
-     * subsection (1024-byte aligned, kept consecutive by the linker),
-     * so one 1024-byte fpage covers everything they execute. */
+     * subsection (kept consecutive by the linker), but the loader
+     * places read-only segments straight from the romfs image at
+     * whatever alignment the romfs file offset happens to have -- NOT
+     * necessarily 512- or 1024-byte aligned -- so the subsection can
+     * straddle the 1024-byte window that contains its start. Map TWO
+     * consecutive 1024-byte fpages: a subsection of up to 1024 bytes
+     * starting anywhere in the first page always fits in the pair
+     * (the subsection is ~350 bytes with this toolchain at -O0). */
     const unsigned code_base = (unsigned)&aslist_peer_entry & ~0x3FFu;
     ITEST_CHECK_MSG((unsigned)&aslist_peer_run >= code_base &&
-                        (unsigned)&aslist_peer_run < code_base + 1024,
-                    "sibling_head_delete: peer body outside the code page");
-    const struct L4_map_item items[4] = {
+                        (unsigned)&aslist_peer_run < code_base + 2048,
+                    "sibling_head_delete: peer body outside the code pages");
+    const struct L4_map_item items[5] = {
         L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base, 10),
                                         L4_readable | L4_executable),
                     code_base),
+        L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base + 1024, 10),
+                                        L4_readable | L4_executable),
+                    code_base + 1024),
         L4_map_item(
             L4_fpage_add_rights(L4_fpage_log2((unsigned)aslist_stack1, 9),
                                 L4_readable | L4_writable),
@@ -1668,8 +1677,8 @@ static void case_sibling_head_delete(void)
                                 L4_readable | L4_writable),
             (unsigned)aslist_result),
     };
-    L4_set_msg_tag((L4_msg_tag_t){.u = 0, .t = 8, .flags = 0, .label = 1});
-    for (unsigned i = 0; i < 4; ++i)
+    L4_set_msg_tag((L4_msg_tag_t){.u = 0, .t = 10, .flags = 0, .label = 1});
+    for (unsigned i = 0; i < 5; ++i)
         L4_load_map_item(1 + 2 * i, &items[i]);
     L4_thread_id from;
     if (L4_ipc_failed(L4_ipc(r1_id, L4_NILTHREAD,
