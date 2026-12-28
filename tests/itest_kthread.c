@@ -37,6 +37,18 @@
  *   slot2's pending send. A global-id ping would not exercise the sibling
  *   list, and letting slot2 send after the parent recv-blocks would
  *   complete through slot2's send path instead -- both are avoided.
+ * - as_move_relink, sibling_recycle, sibling_head_delete (Gitea issue
+ *   #48, kern/thread.c delete_thread/create_thread, kern/memory.c
+ *   create_as, kern/syscall/thread_control.c modify path): the AS
+ *   sibling list was not maintained on thread delete / AS move --
+ *   as->first_thread went stale when the head was deleted, create_thread
+ *   left recycled TCBs with stale sibling pointers that delete_thread
+ *   then walked, and the modify path moved the AS reference without
+ *   relinking the thread into the new AS's list. All three cases probe
+ *   through L4_ANYLOCALTHREAD partner resolution, the only
+ *   userspace-observable operation that walks the sibling list (see the
+ *   section comment above the cases for the full description and the
+ *   fail-before modes).
  * - tcb_exhaustion (kern/syscall/thread_control.c create path): the old
  *   code did not check create_thread()'s NULL return and dereferenced NULL
  *   once all 16 TCB slots were used. The case raw-creates threads with
@@ -97,7 +109,9 @@
 #include "itest.h"
 #include <l4/errors.h>
 #include <l4/ipc.h>
+#include <l4/kip.h>
 #include <l4/schedule.h>
+#include <l4/space.h>
 #include <l4/thread.h>
 #include <l4/time.h>
 #include <stddef.h>
@@ -1103,6 +1117,654 @@ static void case_spawn_frame_write(void)
     ITEST_CHECK_MSG(probe_delete(t2), "spawn_frame_write: delete t2 failed");
 }
 
+/* AS sibling-list regression cases (Gitea issue #48)                       */
+/* ------------------------------------------------------------------------- */
+
+/* Issue #48: the address-space sibling list (as->first_thread, chained
+ * via tcb->next_sibling/prev_sibling -- the list the L4_ANYLOCALTHREAD
+ * and local-id IPC partner searches in kern/syscall/ipc.c walk) was not
+ * maintained correctly:
+ *
+ * - delete_thread unlinked the victim through its next/prev pointers
+ *   but never fixed up as->first_thread when the victim was the head,
+ *   and never cleared the victim's own pointers -- a freed TCB stayed
+ *   reachable from the list, and a recycled TCB carried stale links
+ *   that the next delete_thread walked, splicing unrelated lists.
+ * - create_thread did not initialize next_sibling/prev_sibling at all.
+ * - the thread_control modify path moved the AS reference on an
+ *   address-space change without unlinking the thread from the old
+ *   AS's list or linking it into the new one.
+ *
+ * The three cases below target exactly those violations. All probes go
+ * through L4_ANYLOCALTHREAD partner resolution, because that is the
+ * only userspace-observable operation that walks the sibling list (a
+ * global-id ping uses the sorted thread list instead and cannot see
+ * sibling-list corruption). Note that L4_unmap does NOT walk the
+ * sibling list (as_revoke_all scans the address-space pool), so an
+ * f=0 unmap cannot regression-test these bugs.
+ *
+ * Custom threads below use explicit UTCB addresses: the framework's
+ * L4_my_utcb() resolves the UTCB from the stack pointer
+ * (find_slot_by_sp), which only works for framework children on
+ * framework stacks. Their entry code is a tiny naked stub (argument
+ * pop, r9 setup, branch -- the same pattern as the framework's
+ * itest_thread_trampoline); all logic lives in C bodies that take the
+ * UTCB address as a parameter, plus one always-inline helper that
+ * replicates the L4_ipc() trap sequence (the wrapper itself is an
+ * out-of-line call at -O0, and L4_my_utcb()/L4_load_mr/L4_set_msg_tag
+ * are unusable with explicit UTCB addresses). The peer runners of
+ * sibling_head_delete execute in a foreign address space whose only
+ * mapped code is a single page, so their entry and body share the
+ * dedicated .text.aslist_peer subsection, which the linker keeps
+ * consecutive and 1024-byte aligned. sizeof(L4_utcb_t) == 140, so one
+ * 512-byte page holds three UTCBs at offsets 0/160/320 (the framework
+ * uses the same 160-byte stride inside the binary's __utcb page).
+ *
+ * Fail-before modes on the unfixed kernel (verified separately):
+ * as_move_relink and sibling_head_delete fail with clean IPC timeouts;
+ * sibling_recycle fails with a clean timeout as long as the filler
+ * deletes on the unfixed kernel do not corrupt the list first (those
+ * deletes walk stale pointers of recycled slots themselves -- a wedge
+ * via runner timeout is an acceptable fail mode there, the fixed
+ * kernel is deterministic because create_thread initializes the links
+ * and delete_thread only unlinks threads that belong to an AS). */
+
+#define LABEL_ASLIST_REQ 0xE4u
+#define LABEL_ASLIST_MAGIC 0x41u
+#define LABEL_ASLIST_PEER 0xE5u
+#define LABEL_ASLIST_PEER_MAGIC 0x42u
+
+/* UTCB stride inside a 512-byte UTCB page (matches ITEST_UTCB_STRIDE in
+ * tests/framework/itest.c). */
+#define ASLIST_UTCB_STRIDE 160u
+
+extern L4_utcb_t __utcb;
+
+/* UTCB pages for the foreign address spaces: 512-byte aligned static
+ * buffers inside this binary's rw segment, so the suite main holds R|W
+ * on them (required by the self-service space_control rights bound and
+ * by the map items below). */
+static unsigned char aslist_utcb_b[512] __attribute__((aligned(512)));
+static unsigned char aslist_utcb_c[512] __attribute__((aligned(512)));
+
+/* Stack for the as_move_relink thread (it runs in OUR address space
+ * after the move, so no map items are needed for it). */
+static unsigned char aslist_x_stack[256] __attribute__((aligned(8)));
+
+/* Runner pages for sibling_head_delete (mapped into the foreign AS via
+ * map items; the result page stays mapped in our AS as well, so the
+ * suite main reads the runners' status words directly). */
+static unsigned char aslist_stack1[512] __attribute__((aligned(512)));
+static unsigned char aslist_stack2[512] __attribute__((aligned(512)));
+static volatile unsigned aslist_result[128] __attribute__((aligned(512)));
+
+/* Raw SYS_IPC trap for the custom threads below, shaped like the
+ * probe section's probe_ipc() (explicit UTCB address, tag returned
+ * from mr[0]) but always_inline: at -O0 probe_ipc() is an out-of-line
+ * call, and the peer runner's code page is the only executable memory
+ * mapped into the foreign address space, so the runner bodies must
+ * contain the trap inline. The trap sequence itself is replicated
+ * from L4_ipc() (include/l4/ipc.h), whose wrapper is unusable here for
+ * the same reason and because L4_my_utcb() resolves the UTCB from the
+ * stack pointer. This is the only hardware fiddling in the runner
+ * bodies; all logic lives in C. */
+static inline __attribute__((always_inline)) L4_msg_tag_t
+aslist_sys_ipc(L4_utcb_t *utcb, L4_thread_id to, L4_thread_id from_specifier,
+               unsigned timeouts, L4_thread_id *from)
+{
+    register L4_thread_id r0 asm("r0") = to;
+    register L4_thread_id r1 asm("r1") = from_specifier;
+    register unsigned r2 asm("r2") = timeouts;
+    register L4_thread_id result asm("r0");
+    asm volatile("movs r7, %[SYS_IPC]\n\t"
+                 "svc #0\n\t"
+                 : "=l"(result)
+                 : [SYS_IPC] "i"(SYS_IPC), "0"(r0), "l"(r1), "l"(r2)
+                 : "r7", "memory");
+    *from = result;
+    L4_msg_tag_t tag;
+    tag.raw = utcb->mr[0];
+    return tag;
+}
+
+/* The kernel does not set r9 (the GOT base under -msingle-pic-base)
+ * for pager-started threads, so the entry stubs below install it from
+ * a stack argument before branching to the C bodies (any global
+ * access compiles to a GOT load via r9). The suite main reads its own
+ * r9 through the probe section's probe_get_got(). */
+static void aslist_announce_run(L4_utcb_t *utcb, L4_thread_id target)
+    __attribute__((noreturn, used));
+static void aslist_peer_run(L4_utcb_t *utcb, unsigned role,
+                            volatile unsigned *result)
+    __attribute__((noreturn, used));
+
+/* Entry stub for the as_move_relink announcer (starting code only):
+ * pops the stack arguments the suite main prepared -- [SP] = UTCB
+ * address, [SP+4] = target global id, [SP+8] = GOT base -- installs r9
+ * and branches to the C body. The kernel places the 8-word exception
+ * frame below the SP value passed to the pager start protocol, so the
+ * arguments sit at [SP] upwards after the exception return. The body
+ * never returns; the trailing loop is a safety net. */
+__attribute__((naked)) static void aslist_announce_entry(void)
+{
+    asm volatile("pop {r0, r1, r2}\n\t"
+                 "movs r9, r2\n\t"
+                 "bl %c[entry]\n\t"
+                 "b .\n\t"
+                 :
+                 : [entry] ""(aslist_announce_run));
+}
+
+/* C body of the as_move_relink announcer (all logic in C). Writes a
+ * LABEL_ASLIST_REQ tag with magic payload into its UTCB through the
+ * explicit UTCB pointer, sends it to the target with an L4_never send
+ * timeout (blocks send-blocked until the target receives), then parks
+ * receive-blocked from itself. */
+__attribute__((noreturn, used)) static void
+aslist_announce_run(L4_utcb_t *utcb, L4_thread_id target)
+{
+    const L4_msg_tag_t tag = {
+        .u = 1, .t = 0, .flags = 0, .label = LABEL_ASLIST_REQ};
+    utcb->mr[0] = tag.raw;
+    utcb->mr[1] = LABEL_ASLIST_MAGIC;
+
+    L4_thread_id from;
+    aslist_sys_ipc(utcb, target, L4_NILTHREAD, 0, &from);
+
+    for (;;)
+        aslist_sys_ipc(utcb, L4_NILTHREAD, utcb->global_id, 0, &from);
+}
+
+/* Entry stub for the anylocal peer runners of sibling_head_delete
+ * (starting code only): pops [SP] = UTCB address, [SP+4] = role
+ * (1 = sender, 2 = receiver), [SP+8] = result page address,
+ * [SP+12] = GOT base, installs r9 and branches to the C body.
+ *
+ * Entry and body live in the dedicated .text.aslist_peer input
+ * subsection, which the linker keeps consecutive and 1024-byte
+ * aligned; the case maps that single page into the foreign address
+ * space as one fpage, so everything the runners execute -- including
+ * the inlined SYS_IPC trap and any literal pools -- sits inside the
+ * mapped page. The subsection must stay small enough to fit the fpage
+ * window at runtime: the loader aligns load bases to 512 bytes only,
+ * so the runtime section start is 512- but not necessarily 1024-
+ * aligned, and the 1024-byte window then covers [start, start + 512).
+ * The subsection is 348 bytes with this toolchain at -O0 (verified by
+ * disassembly); keep it below 512 bytes. */
+__attribute__((naked, section(".text.aslist_peer"), aligned(1024))) static void
+aslist_peer_entry(void)
+{
+    asm volatile("pop {r0, r1, r2, r3}\n\t"
+                 "movs r9, r3\n\t"
+                 "bl %c[entry]\n\t"
+                 "b .\n\t"
+                 :
+                 : [entry] ""(aslist_peer_run));
+}
+
+/* C body of the anylocal peer runners (all logic in C). Both roles
+ * exchange one LABEL_ASLIST_PEER message via L4_ANYLOCALTHREAD with
+ * finite timeouts (IPC_TIMEOUT in the active direction, L4_never in
+ * the other; L4_timeouts() puts the send timeout in the high half) and
+ * write a status word into the result page (1/2 = success, 0xE1/0xE2 =
+ * failure), then park receive-blocked from themselves. The body must
+ * not call out-of-line functions, touch globals or use switch jump
+ * tables: the mapped code page is the only executable memory in the
+ * foreign address space. */
+__attribute__((noreturn, used, section(".text.aslist_peer"))) static void
+aslist_peer_run(L4_utcb_t *utcb, unsigned role, volatile unsigned *result)
+{
+    const L4_msg_tag_t tag = {
+        .u = 1, .t = 0, .flags = 0, .label = LABEL_ASLIST_PEER};
+    utcb->mr[0] = tag.raw;
+    utcb->mr[1] = LABEL_ASLIST_PEER_MAGIC;
+
+    L4_thread_id from;
+    if (role == 1)
+    {
+        /* Sender: send to L4_ANYLOCALTHREAD with a finite send
+         * timeout; success == no error indicator in the returned
+         * mr[0] tag. */
+        const L4_msg_tag_t got =
+            aslist_sys_ipc(utcb, L4_ANYLOCALTHREAD, L4_NILTHREAD,
+                           (unsigned)IPC_TIMEOUT.raw << 16, &from);
+        result[0] =
+            (got.flags & (1u << L4_ipc_flag_error_indicator)) ? 0xE1u : 1u;
+    }
+    else
+    {
+        /* Receiver: receive from L4_ANYLOCALTHREAD with a finite
+         * receive timeout; verify the tag and the magic payload. */
+        const L4_msg_tag_t got =
+            aslist_sys_ipc(utcb, L4_NILTHREAD, L4_ANYLOCALTHREAD,
+                           (unsigned)IPC_TIMEOUT.raw, &from);
+        const L4_msg_tag_t expect = {
+            .u = 1, .t = 0, .flags = 0, .label = LABEL_ASLIST_PEER};
+        result[1] =
+            (got.raw == expect.raw && utcb->mr[1] == LABEL_ASLIST_PEER_MAGIC)
+                ? 2u
+                : 0xE2u;
+    }
+
+    for (;;)
+        aslist_sys_ipc(utcb, L4_NILTHREAD, utcb->global_id, 0, &from);
+}
+
+/* Create an unassigned raw thread (dest == space_specifier) with us as
+ * scheduler and pager and a chosen UTCB address. Returns the global id
+ * or L4_NILTHREAD. */
+static L4_thread_id aslist_create_unassigned(unsigned thread_no, void *utcb)
+{
+    const L4_thread_id me = L4_my_global_id();
+    const L4_thread_id id = L4_global_id(thread_no, 1);
+    return L4_thread_control(id, id, me, me, utcb) == 1 ? id : L4_NILTHREAD;
+}
+
+/* Assign a first address space to the unassigned thread `owner` (which
+ * must have us as pager) through the unprivileged self-service
+ * space_control path (kern/syscall/space_control.c). `utcb_page` must
+ * be a 512-byte aligned buffer inside our rw segment. Returns true on
+ * success. */
+static bool aslist_make_as(L4_thread_id owner, unsigned char *utcb_page)
+{
+    const unsigned kip = (unsigned)L4_kernel_interface(NULL, NULL, NULL);
+    const L4_fpage_t kip_area =
+        L4_fpage_add_rights(L4_fpage_log2(kip, 10), L4_readable);
+    const L4_fpage_t utcb_area = L4_fpage_add_rights(
+        L4_fpage_log2((unsigned)utcb_page, 9), L4_readable | L4_writable);
+    unsigned old_ctrl = 0;
+    return L4_space_control(owner, 0, kip_area, utcb_area, L4_NILTHREAD,
+                            &old_ctrl) == 1;
+}
+
+/* Start a TS_ACTIVE thread whose pager is us via the pager start
+ * protocol (tag u=2, label=0, mr[1] = entry, mr[2] = SP). The kernel
+ * places the 8-word exception frame below mr[2], so the stack must have
+ * 32 bytes of headroom below the SP value passed here; the entry stub
+ * pops its arguments from [SP] upwards. */
+static bool aslist_start_thread(L4_thread_id tid, void *entry, unsigned *sp)
+{
+    L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
+    L4_load_mr(1, (unsigned)entry);
+    L4_load_mr(2, (unsigned)sp);
+    L4_thread_id from;
+    return !L4_ipc_failed(L4_ipc(
+        tid, L4_NILTHREAD, L4_timeouts(L4_zero_time, L4_zero_time), &from));
+}
+
+/* Case: as_move_relink -- the modify path must relink a thread into the
+ * new AS's sibling list on an address-space change.                    */
+/* ------------------------------------------------------------------------- */
+
+static void case_as_move_relink(void)
+{
+    const L4_thread_id me = L4_my_global_id();
+    const unsigned my_no = L4_thread_no(me);
+
+    /* B owns a fresh address space (AS2), created through the
+     * self-service space_control. B never runs. */
+    const L4_thread_id b_id =
+        aslist_create_unassigned(my_no + 0x140, aslist_utcb_b);
+    ITEST_CHECK_MSG(b_id != L4_NILTHREAD, "as_move_relink: create B failed");
+    if (b_id == L4_NILTHREAD)
+        return;
+    if (!aslist_make_as(b_id, aslist_utcb_b))
+    {
+        ITEST_CHECK_MSG(false, "as_move_relink: space_control B failed");
+        raw_delete(b_id);
+        return;
+    }
+
+    /* X is created IN AS2 (space specifier B, UTCB inside AS2's UTCB
+     * page) ... */
+    const L4_thread_id x_id = L4_global_id(my_no + 0x180, 1);
+    if (L4_thread_control(x_id, b_id, me, me, aslist_utcb_b + 160) != 1)
+    {
+        ITEST_CHECK_MSG(false, "as_move_relink: create X in AS2 failed");
+        raw_delete(b_id);
+        return;
+    }
+    /* ... then moved into OUR address space (space specifier us). The
+     * modify path must unlink X from AS2's sibling list and link it
+     * into ours; the old code moved only the AS reference. The UTCB
+     * moves to the framework slot-1 UTCB address inside our AS's UTCB
+     * fpage (no framework child is alive in this case, so the address
+     * is free). */
+    if (L4_thread_control(x_id, me, me, me,
+                          (unsigned char *)&__utcb + ASLIST_UTCB_STRIDE) != 1)
+    {
+        ITEST_CHECK_MSG(false, "as_move_relink: move X into our AS failed");
+        raw_delete(x_id);
+        raw_delete(b_id);
+        return;
+    }
+
+    /* Start X (pager start protocol). X runs the announcer in our AS
+     * and blocks send-blocked to us. Stack args for the entry stub:
+     * UTCB address, target global id, GOT base. */
+    unsigned *const x_sp =
+        (unsigned *)(aslist_x_stack + sizeof aslist_x_stack) - 8;
+    x_sp[0] = (unsigned)((unsigned char *)&__utcb + ASLIST_UTCB_STRIDE);
+    x_sp[1] = (unsigned)me;
+    x_sp[2] = probe_get_got();
+    ITEST_CHECK_MSG(aslist_start_thread(x_id, &aslist_announce_entry, x_sp),
+                    "as_move_relink: start X failed");
+    ITEST_CHECK_MSG(child_send_blocked(x_id),
+                    "as_move_relink: X never send-blocked");
+
+    /* Probe X through the AS sibling list: receive from
+     * L4_ANYLOCALTHREAD. The anylocal partner search walks our AS's
+     * sibling list from as->first_thread and finds X's pending send
+     * only if the AS-move relinked X into the list. On the old kernel
+     * X is in no list of our AS and the probe times out. */
+    L4_thread_id from;
+    const L4_msg_tag_t tag =
+        L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+               L4_timeouts(L4_zero_time, IPC_TIMEOUT), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                    "as_move_relink: anylocal probe timed out");
+    if (!L4_ipc_failed(tag))
+    {
+        ITEST_CHECK_MSG(tag.label == LABEL_ASLIST_REQ && tag.u == 1,
+                        "as_move_relink: wrong probe label");
+        unsigned v = 0;
+        L4_store_mr(1, &v);
+        ITEST_CHECK_MSG(v == LABEL_ASLIST_MAGIC,
+                        "as_move_relink: wrong probe payload");
+        /* Same-AS senders are reported by their local id, which the
+         * kernel sets to the create-time UTCB address (the modify path
+         * moves tcb->utcb but not tcb->local_id). */
+        ITEST_CHECK_MSG(from == (L4_thread_id)(aslist_utcb_b + 160),
+                        "as_move_relink: probe from wrong sender");
+    }
+
+    ITEST_CHECK_MSG(raw_delete(x_id), "as_move_relink: delete X failed");
+    ITEST_CHECK_MSG(raw_delete(b_id), "as_move_relink: delete B failed");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Case: sibling_recycle -- delete_thread must not walk stale sibling       */
+/* pointers of a recycled TCB that belongs to no address space.             */
+/* ------------------------------------------------------------------------- */
+
+static void case_sibling_recycle(void)
+{
+    const L4_thread_id me = L4_my_global_id();
+    const unsigned my_no = L4_thread_no(me);
+    child_ipc_error = 0;
+
+    /* c1 (slot 1) and c2 (slot 2) live in our AS; the create path
+     * inserts after the space specifier, so the sibling list is
+     * main -> c2 -> c1. */
+    const L4_thread_id c1 = itest_thread_spawn(1, echo_child_fn, (void *)me);
+    const L4_thread_id c2 = itest_thread_spawn(2, echo_child_fn, (void *)me);
+    ITEST_CHECK_MSG(c1 != L4_NILTHREAD, "sibling_recycle: spawn c1 failed");
+    ITEST_CHECK_MSG(c2 != L4_NILTHREAD, "sibling_recycle: spawn c2 failed");
+    if (c1 == L4_NILTHREAD || c2 == L4_NILTHREAD)
+    {
+        if (c1 != L4_NILTHREAD)
+            cleanup_echo_child(1, c1);
+        if (c2 != L4_NILTHREAD)
+            cleanup_echo_child(2, c2);
+        return;
+    }
+
+    /* Fill every free TCB slot with raw (unassigned) filler threads so
+     * the next free slot is deterministic. */
+    static L4_thread_id fillers[24];
+    unsigned n_fillers = 0;
+    for (unsigned i = 0; i < 24; ++i)
+    {
+        const L4_thread_id id = raw_create(my_no + 0x300 + i);
+        if (id == L4_NILTHREAD)
+            break;
+        fillers[n_fillers++] = id;
+    }
+
+    /* Delete c2 (mid-list): exactly one TCB slot is free now -- c2's.
+     * The old delete_thread left c2's own sibling pointers stale
+     * (prev = main, next = c1). */
+    ITEST_CHECK_MSG(itest_thread_delete(2),
+                    "sibling_recycle: delete c2 failed");
+
+    /* R lands on c2's recycled TCB slot. The old create_thread did not
+     * initialize next_sibling/prev_sibling, so R inherits c2's stale
+     * pointers while belonging to no address space. */
+    const L4_thread_id r_id = raw_create(my_no + 0x1C0);
+    ITEST_CHECK_MSG(r_id != L4_NILTHREAD, "sibling_recycle: create R failed");
+
+    /* Retire one filler so c3 can be spawned, and the rest after the
+     * probe (fewer stale-pointer walks on the unfixed kernel). */
+    if (n_fillers > 0)
+        raw_delete(fillers[--n_fillers]);
+
+    /* c3 (slot 2 again) is created in our AS and inserted after main:
+     * main -> c3 -> c1. It blocks send-blocked to us (announce
+     * child). */
+    const L4_thread_id c3 =
+        itest_thread_spawn(2, announce_child_fn, (void *)me);
+    ITEST_CHECK_MSG(c3 != L4_NILTHREAD, "sibling_recycle: spawn c3 failed");
+    if (c3 != L4_NILTHREAD)
+        ITEST_CHECK_MSG(child_send_blocked(c3),
+                        "sibling_recycle: c3 never send-blocked");
+
+    /* Deleting R must not touch any sibling list: R belongs to no
+     * address space. On the old kernel delete_thread walked R's STALE
+     * pointers and spliced main->next = c1, orphaning c3 from the
+     * forward sibling list. */
+    if (r_id != L4_NILTHREAD)
+        ITEST_CHECK_MSG(raw_delete(r_id), "sibling_recycle: delete R failed");
+
+    /* The anylocal partner search walks the sibling list and must
+     * still find c3's pending send. On the old kernel the walk
+     * main -> c1 -> NULL misses c3 and the probe times out. */
+    if (c3 != L4_NILTHREAD)
+    {
+        L4_thread_id from;
+        const L4_msg_tag_t tag =
+            L4_ipc(L4_NILTHREAD, L4_ANYLOCALTHREAD,
+                   L4_timeouts(L4_zero_time, IPC_TIMEOUT), &from);
+        ITEST_CHECK_MSG(!L4_ipc_failed(tag),
+                        "sibling_recycle: anylocal probe timed out");
+        if (!L4_ipc_failed(tag))
+        {
+            ITEST_CHECK_MSG(tag.label == LABEL_PING && tag.u == 1,
+                            "sibling_recycle: wrong probe label");
+            unsigned v = 0;
+            L4_store_mr(1, &v);
+            ITEST_CHECK_MSG(v == 0xA11u, "sibling_recycle: wrong payload");
+            ITEST_CHECK_MSG(L4_global_id_of(from) == c3,
+                            "sibling_recycle: probe from wrong sender");
+        }
+        ITEST_CHECK_MSG(itest_thread_delete(2),
+                        "sibling_recycle: delete c3 failed");
+    }
+
+    for (unsigned i = 0; i < n_fillers; ++i)
+        raw_delete(fillers[i]);
+
+    /* c1 must survive everything and stay pingable by global id. */
+    ITEST_CHECK_MSG(ping_echo_child(c1, 55), "sibling_recycle: c1 lost");
+    ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                    "sibling_recycle: cleanup c1 failed");
+    ITEST_CHECK_MSG(child_ipc_error == 0,
+                    "sibling_recycle: child protocol error");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Case: sibling_head_delete -- deleting the head of an AS's sibling list   */
+/* must advance as->first_thread.                                           */
+/* ------------------------------------------------------------------------- */
+
+static void case_sibling_head_delete(void)
+{
+    const L4_thread_id me = L4_my_global_id();
+    const unsigned my_no = L4_thread_no(me);
+    L4_thread_id c_id = L4_NILTHREAD, r1_id = L4_NILTHREAD,
+                 r2_id = L4_NILTHREAD, d_id = L4_NILTHREAD;
+    static L4_thread_id fillers[24];
+    unsigned n_fillers = 0;
+
+    /* C owns a fresh address space (AS3) via the self-service
+     * space_control. C never runs. */
+    c_id = aslist_create_unassigned(my_no + 0x200, aslist_utcb_c);
+    ITEST_CHECK_MSG(c_id != L4_NILTHREAD,
+                    "sibling_head_delete: create C failed");
+    if (c_id == L4_NILTHREAD)
+        return;
+    if (!aslist_make_as(c_id, aslist_utcb_c))
+    {
+        ITEST_CHECK_MSG(false, "sibling_head_delete: space_control C failed");
+        goto out;
+    }
+
+    /* R1 and R2 are created IN AS3 (UTCBs inside AS3's UTCB page);
+     * the sibling list is main-of-AS3 -> R2 -> R1 (each create inserts
+     * after the space specifier C). */
+    r1_id = L4_global_id(my_no + 0x240, 1);
+    r2_id = L4_global_id(my_no + 0x280, 1);
+    if (L4_thread_control(r1_id, c_id, me, me, aslist_utcb_c + 160) != 1 ||
+        L4_thread_control(r2_id, c_id, me, me, aslist_utcb_c + 320) != 1)
+    {
+        ITEST_CHECK_MSG(false, "sibling_head_delete: create runners failed");
+        goto out;
+    }
+    /* Initialize the runners' UTCBs: the create path does not call
+     * write_utcb, so re-invoke thread-control on the existing threads
+     * -- the modify path calls write_utcb, which also installs the
+     * kernel's complete-address-space acceptor that the map items
+     * below need. */
+    if (L4_thread_control(r1_id, c_id, me, me, aslist_utcb_c + 160) != 1 ||
+        L4_thread_control(r2_id, c_id, me, me, aslist_utcb_c + 320) != 1)
+    {
+        ITEST_CHECK_MSG(false, "sibling_head_delete: init runner UTCBs failed");
+        goto out;
+    }
+
+    /* Map the runner code page, both stack pages and the result page
+     * into AS3 (map items apply their side effects to the receiver's
+     * AS; the runners share AS3, so one message to R1 suffices). The
+     * peer entry and body share the dedicated .text.aslist_peer
+     * subsection (1024-byte aligned, kept consecutive by the linker),
+     * so one 1024-byte fpage covers everything they execute. */
+    const unsigned code_base = (unsigned)&aslist_peer_entry & ~0x3FFu;
+    ITEST_CHECK_MSG((unsigned)&aslist_peer_run >= code_base &&
+                        (unsigned)&aslist_peer_run < code_base + 1024,
+                    "sibling_head_delete: peer body outside the code page");
+    const struct L4_map_item items[4] = {
+        L4_map_item(L4_fpage_add_rights(L4_fpage_log2(code_base, 10),
+                                        L4_readable | L4_executable),
+                    code_base),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)aslist_stack1, 9),
+                                L4_readable | L4_writable),
+            (unsigned)aslist_stack1),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)aslist_stack2, 9),
+                                L4_readable | L4_writable),
+            (unsigned)aslist_stack2),
+        L4_map_item(
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)aslist_result, 9),
+                                L4_readable | L4_writable),
+            (unsigned)aslist_result),
+    };
+    L4_set_msg_tag((L4_msg_tag_t){.u = 0, .t = 8, .flags = 0, .label = 1});
+    for (unsigned i = 0; i < 4; ++i)
+        L4_load_map_item(1 + 2 * i, &items[i]);
+    L4_thread_id from;
+    if (L4_ipc_failed(L4_ipc(r1_id, L4_NILTHREAD,
+                             L4_timeouts(L4_zero_time, L4_zero_time), &from)))
+    {
+        ITEST_CHECK_MSG(false, "sibling_head_delete: map items failed");
+        goto out;
+    }
+
+    /* Fill every free TCB slot so the next free slot is deterministic. */
+    for (unsigned i = 0; i < 24; ++i)
+    {
+        const L4_thread_id id = raw_create(my_no + 0x400 + i);
+        if (id == L4_NILTHREAD)
+            break;
+        fillers[n_fillers++] = id;
+    }
+
+    /* Delete C -- the HEAD of AS3's sibling list. The fixed kernel
+     * advances as->first_thread to the next thread (R2); the old
+     * kernel left it pointing at the freed TCB. Exactly one TCB slot
+     * is free now: C's. */
+    ITEST_CHECK_MSG(raw_delete(c_id), "sibling_head_delete: delete C failed");
+    c_id = L4_NILTHREAD;
+
+    /* D is created in OUR AS and lands on C's recycled TCB slot (the
+     * only free one). On the old kernel AS3's stale first_thread now
+     * points at D, whose sibling pointers the create path overwrote
+     * with OUR AS's links -- walks of AS3's list dead-end instead of
+     * reaching R1/R2. On the fixed kernel AS3's list head is R2 and D
+     * is properly linked into our AS, so AS3 is unaffected. */
+    d_id = L4_global_id(my_no + 0x2C0, 1);
+    if (L4_thread_control(d_id, me, me, me,
+                          (unsigned char *)&__utcb + 2 * ASLIST_UTCB_STRIDE) !=
+        1)
+        ITEST_CHECK_MSG(false, "sibling_head_delete: create D failed");
+
+    for (unsigned i = 0; i < n_fillers; ++i)
+        raw_delete(fillers[i]);
+    n_fillers = 0;
+
+    /* Start R2 (receiver role) and wait until it is recv-blocked, then
+     * start R1 (sender role). Their anylocal exchange walks AS3's
+     * sibling list in both directions. */
+    aslist_result[0] = 0;
+    aslist_result[1] = 0;
+    unsigned *const sp2 =
+        (unsigned *)(aslist_stack2 + sizeof aslist_stack2) - 8;
+    sp2[0] = (unsigned)(aslist_utcb_c + 320); /* R2's UTCB */
+    sp2[1] = 2;                               /* role: receiver */
+    sp2[2] = (unsigned)aslist_result;
+    sp2[3] = probe_get_got(); /* GOT base (r9) */
+    ITEST_CHECK_MSG(aslist_start_thread(r2_id, &aslist_peer_entry, sp2),
+                    "sibling_head_delete: start R2 failed");
+    ITEST_CHECK_MSG(child_recv_blocked(r2_id),
+                    "sibling_head_delete: R2 never recv-blocked");
+
+    unsigned *const sp1 =
+        (unsigned *)(aslist_stack1 + sizeof aslist_stack1) - 8;
+    sp1[0] = (unsigned)(aslist_utcb_c + 160); /* R1's UTCB */
+    sp1[1] = 1;                               /* role: sender */
+    sp1[2] = (unsigned)aslist_result;
+    sp1[3] = probe_get_got(); /* GOT base (r9) */
+    ITEST_CHECK_MSG(aslist_start_thread(r1_id, &aslist_peer_entry, sp1),
+                    "sibling_head_delete: start R1 failed");
+
+    /* Wait (bounded) for both runners to report through the result
+     * page; each L4_schedule roundtrip yields the CPU to them. */
+    bool reported = false;
+    unsigned old_ctrl;
+    for (unsigned i = 0; i < 500 && !reported; ++i)
+    {
+        L4_schedule(r1_id, (unsigned)-1, (unsigned)-1, (unsigned)-1,
+                    (unsigned)-1, &old_ctrl);
+        reported = (aslist_result[0] != 0 && aslist_result[1] != 0);
+    }
+    ITEST_CHECK_MSG(reported, "sibling_head_delete: runners never reported");
+    ITEST_CHECK_MSG(aslist_result[0] == 1,
+                    "sibling_head_delete: sender failed (AS3 walk broken?)");
+    ITEST_CHECK_MSG(aslist_result[1] == 2,
+                    "sibling_head_delete: receiver failed (AS3 walk broken?)");
+
+out:
+    for (unsigned i = 0; i < n_fillers; ++i)
+        raw_delete(fillers[i]);
+    if (r1_id != L4_NILTHREAD)
+        raw_delete(r1_id);
+    if (r2_id != L4_NILTHREAD)
+        raw_delete(r2_id);
+    if (d_id != L4_NILTHREAD)
+        raw_delete(d_id);
+    if (c_id != L4_NILTHREAD)
+        raw_delete(c_id);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Suite entry point                                                         */
 /* ------------------------------------------------------------------------- */
@@ -1117,6 +1779,15 @@ void itest_suite_main(void)
          * then hit the dangling entries instead of cleanly missing the
          * probe child, wedging the suite instead of failing the case. */
         {"sibling_unlink", case_sibling_unlink},
+        /* The issue-#48 cases run right after sibling_unlink: on an
+         * unfixed kernel every case that deletes children corrupts the
+         * address-space sibling list, and these cases probe it via
+         * L4_ANYLOCALTHREAD walks (a corrupted list can wedge a walk
+         * instead of cleanly missing the probe). The cases below probe
+         * only by global id and are unaffected. */
+        {"as_move_relink", case_as_move_relink},
+        {"sibling_recycle", case_sibling_recycle},
+        {"sibling_head_delete", case_sibling_head_delete},
         {"insert_order", case_insert_order},
         {"delete_middle", case_delete_middle},
         {"tcb_exhaustion", case_tcb_exhaustion},
