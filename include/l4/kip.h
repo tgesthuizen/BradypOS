@@ -167,7 +167,27 @@ struct kip
     uint32_t kern_desc_ptr;
     uint32_t reserved[17];
     kip_mem_desc_ptr_t memory_info;
-    uint32_t reserved2[20];
+    /**
+     * BradypOS extension, living in the L4-reserved area after
+     * memory_info (offsets must match the .word directives in
+     * kern/kip.s): high-water marks of the kernel stacks in bytes,
+     * updated on every systick tick by the stack canary
+     * (kern/stack_canary.c, issue #59).
+     *
+     * kern_stack_high_water: the 512-byte exception stack at
+     * KERN_STACK_REGION_BASE (kern/start.s), used by all interrupt/
+     * exception handlers.
+     * kern_thread_stack_high_water: the 512-byte process stack of the
+     * kernel thread (kern_stack in kern/systhread.c), where deferred
+     * syscalls (IPC & co) and the pagefault IPC run.
+     *
+     * Read them from userspace via L4_kernel_interface(). A value of 0
+     * means the stack has not been sampled yet (or the kernel predates
+     * the canary).
+     */
+    uint32_t kern_stack_high_water;
+    uint32_t kern_thread_stack_high_water;
+    uint32_t reserved2[18];
     uint32_t utcb_info;
     uint32_t kip_area_info;
     uint32_t reserved3[2];

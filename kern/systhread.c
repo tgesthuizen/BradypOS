@@ -1,6 +1,7 @@
 #include <kern/debug.h>
 #include <kern/interrupts.h>
 #include <kern/softirq.h>
+#include <kern/stack_canary.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 #include <l4/bootinfo.h>
@@ -17,22 +18,6 @@ static L4_thread_id kern_id;
 static L4_thread_id idle_id;
 static L4_thread_id root_id;
 
-enum
-{
-    IDLE_STACK_SIZE = 128,
-    /* Kernel thread process stack (deferred syscalls/IPC/pagefault
-     * chains run here via softirq_execute). 1024 bytes, not 512: with
-     * mapping provenance (kern/memory.c as_map/apply_map_item frames)
-     * the deepest chain -- syscall_ipc -> do_ipc -> ipc_send ->
-     * copy_payload -> apply_map_item -> as_map, reached during root's
-     * program loads and map-item delivery -- measures 464 bytes on a
-     * Debug (-O0) build, leaving only 48 bytes of headroom in 512.
-     * 1024 keeps that chain at ~45% and leaves room for future frame
-     * growth; the stack high-water canary (issue #59) monitors it.
-     * Cost: +512 bytes of bss (0.2% of the RP2040's 264 KiB SRAM). */
-    KERN_STACK_SIZE = 1024,
-};
-
 static unsigned char idle_stack[IDLE_STACK_SIZE] __attribute__((aligned(8)));
 static void idle_task()
 {
@@ -40,7 +25,7 @@ static void idle_task()
         asm volatile("wfi\n\t");
 }
 
-static unsigned char kern_stack[KERN_STACK_SIZE] __attribute__((aligned(8)));
+unsigned char kern_stack[KERN_STACK_SIZE] __attribute__((aligned(8)));
 static void kern_task()
 {
     while (1)
@@ -69,6 +54,10 @@ void create_sys_threads()
     kern_tcb = create_thread(kern_id);
     kern_tcb->scheduler = kern_id;
     kern_tcb->pager = kern_id;
+    /* Fill the kernel thread stack with the high-water canary pattern
+     * before its initial context frame is written below; the canary
+     * (kern/stack_canary.c) scans this stack on every systick. */
+    stack_canary_fill(kern_stack, KERN_STACK_SIZE);
     unsigned *kern_sp = (unsigned *)(kern_stack + KERN_STACK_SIZE);
     kern_sp -= THREAD_CTX_STACK_WORD_COUNT;
     kern_sp[THREAD_CTX_STACK_R0] = 0;

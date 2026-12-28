@@ -42,6 +42,15 @@
 #define KERN_STACK_REGION_BASE 0x20040000
 #define KERN_STACK_REGION_SIZE 0x200
 
+/* Stack high-water canary pattern (issue #59): kern/start.s fills the
+ * kernel stack region with this word at boot (skipping the r9 save slot
+ * at KERN_STACK_REGION_BASE) and kern/systhread.c fills the kernel
+ * thread's process stack; kern/stack_canary.c then scans both on every
+ * systick for the deepest word that no longer matches. Must match the
+ * .set in kern/start.s. Chosen to be unlike any pointer, small integer
+ * or the SSP guard (kern/ssp/ssp.c) so stale data cannot alias it. */
+#define KERN_STACK_CANARY_PATTERN 0xA5A5A5A5
+
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
 
