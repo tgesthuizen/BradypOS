@@ -82,29 +82,10 @@ static void request_next_thread(unsigned data)
     request_reschedule(NULL);
 }
 
-static void unpause_thread(unsigned data)
-{
-    struct tcb_t *target = find_thread_by_global_id((L4_thread_id)data);
-    if (!target)
-    {
-        panic("Processing unpause event for non-existent thread %#08x\n",
-              (unsigned)target);
-    }
-    /* SysTick-ISR context: nestable PRIMASK save/restore (safe by
-     * priority anyway -- SysTick priority 2 cannot be preempted by
-     * PendSV priority 3 or the external IRQs priority 2 -- but wrapped
-     * uniformly with all other heap-mutation sites; see the concurrency
-     * note in kern/include/kern/irq.h). */
-    const unsigned primask = save_and_disable_interrupts();
-    set_thread_state(target, TS_RUNNABLE);
-    restore_interrupts(primask);
-    request_reschedule(NULL);
-}
-
 void do_ipc_timeout(unsigned data);
 
-static void (*kalarm_event_funcs[])(unsigned data) = {
-    request_next_thread, unpause_thread, do_ipc_timeout};
+static void (*kalarm_event_funcs[])(unsigned data) = {request_next_thread,
+                                                      do_ipc_timeout};
 
 static __attribute__((used)) void __isr_systick()
 {

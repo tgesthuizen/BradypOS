@@ -210,9 +210,9 @@ struct tcb_t *create_thread(L4_thread_id global_id)
      * particular is written through by copy_payload()
      * (kern/syscall/ipc.c) and by the syscall handlers -- a stale value
      * would corrupt arbitrary memory. kevent must start unlinked
-     * (pause_thread() kasserts prev/next == NULL), ipc_from must not
-     * match a stale partner specifier, and the sibling links must not
-     * point at foreign lists. */
+     * (register_kalarm_event kasserts prev/next == NULL), ipc_from must
+     * not match a stale partner specifier, and the sibling links must
+     * not point at foreign lists. */
     memset(tcb, 0, sizeof *tcb);
     tcb->global_id = global_id;
     tcb->pager = L4_NILTHREAD;
@@ -316,12 +316,13 @@ void set_thread_state(struct tcb_t *thread, enum thread_state_t state)
     if (state == TS_RUNNABLE && thread->state != TS_RUNNABLE)
     {
         sched_enqueue(idx);
-        /* Leaving a blocked or paused state: drop a still-registered kalarm
-         * event (IPC timeout or unpause). An IPC that completes before its
-         * timeout would otherwise leave the event behind, and registering
-         * the same event again later would corrupt the kalarm list. */
+        /* Leaving a blocked state: drop a still-registered kalarm
+         * event (IPC timeout). An IPC that completes before its
+         * timeout would otherwise leave the event behind, and
+         * registering the same event again later would corrupt the
+         * kalarm list. (kevent is used for IPC timeouts only.) */
         if (thread->state == TS_SEND_BLOCKED ||
-            thread->state == TS_RECV_BLOCKED || thread->state == TS_PAUSED)
+            thread->state == TS_RECV_BLOCKED)
             remove_kalarm_event(&thread->kevent);
     }
     else if (state != TS_RUNNABLE && thread->state == TS_RUNNABLE)
@@ -344,18 +345,9 @@ void set_thread_priority(struct tcb_t *thread, unsigned prio)
     thread_schedule_swim(thread_schedule_sink(heap_idx));
 }
 
-void pause_thread(struct tcb_t *thread, unsigned long until)
-{
-    kassert(thread->kevent.prev == NULL && thread->kevent.next == NULL);
-    thread->kevent = (struct kalarm_event){
-        .when = until, .type = KALARM_UNPAUSE, .data = thread->global_id};
-    register_kalarm_event(&thread->kevent);
-    set_thread_state(thread, TS_PAUSED);
-}
-
 void delete_thread(struct tcb_t *tcb)
 {
-    // Remove a pending kalarm event (unpause or IPC timeout), if any
+    // Remove a pending kalarm event (IPC timeout), if any
     remove_kalarm_event(&tcb->kevent);
     /* Drop the thread's IRQ registrations (kern/irq.c). Latched IRQs
      * stay latched and are delivered to a future attacher. */
@@ -564,9 +556,8 @@ void start_scheduling()
 #ifndef NDEBUG
 
 static const char *thread_state_names[] = {
-    "inactive",     "active",       "runnable", "svc_blocked",
-    "recv_blocked", "send_blocked", "pause",
-
+    "inactive",     "active",       "runnable",       "svc_blocked",
+    "recv_blocked", "send_blocked", "ipc_completing",
 };
 
 void debug_print_threads()

@@ -12,12 +12,12 @@
  *                        framework's term-service client
  *                        (tests/framework/itest.c) yields and retries
  *                        transient 0-byte TERM_WRITE replies (TX FIFO
- *                        full) instead of giving up, bounded by
- *                        TERM_WRITE_ZERO_RETRY_LIMIT -- regression test
- *                        for the UART byte-loss bug (issue #54). Runs
- *                        against a mock term server because the real
- *                        pl011 never replies 0 on the rp2040js emulator
- *                        (its UART drains instantly).
+ *                        full) instead of giving up, bounded by the
+ *                        time-based retry budget of include/term.h --
+ *                        regression test for the UART byte-loss bug
+ *                        (issue #54). Runs against a mock term server
+ *                        because the real pl011 never replies 0 on the
+ *                        rp2040js emulator (its UART drains instantly).
  */
 
 #include "itest.h"
@@ -285,7 +285,9 @@ static void case_term_write_zero_bounded(void)
         return;
 
     static const char payload[] = "bounded";
+    const unsigned long t0 = itest_clock();
     const bool ok = itest_term_write_to(child, payload, sizeof payload - 1);
+    const unsigned long elapsed = itest_clock() - t0;
     ITEST_CHECK_MSG(!ok, "write to an always-0 server should fail");
 
     mock_term_stop(child);
@@ -294,12 +296,19 @@ static void case_term_write_zero_bounded(void)
     ITEST_CHECK_MSG(itest_thread_delete(1), "thread delete failed");
 
     ITEST_CHECK_MSG(mock_term.error == 0, "mock reported an error");
-    /* The client must retry (more than one request) but give up at the
-     * bound instead of retrying forever. */
+    /* The client must retry (more than one request) but give up when the
+     * retry budget of include/term.h is exhausted instead of retrying
+     * forever. Both bounds are verified: the count cap still limits the
+     * request count, and the time window bounds the elapsed ticks. The
+     * time slack covers one retry iteration's granularity -- a single
+     * deferred-IPC round trip costs several emulator ticks, so the window
+     * check can overshoot by one iteration. */
     ITEST_CHECK_MSG(mock_term.requests > 1,
                     "client gave up on the first 0-byte reply");
     ITEST_CHECK_MSG(mock_term.requests <= TERM_WRITE_ZERO_RETRY_LIMIT + 1,
-                    "client did not stop at the retry bound");
+                    "client did not stop at the retry count cap");
+    ITEST_CHECK_MSG(elapsed <= TERM_WRITE_RETRY_WINDOW_TICKS + 16,
+                    "client did not stop at the retry time budget");
 }
 
 void itest_suite_main(void)

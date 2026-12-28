@@ -13,18 +13,17 @@
  *    the list practically always has >= 1 event and new events insert
  *    mid-list; on the old kernel such inserts orphan pending events and
  *    threads never wake. Cases: timeout_wakeup, multi_event_calendar,
- *    timeout_early_wakeup_pause.
+ *    timeout_early_wakeup_reblock.
  *
  * 2. kevent lifecycle (kern/thread.c set_thread_state/delete_thread,
- *    kern/syscall/ipc.c set_thread_timeout, fixed in b33e39264): a
- *    thread's kevent is shared between pause (KALARM_UNPAUSE) and IPC
- *    timeouts (KALARM_TIMEOUT); the old code never unregistered it when
- *    a blocked thread was woken before its timeout fired, so
- *    re-registering the same event corrupted the kalarm list, and
- *    pause_thread kasserts kevent.prev/next == NULL on the stale event
- *    (kernel panic in debug builds). Cases:
- *    timeout_early_wakeup_reblock, timeout_early_wakeup_pause,
- *    pause_after_early_timeout.
+ *    kern/syscall/ipc.c set_thread_timeout, fixed in b33e39264): the
+ *    old code never unregistered a thread's kevent when a blocked
+ *    thread was woken before its timeout fired, so re-registering the
+ *    same event corrupted the kalarm list. (The kevent was additionally
+ *    shared with a since-removed non-spec pause state -- KALARM_UNPAUSE
+ *    -- whose removal in this change makes kevent IPC-timeout-only and
+ *    eliminates that sharing structurally.) Cases:
+ *    timeout_early_wakeup_reblock.
  *
  * 3. find_ipc_partner_local double-advance (kern/syscall/ipc.c, fixed in
  *    9caa4136f): NOT covered by this suite -- see the local-id finding
@@ -147,7 +146,7 @@
  * RESCUE_SLACK ticks passes without main waking. A rescue turns a
  * dropped-event regression into a case FAIL instead of an infinite hang.
  * All flag waits use bounded clock-polling loops. Waits that verify a
- * child's own kalarm event (unpause/timeout) are verified by main via
+ * child's own kalarm event (IPC timeout) are verified by main via
  * bounded clock polling of shared flags, never by unbounded joins.
  */
 
@@ -367,58 +366,11 @@ static void early_sender_busy_fn(void *arg)
                &from);
 }
 
-/* Same as early_sender_busy_fn, but passes the time by pausing itself
- * via L4_thread_switch (registers an UNPAUSE kalarm event at now+1)
- * instead of busy-waiting. */
-static void early_sender_pause_fn(void *arg)
-{
-    const L4_thread_id main_id = (L4_thread_id)arg;
-    L4_thread_id from;
-
-    for (unsigned c = 1; c <= es_cycles; ++c)
-    {
-        const unsigned long start = itest_clock();
-        while (es_go < c && itest_clock() - start < GO_BOUND)
-            ;
-        if (es_go < c)
-            break;
-        L4_yield();
-        L4_set_msg_tag(
-            (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = LABEL_EARLY});
-        L4_load_mr(1, c);
-        L4_ipc(main_id, L4_NILTHREAD, L4_timeouts(L4_never, L4_never), &from);
-    }
-    es_done = 1;
-    for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
-               &from);
-}
-
-/* Pause actor control (multi_event_calendar phases b and c). */
-static volatile unsigned pa_go;
-static volatile unsigned pa_woke;
-static volatile unsigned long pa_woke_at;
-
-/* Waits for pa_go, pauses itself once via L4_thread_switch (UNPAUSE
- * kalarm event at now+1), records the wake, then parks. */
-static void pause_actor_fn(void *arg)
-{
-    (void)arg;
-    L4_thread_id from;
-    const unsigned long start = itest_clock();
-    while (!pa_go && itest_clock() - start < GO_BOUND)
-        ;
-    if (pa_go)
-    {
-        pa_go = 0;
-        L4_yield();
-        pa_woke_at = itest_clock();
-        pa_woke = 1;
-    }
-    for (;;)
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
-               &from);
-}
+/* Pause actor control (multi_event_calendar phases b and c) -- REMOVED:
+ * the non-spec pause state (TS_PAUSED / KALARM_UNPAUSE) was removed from
+ * the kernel; L4_thread_switch no longer sleeps, so these phases have no
+ * meaning anymore. Phase (a) below still covers multiple pending kalarm
+ * events with distinct deadlines. */
 
 /* Timeout actor control (multi_event_calendar phase a). */
 static volatile unsigned ta_go;
@@ -473,13 +425,10 @@ static void case_timeout_wakeup(void)
 }
 
 /* Several pending kalarm events with distinct deadlines must each fire:
- * (a) main's 300-tick recv timeout while an actor's own 100-tick timeout
- *     is pending (plus the ever-pending reschedule event);
- * (b) a child pauses itself via L4_thread_switch (UNPAUSE event at
- *     now+1) and must wake -- verified by main via bounded clock polling;
- * (c) combined: the child pauses while main has a pending 200-tick
- *     timeout; both must wake, the child long before main's deadline.
- * Targets bug 1. */
+ * main's 300-tick recv timeout while an actor's own 100-tick timeout is
+ * pending (plus the ever-pending reschedule event). (The former phases
+ * (b)/(c), which exercised the removed non-spec pause state's UNPAUSE
+ * events, are gone with that state.) Targets bug 1. */
 static void case_multi_event_calendar(void)
 {
     reset_ctl();
@@ -519,71 +468,21 @@ static void case_multi_event_calendar(void)
     }
     ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
 
-    /* --- phase (b): child pauses via thread_switch and must wake --- */
-    pa_go = 0;
-    pa_woke = 0;
-    pa_woke_at = 0;
-    const L4_thread_id pa1 = itest_thread_spawn(1, pause_actor_fn, NULL);
-    ITEST_CHECK_MSG(pa1 != L4_NILTHREAD, "pause actor spawn failed");
-    if (pa1 != L4_NILTHREAD)
-    {
-        const unsigned long pb0 = itest_clock();
-        pa_go = 1;
-        unsigned long waited = 0;
-        while (!pa_woke && waited < POLL_BOUND)
-            waited = itest_clock() - pb0;
-        ITEST_CHECK_MSG(pa_woke == 1, "paused child never woke");
-        if (pa_woke)
-            ITEST_CHECK_MSG(pa_woke_at - pb0 <= POLL_BOUND,
-                            "child wake too late");
-        ITEST_CHECK_MSG(itest_thread_delete(1), "pause actor delete failed");
-    }
-
-    /* --- phase (c): child paused while main has a pending timeout --- */
-    pa_go = 0;
-    pa_woke = 0;
-    pa_woke_at = 0;
-    const L4_thread_id pa2 = itest_thread_spawn(1, pause_actor_fn, NULL);
-    ITEST_CHECK_MSG(pa2 != L4_NILTHREAD, "pause actor spawn failed");
-    if (pa2 != L4_NILTHREAD)
-    {
-        /* Arm main's timeout wait first, then release the actor: the
-         * actor's UNPAUSE event (now+1) and main's 200-tick timeout event
-         * are pending in the kalarm list at the same time. */
-        const unsigned long pc0 = arm_wait(TICKS_200);
-        pa_go = 1;
-        L4_thread_id from;
-        const L4_msg_tag_t tag = L4_ipc(
-            L4_NILTHREAD, rescuer, L4_timeouts(L4_never, TIMEOUT_200T), &from);
-        const struct wait_result rc = end_wait(tag, pc0);
-        check_timeout_wake(&rc, TICKS_200);
-        ITEST_CHECK_MSG(pa_woke == 1, "combo child never woke");
-        if (pa_woke)
-        {
-            ITEST_CHECK_MSG(pa_woke_at - pc0 <= TICKS_200 - 50,
-                            "combo child woke too late");
-            ITEST_CHECK_MSG(pa_woke_at <= pc0 + rc.delta,
-                            "combo child woke after main");
-        }
-        ITEST_CHECK_MSG(itest_thread_delete(1), "pause actor delete failed");
-    }
-
     finish_rescuer();
 }
 
-/* Shared driver for the early-wakeup/reblock cases. Each cycle:
+/* Shared driver for the early-wakeup/reblock case. Each cycle:
  *  wait A: main recv-blocks from any local thread with a 200-tick
  *          timeout; the actor sends LABEL_EARLY after ~EARLY_DELTA ticks
- *          (busy-wait variant) or after pausing via L4_thread_switch
- *          (pause variant) -- main must wake EARLY with the message.
+ *          (busy-wait) -- main must wake EARLY with the message.
  *  wait B: main immediately recv-blocks again with a new 100-tick timeout
  *          from a partner that never sends (the rescuer) -- this must
  *          time out correctly. On the old kernel the kevent from wait A
  *          is still linked (never unregistered at the early wake), so
  *          re-registering it in wait B corrupts the kalarm list and the
  *          timeout never fires.
- * Targets bug 2 (and bug 1 for the pause variant's UNPAUSE events). */
-static void run_early_wakeup_reblock(unsigned cycles, int pause_variant)
+ * Targets bug 2. */
+static void run_early_wakeup_reblock(unsigned cycles)
 {
     reset_ctl();
     const L4_thread_id rescuer =
@@ -595,9 +494,8 @@ static void run_early_wakeup_reblock(unsigned cycles, int pause_variant)
     es_go = 0;
     es_done = 0;
     es_cycles = cycles;
-    const L4_thread_id actor = itest_thread_spawn(
-        1, pause_variant ? early_sender_pause_fn : early_sender_busy_fn,
-        (void *)L4_my_global_id());
+    const L4_thread_id actor =
+        itest_thread_spawn(1, early_sender_busy_fn, (void *)L4_my_global_id());
     ITEST_CHECK_MSG(actor != L4_NILTHREAD, "actor spawn failed");
     if (actor == L4_NILTHREAD)
     {
@@ -655,73 +553,76 @@ static void run_early_wakeup_reblock(unsigned cycles, int pause_variant)
 
 static void case_timeout_early_wakeup_reblock(void)
 {
-    run_early_wakeup_reblock(4, 0);
+    run_early_wakeup_reblock(4);
 }
 
-static void case_timeout_early_wakeup_pause(void)
+/* L4 X.2 ThreadSwitch semantics (pins the behavior after the removal of
+ * the non-spec pause state, which used to make L4_thread_switch sleep
+ * one systick tick):
+ * - L4_thread_switch(dest) dispatches dest next -- dest runs before the
+ *   caller resumes -- while the caller remains runnable and continues
+ *   afterwards;
+ * - L4_yield() with a runnable peer hands the processor to the peer
+ *   first (equal-priority FIFO: the re-enqueued caller goes to the
+ *   tail);
+ * - L4_yield() with no other runnable user thread re-dispatches the
+ *   caller promptly: a yield is not a sleep. */
+static volatile unsigned ts_go;
+static volatile unsigned ts_peer_ran;
+
+static void ts_peer_fn(void *arg)
 {
-    run_early_wakeup_reblock(3, 1);
+    (void)arg;
+    L4_thread_id from;
+    const unsigned long start = itest_clock();
+    while (!ts_go && itest_clock() - start < GO_BOUND)
+        ;
+    if (ts_go)
+    {
+        ts_go = 0;
+        ts_peer_ran = 1;
+    }
+    for (;;)
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
-/* After a timed IPC completes early (woken by a message long before its
- * timeout), main pauses itself via L4_thread_switch. On the fixed kernel
- * the kevent was unregistered at the early wake, so pause_thread's
- * kassert(kevent.prev/next == NULL) holds and the UNPAUSE event fires one
- * tick later; on the old kernel the stale timeout event is still linked
- * and the kassert panics (debug builds) or the re-registration corrupts
- * the kalarm list. Afterwards a fresh finite timeout must still work.
- * Targets bug 2. */
-static void case_pause_after_early_timeout(void)
+static void case_thread_switch_semantics(void)
 {
-    reset_ctl();
-    const L4_thread_id rescuer =
-        itest_thread_spawn(2, rescuer_fn, (void *)L4_my_global_id());
-    ITEST_CHECK_MSG(rescuer != L4_NILTHREAD, "rescuer spawn failed");
-    if (rescuer == L4_NILTHREAD)
+    /* (1) ThreadSwitch(dest) dispatches dest next; the caller remains
+     * runnable and resumes afterwards. */
+    ts_go = 0;
+    ts_peer_ran = 0;
+    const L4_thread_id peer = itest_thread_spawn(1, ts_peer_fn, NULL);
+    ITEST_CHECK_MSG(peer != L4_NILTHREAD, "peer spawn failed");
+    if (peer == L4_NILTHREAD)
         return;
+    ts_go = 1;
+    L4_thread_switch(peer);
+    ITEST_CHECK_MSG(ts_peer_ran == 1,
+                    "ThreadSwitch destination did not run next");
 
-    es_go = 0;
-    es_done = 0;
-    es_cycles = 1;
-    const L4_thread_id actor =
-        itest_thread_spawn(1, early_sender_busy_fn, (void *)L4_my_global_id());
-    ITEST_CHECK_MSG(actor != L4_NILTHREAD, "actor spawn failed");
-    if (actor == L4_NILTHREAD)
-    {
-        finish_rescuer();
+    /* (2) Yield with a runnable peer hands the processor to the peer
+     * first (equal-priority FIFO round-robin). */
+    ITEST_CHECK_MSG(itest_thread_delete(1), "peer delete failed");
+    ts_go = 0;
+    ts_peer_ran = 0;
+    const L4_thread_id peer2 = itest_thread_spawn(1, ts_peer_fn, NULL);
+    ITEST_CHECK_MSG(peer2 != L4_NILTHREAD, "peer2 spawn failed");
+    if (peer2 == L4_NILTHREAD)
         return;
-    }
+    ts_go = 1;
+    L4_yield();
+    ITEST_CHECK_MSG(ts_peer_ran == 1, "yield did not run the peer first");
+    ITEST_CHECK_MSG(itest_thread_delete(1), "peer2 delete failed");
 
-    /* Timed IPC that completes early: 200-tick timeout, message after
-     * ~EARLY_DELTA ticks. */
-    es_send_time = (unsigned)(itest_clock() + EARLY_DELTA);
-    es_go = 1;
-    const struct wait_result ra =
-        main_wait(L4_ANYLOCALTHREAD, TIMEOUT_200T, TICKS_200);
-    ITEST_CHECK_MSG(!ra.rescued, "early wait backstopped");
-    ITEST_CHECK_MSG(!L4_ipc_failed(ra.tag), "early wait woke with error");
-    ITEST_CHECK_MSG(ra.tag.label == LABEL_EARLY, "early wait wrong label");
-    ITEST_CHECK_MSG(ra.delta < TICKS_200, "early wait was not early");
-    if (ra.rescued || L4_ipc_failed(ra.tag) || ra.tag.label != LABEL_EARLY)
-    {
-        ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
-        finish_rescuer();
-        return;
-    }
-
-    /* Pause via L4_thread_switch; the UNPAUSE event fires at now+1. */
+    /* (3) Yield with no other runnable user thread re-dispatches the
+     * caller promptly -- a yield is not a sleep (slack covers a systick
+     * tick boundary falling inside the yield). */
     const unsigned long y0 = itest_clock();
     L4_yield();
     const unsigned long ydelta = itest_clock() - y0;
-    ITEST_CHECK_MSG(ydelta <= 60, "unpause after early IPC too slow");
-
-    /* Main must still be fully functional: a fresh finite timeout to a
-     * partner that never sends must time out correctly. */
-    const struct wait_result rb = main_wait(rescuer, TIMEOUT_50T, TICKS_50);
-    check_timeout_wake(&rb, TICKS_50);
-
-    ITEST_CHECK_MSG(itest_thread_delete(1), "actor delete failed");
-    finish_rescuer();
+    ITEST_CHECK_MSG(ydelta <= 3, "yield slept instead of re-dispatching");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1295,10 +1196,18 @@ static void case_ipc_resched_stress(void)
         ITEST_CHECK_MSG(itest_thread_delete(2),
                         "ipc_resched_stress: post-stress delete failed");
     }
+    /* Post-stress sanity: the clock must still advance. A yield only
+     * round-robins the scheduler since the pause state was removed (it
+     * no longer waits for a tick), so poll bounded instead of expecting
+     * the yield itself to advance the clock. */
     const unsigned long t0 = itest_clock();
-    L4_yield();
-    ITEST_CHECK_MSG(itest_clock() > t0,
-                    "ipc_resched_stress: clock stuck after stress");
+    unsigned long now = t0;
+    for (unsigned i = 0; i < POLL_BOUND && now == t0; ++i)
+    {
+        L4_yield();
+        now = itest_clock();
+    }
+    ITEST_CHECK_MSG(now > t0, "ipc_resched_stress: clock stuck after stress");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1452,8 +1361,7 @@ void itest_suite_main(void)
         {"timeout_wakeup", case_timeout_wakeup},
         {"multi_event_calendar", case_multi_event_calendar},
         {"timeout_early_wakeup_reblock", case_timeout_early_wakeup_reblock},
-        {"timeout_early_wakeup_pause", case_timeout_early_wakeup_pause},
-        {"pause_after_early_timeout", case_pause_after_early_timeout},
+        {"thread_switch_semantics", case_thread_switch_semantics},
         {"local_id_ipc", case_local_id_ipc},
         {"zero_send_timeout_poll", case_zero_send_timeout_poll},
         {"zero_recv_timeout_poll", case_zero_recv_timeout_poll},
