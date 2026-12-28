@@ -1,4 +1,5 @@
 #include <kern/memory.h>
+#include <kern/platform.h>
 #include <kern/syscall.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
@@ -103,12 +104,15 @@ void syscall_space_control()
         struct as_t *new_as = create_as(target_thread);
         if (new_as == NULL)
         {
+            /* Address-space pool exhausted: a recoverable error (the
+             * space_control self-service case lets unprivileged pagers
+             * create address spaces), not a panic. */
             sp[THREAD_CTX_STACK_R0] = 0;
             caller->utcb->error = L4_error_no_memory;
             return;
         }
-        target_thread->next_sibling = NULL;
-        target_thread->prev_sibling = NULL;
+        /* create_as heads the new AS's sibling list with the target
+         * thread and clears its sibling links. */
         new_as->utcb_page = L4_nilpage;
         /* The root task's address space is privileged: its threads run
          * with CONTROL.nPRIV=0 and keep full hardware access via the
@@ -154,7 +158,12 @@ void syscall_space_control()
         !L4_is_nil_thread(target_thread->pager))
     {
         write_utcb(target_thread);
+        /* Thread-mode heap mutation (kernel-thread context): wrap like
+         * the sites in kern/syscall/ipc.c set_thread_state_threadmode() -- see
+         * the concurrency note there and in kern/include/kern/irq.h. */
+        const unsigned primask = save_and_disable_interrupts();
         set_thread_state(target_thread, TS_ACTIVE);
+        restore_interrupts(primask);
     }
 
     sp[THREAD_CTX_STACK_R0] = 1;

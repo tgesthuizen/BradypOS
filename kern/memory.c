@@ -43,6 +43,55 @@ static unsigned alloc_as()
     return i;
 }
 
+/* --- AS thread sibling list --------------------------------------------- */
+
+/* Every address space maintains a doubly-linked list of the threads
+ * living in it, headed by as->first_thread and chained via
+ * tcb->next_sibling/prev_sibling. AS-wide operations (local/anylocal
+ * IPC partner searches in kern/syscall/ipc.c) walk this list, so every
+ * insertion, removal and address-space move must keep the head pointer
+ * and the back-links consistent. A thread with tcb->as == NULL is in
+ * no list and must carry NULL sibling pointers.
+ *
+ * The list order is observable: the IPC partner walks take the FIRST
+ * viable match, and find_ipc_partner_local matches local ids coarsely
+ * (L4_same_threads compares thread numbers, i.e. id >> 14, so UTCB
+ * addresses within one 16 KiB block collide). Insertion therefore
+ * preserves the relative order of the threads already in the list:
+ * as_add_thread appends at the tail, and the thread_control create
+ * path keeps its historical insert-after-the-space-specifier position.
+ * (Fixing the coarse local-id match itself is out of scope here.) */
+
+void as_add_thread(struct as_t *as, struct tcb_t *tcb)
+{
+    kassert(as != NULL && tcb != NULL && tcb->as == as);
+    tcb->next_sibling = NULL;
+    tcb->prev_sibling = NULL;
+    if (as->first_thread == NULL)
+    {
+        as->first_thread = tcb;
+        return;
+    }
+    struct tcb_t *tail = as->first_thread;
+    while (tail->next_sibling != NULL)
+        tail = tail->next_sibling;
+    tail->next_sibling = tcb;
+    tcb->prev_sibling = tail;
+}
+
+void as_remove_thread(struct as_t *as, struct tcb_t *tcb)
+{
+    kassert(as != NULL && tcb != NULL && tcb->as == as);
+    if (tcb->prev_sibling != NULL)
+        tcb->prev_sibling->next_sibling = tcb->next_sibling;
+    else
+        as->first_thread = tcb->next_sibling;
+    if (tcb->next_sibling != NULL)
+        tcb->next_sibling->prev_sibling = tcb->prev_sibling;
+    tcb->next_sibling = NULL;
+    tcb->prev_sibling = NULL;
+}
+
 struct as_t *create_as(struct tcb_t *owner)
 {
     unsigned as_idx = alloc_as();
@@ -61,6 +110,13 @@ struct as_t *create_as(struct tcb_t *owner)
     result->ref_count = 1;
     result->privileged = false;
     result->mapping_count = 0;
+    /* The owner heads the new AS's sibling list; it must not carry
+     * stale links from a previous life in another list. */
+    if (owner != NULL)
+    {
+        owner->next_sibling = NULL;
+        owner->prev_sibling = NULL;
+    }
     return result;
 }
 
@@ -68,11 +124,12 @@ void free_as(struct as_t *as)
 {
     const unsigned idx = as - as_pool;
     kassert(idx < MAX_ADDRESS_SPACES);
-    kassert(as_allocated & (1u << idx));
+    kassert((as_allocated & (1u << idx)) != 0);
+    kassert(as->ref_count == 0);
     as_allocated &= ~(1u << idx);
     as->mapping_count = 0;
-    as->ref_count = 0;
     as->first_thread = NULL;
+    as->utcb_page = L4_nilpage;
 }
 
 /* --- mapping list operations ------------------------------------------- */

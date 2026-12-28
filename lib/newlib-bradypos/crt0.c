@@ -4,10 +4,13 @@
  * Implements the exact program-entry ABI that usr/root/exec.c sets up
  * when it spawns a program (same as usr/bsh/bsh.c and usr/pl011/pl011.c):
  *
- *   - root writes the loaded address of __utcb to *(&__sp) and the loaded
- *     address of the GOT (__global_offset_table) to *(&__sp - 1), then
- *     starts the thread with SP = &__sp - 2 (words) and PC = entry point.
- *   - _start pops two words: r0 = unused stack word, r1 = GOT base.
+ *   - root starts the thread with SP = &__sp - 2 (words) and PC = entry
+ *     point, after writing the loaded address of __utcb to *(&__sp - 2)
+ *     and the loaded address of the GOT (__global_offset_table) to
+ *     *(&__sp - 1) -- directly below &__sp, inside the stack area, so a
+ *     binary whose __sp coincides with __utcb never has its UTCB
+ *     clobbered by the protocol words.
+ *   - _start pops two words: r0 = __utcb address (unused), r1 = GOT base.
  *   - r9 must hold the GOT base from here on: all BradypOS userspace is
  *     compiled with -msingle-pic-base, which makes r9 the PIC base
  *     register (GOT-relative accesses, e.g. L4_my_utcb() loads &__utcb

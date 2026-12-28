@@ -26,6 +26,79 @@ enum
 
 static struct linked_list_alloc_state state;
 
+/* ----- per-thread page ownership tracking (see memory.h) ----------------
+ *
+ * Static table: root has no malloc. 64 records x 12 bytes = 768 bytes of
+ * .bss. The worst in-tree case is a handful of concurrently alive
+ * load_executable() children (thread budget <= 16 total threads) with
+ * one RW segment record each plus up to 8 outstanding malloc-region
+ * grants per newlib child, so 64 records is ample; when the table is
+ * full the allocation fails cleanly instead of leaking. */
+enum
+{
+    MEM_MAX_RECORDS = 64,
+};
+
+struct mem_record
+{
+    L4_thread_id owner;
+    unsigned base;
+    unsigned short num_pages;
+    unsigned char kind;
+    unsigned char used;
+};
+
+static struct mem_record mem_records[MEM_MAX_RECORDS];
+
+int mem_record_add(L4_thread_id owner, void *base, size_t num_pages,
+                   enum mem_record_kind kind)
+{
+    for (unsigned i = 0; i < MEM_MAX_RECORDS; ++i)
+    {
+        if (mem_records[i].used)
+            continue;
+        mem_records[i] = (struct mem_record){
+            .owner = owner,
+            .base = (unsigned)base,
+            .num_pages = (unsigned short)num_pages,
+            .kind = (unsigned char)kind,
+            .used = 1,
+        };
+        return 0;
+    }
+    return -1;
+}
+
+int mem_record_remove(L4_thread_id owner, void *base, size_t num_pages,
+                      enum mem_record_kind kind)
+{
+    for (unsigned i = 0; i < MEM_MAX_RECORDS; ++i)
+    {
+        if (!mem_records[i].used || mem_records[i].owner != owner ||
+            mem_records[i].kind != (unsigned char)kind ||
+            mem_records[i].base != (unsigned)base ||
+            mem_records[i].num_pages != (unsigned short)num_pages)
+            continue;
+        mem_records[i].used = 0;
+        return 1;
+    }
+    return 0;
+}
+
+unsigned mem_reclaim_owner(L4_thread_id owner)
+{
+    unsigned freed = 0;
+    for (unsigned i = 0; i < MEM_MAX_RECORDS; ++i)
+    {
+        if (!mem_records[i].used || mem_records[i].owner != owner)
+            continue;
+        free_pages((void *)mem_records[i].base, mem_records[i].num_pages);
+        freed += mem_records[i].num_pages;
+        mem_records[i].used = 0;
+    }
+    return freed;
+}
+
 static unsigned align_to_page(unsigned value)
 {
     const unsigned align_mask = LINKED_LIST_ALLOC_PAGE_SIZE - 1;
@@ -105,7 +178,7 @@ static void create_ipc_alloc_error(int errno)
  * Registers", p. 51): the untyped words live in MR 1..u and the typed
  * items in MR u+1..u+t.
  */
-void handle_ipc_alloc(L4_msg_tag_t msg_tag)
+void handle_ipc_alloc(L4_msg_tag_t msg_tag, L4_thread_id from)
 {
     if (msg_tag.u != 2 || msg_tag.t != 0)
     {
@@ -128,10 +201,19 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
     // log2 byte alignment. The allocation is naturally aligned to its
     // (power-of-two) size so that the granted fpage forms a valid MPU
     // region.
-    void *mem =
-        alloc_pages_aligned(1 << requested_fpage.s, requested_fpage.s + 9);
+    const size_t num_pages = (size_t)1 << requested_fpage.s;
+    void *mem = alloc_pages_aligned(num_pages, requested_fpage.s + 9);
     if (mem == NULL)
     {
+        create_ipc_alloc_error(ENOMEM);
+        return;
+    }
+    /* Track the grant so the pages can be reclaimed when the owner
+     * exits; fail the allocation (instead of leaking) when the tracking
+     * table is full. */
+    if (mem_record_add(from, mem, num_pages, MEM_RECORD_GRANT) != 0)
+    {
+        free_pages(mem, num_pages);
         create_ipc_alloc_error(ENOMEM);
         return;
     }
@@ -148,7 +230,7 @@ void handle_ipc_alloc(L4_msg_tag_t msg_tag)
     L4_load_grant_item(1, &grant_item);
 }
 
-void handle_ipc_free(L4_msg_tag_t msg_tag)
+void handle_ipc_free(L4_msg_tag_t msg_tag, L4_thread_id from)
 {
     if (msg_tag.u != 2 || msg_tag.t != 0)
     {
@@ -157,10 +239,26 @@ void handle_ipc_free(L4_msg_tag_t msg_tag)
     }
     L4_fpage_t target_page;
     L4_store_mr(1, &target_page.raw);
+    if (target_page.s > 9)
+    {
+        create_ipc_alloc_error(EINVAL);
+        return;
+    }
+    /* Only honor frees that match an outstanding grant record of the
+     * caller: this rejects double frees and frees of pages that were
+     * never granted to this thread (both would corrupt the page
+     * allocator's free list), and it drops the ownership record so the
+     * pages are not reclaimed twice at exit. */
+    const size_t num_pages = L4_size(target_page) / (1 << 9);
+    if (mem_record_remove(from, (void *)L4_address(target_page), num_pages,
+                          MEM_RECORD_GRANT) == 0)
+    {
+        create_ipc_alloc_error(EINVAL);
+        return;
+    }
     L4_load_mr(0, target_page.raw);
     L4_unmap((L4_unmap_control_t){.f = 1, .k = 0, .reserved = 0}.raw);
-    free_pages((void *)L4_address(target_page),
-               L4_size(target_page) / (1 << 9));
+    free_pages((void *)L4_address(target_page), num_pages);
     L4_msg_tag_t answer_tag;
     answer_tag.flags = 0;
     answer_tag.label = ROOT_FREE_MEM_RET;

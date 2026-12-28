@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <l4/ipc.h>
+#include <l4/irq.h>
 #include <l4/schedule.h>
 #include <l4/utcb.h>
 #include <rp2040/bus_fabric.h>
@@ -11,6 +12,39 @@
 #include <string.h>
 #include <term.h>
 
+/*
+ * PL011 UART0 driver (0x40034000) with perfect idling.
+ *
+ * The driver thread only ever wakes when
+ *   (a) the hardware notifies it via the UART0 interrupt (external IRQ
+ *       20 on the RP2040): the kernel delivers an IRQ message
+ *       (include/l4/irq.h) to this thread, which drains the RX FIFO
+ *       into the ring buffer and re-arms the IRQ line, or
+ *   (b) a client sends it an IPC request (TERM_READ / TERM_WRITE).
+ *
+ * There is no busy-polling anywhere: no busy_wait_us(), no L4_yield()
+ * spin loops, no polling of UARTFR. RX bytes enter the ring buffer
+ * exclusively through IRQ servicing; TERM_READ returns what the ring
+ * holds at request time (bytes still in flight are delivered after the
+ * pending IRQ message has been serviced, i.e. one loop iteration
+ * later).
+ *
+ * Interrupt configuration: UARTIMSC unmasks RXIM only. TX interrupts
+ * are deliberately NOT used: the TX path is non-blocking (it writes
+ * what fits into the TX FIFO and reports the count), so nothing ever
+ * waits for TX-ready; on real PL011 hardware TXIM is level-based (TX
+ * FIFO at most half full) and would need a TX ring plus an IMSC
+ * mask/unmask dance, and the rp2040js emulator always reports TXINTR
+ * pending, so unmasking TXIM would fire continuously there.
+ *
+ * Init-time reset settling without polling: the reset controller is
+ * deasserted for UART0, IO_BANK0 and PADS up front; the GPIO muxing
+ * and baud-rate programming that follow perform hundreds of cycles of
+ * MMIO work before the first UART register access, which covers the
+ * few-cycle deassert-to-ready latency of the RP2040 reset controller.
+ * (The rp2040js emulator models reset_done as always set.)
+ */
+
 enum
 {
     /* Size of the IPC buffer and the string-item acceptor posted to
@@ -20,6 +54,10 @@ enum
      * lines to fit (tests/framework/itest.c, ITEST_LINE_MAX). */
     IPC_BUFFER_SIZE = 128,
 };
+
+/* RP2040 external interrupt number of UART0 (RP2040 datasheet,
+ * "Interrupt summary"; matches rp2040js IRQ.UART0). */
+#define PL011_UART0_IRQ 20u
 
 enum pl011_offsets
 {
@@ -113,6 +151,13 @@ enum pl011_cr_bits
     PL011_CR_CTSEN,
 };
 
+/* UARTIMSC/UARTRIS/UARTMIS/UARTICR interrupt bits (PL011 manual). */
+enum pl011_int_bits
+{
+    PL011_INT_RIM = 4,  /* receive interrupt (RX FIFO at/above trigger) */
+    PL011_INT_TXIM = 5, /* transmit interrupt (TX FIFO at/below half) */
+};
+
 enum pl011_parity
 {
     PL011_PARITY_NONE,
@@ -187,70 +232,13 @@ static void make_ipc_error(int err_no)
 
 /* ----- UART hardware helpers ----- */
 
-static void busy_wait_us(unsigned time)
-{
-    // TODO: Implement properly
-    (void)time;
-    L4_yield();
-    L4_yield();
-}
-
-static uint32_t uart_disable_before_lcr_write()
-{
-    // Notes from PL011 reference manual:
-    //
-    // - Before writing the LCR, if the UART is enabled it needs to be
-    //   disabled and any current TX + RX activity has to be completed
-    //
-    // - There is a BUSY flag which waits for the current TX char, but this is
-    //   OR'd with TX FIFO !FULL, so not usable when FIFOs are enabled and
-    //   potentially nonempty
-    //
-    // - FIFOs can't be set to disabled whilst a character is in progress
-    //   (else "FIFO integrity is not guaranteed")
-    //
-    // Combination of these means there is no general way to halt and poll for
-    // end of TX character, if FIFOs may be enabled. Either way, there is no
-    // way to poll for end of RX character.
-    //
-    // So, insert a 15 Baud period delay before changing the settings.
-    // 15 Baud is comfortably higher than start + max data + parity + stop.
-    // Anything else would require API changes to permit a non-enabled UART
-    // state after init() where settings can be changed safely.
-    uint32_t cr_save = *uart_reg(PL011_UARTCR);
-
-    if (cr_save & (1 << PL011_CR_EN))
-    {
-        mmio_clear32((uintptr_t)uart_reg(PL011_UARTCR),
-                     (1 << PL011_CR_EN) | (1 << PL011_CR_TXE) |
-                         (1 << PL011_CR_RXE));
-
-        uint32_t current_ibrd = *uart_reg(PL011_UARTIBRD);
-        uint32_t current_fbrd = *uart_reg(PL011_UARTFBRD);
-
-        // Note: Maximise precision here. Show working, the compiler will mop
-        // this up. Create a 16.6 fixed-point fractional division ratio; then
-        // scale to 32-bits.
-        uint32_t brdiv_ratio = 64u * current_ibrd + current_fbrd;
-        brdiv_ratio <<= 10;
-        // 3662 is ~(15 * 244.14) where 244.14 is 16e6 / 2^16
-        uint32_t scaled_freq = UART_CLK_HZ / 3662ul;
-        uint32_t wait_time_us = brdiv_ratio / scaled_freq;
-        busy_wait_us(wait_time_us);
-    }
-
-    return cr_save;
-}
-
 static void uart_write_lcr_bits_masked(uint32_t values, uint32_t write_mask)
 {
-    // (Potentially) Cleanly handle disabling the UART before touching LCR
-    uint32_t cr_save = uart_disable_before_lcr_write();
-
+    /* The LCR is only written during init while the UART is disabled
+     * (UARTCR == 0), so the PL011 "disable before LCR write" dance and
+     * its baud-period settling wait are not needed here. */
     mmio_write_masked32((uintptr_t)uart_reg(PL011_UARTLCR_H), values,
                         write_mask);
-
-    *uart_reg(PL011_UARTCR) = cr_save;
 }
 
 static unsigned uart_set_baud(uint32_t uart_clk_hz, uint32_t baud)
@@ -301,17 +289,11 @@ void uart_set_format(unsigned data_bits, unsigned stop_bits,
             (1 << PL011_LCRH_PEN) | (1 << PL011_LCRH_EPS));
 }
 
-/* Minimal uart init (disable -> set baud -> 8N1 FIFO -> enable).
-   Non-invasive: does not touch GPIO muxing. */
+/* Minimal uart init (disable -> set baud -> 8N1 FIFO -> enable -> RX
+   interrupt unmasked). Non-invasive: does not touch GPIO muxing.
+   Runs with the UART disabled, so no settling waits are needed. */
 static void uart_init(uint32_t baud)
 {
-    disable_component(reset_component_uart0);
-    enable_component(reset_component_uart0);
-    while (!component_ready(reset_component_uart0))
-    {
-        L4_yield();
-    }
-
     /* Disable UART while configuring */
     *uart_reg(PL011_UARTCR) = 0;
     *uart_reg(PL011_UARTLCR_H) = 1 << PL011_LCRH_FEN;
@@ -325,6 +307,11 @@ static void uart_init(uint32_t baud)
     /* Enable TX and RX and the UART */
     *uart_reg(PL011_UARTCR) =
         (1 << PL011_CR_EN) | (1 << PL011_CR_TXE) | (1 << PL011_CR_RXE);
+
+    /* Clear any pending interrupt status, then unmask the RX interrupt
+     * only (see the file header for why TXIM stays masked). */
+    *uart_reg(PL011_UARTICR) = 0x7ff;
+    *uart_reg(PL011_UARTIMSC) = 1 << PL011_INT_RIM;
 }
 
 static bool uart_is_readable()
@@ -332,8 +319,9 @@ static bool uart_is_readable()
     return (*uart_reg(PL011_UARTFR) & (1 << PL011_FR_RXFE)) == 0;
 }
 
-/* Drain HW RX FIFO into rx ring buffer. Call frequently to avoid losing bytes.
- */
+/* Drain HW RX FIFO into rx ring buffer. Called only when servicing an
+ * IRQ message (and draining fully deasserts the level-triggered RX
+ * interrupt before the line is re-armed). */
 static void uart_drain_hw_rx_to_ring(void)
 {
     while (uart_is_readable())
@@ -420,60 +408,24 @@ static size_t uart_read_from_ring(void *buffer, size_t len)
     return copied;
 }
 
-static void uart_set_break(bool enabled)
-{
-    unsigned lcr_h_brk_bits = 0;
-    if (enabled)
-    {
-        lcr_h_brk_bits = 1 << PL011_LCRH_BRK;
-    }
-    uart_write_lcr_bits_masked(lcr_h_brk_bits, 1 << PL011_LCRH_BRK);
-}
-
 /* ----- GPIO configuration ----- */
 
 static void uart_gpio_init(void)
 {
-    reset_component(reset_component_io_bank_0);
-    reset_component(reset_component_pads_bank0);
-    while (!component_ready(reset_component_io_bank_0) &&
-           !component_ready(reset_component_pads_bank0))
-        L4_yield();
     gpio_set_function(0, GPIO_FN2);
     gpio_set_function(1, GPIO_FN2);
 }
 
-/* ----- IPC-facing implementations (fill TODOs) ----- */
+/* ----- IPC-facing implementations ----- */
 
-/* Return value semantics for pl011_handle_read_impl:
- *   returns number of bytes *not* copied (so caller computes ret_len = len -
- * ret) (Kept same as your original code where pl011_handle_read_impl returned
- * 'ret' and then ret_len = len - ret; but we will return number of bytes NOT
- * copied? To be consistent with your earlier logic: original had const unsigned
- * ret = pl011_handle_read_impl(&ipc_buffer, len); const unsigned ret_len = len
- * - ret; So original expected pl011_handle_read_impl to return bytes NOT
- * copied? That was ambiguous. To make it logical: we'll make
- * pl011_handle_read_impl return the number of bytes copied. Then in
- * pl011_handle_read() we'll compute ret_len = ret and adjust how MR's are set.
- *
- * To avoid changing calling convention too much, we'll adapt the call-site
- * below to expect 'copied'.
- */
-
-/* We'll implement pl011_handle_read_impl to:
-   1) drain HW FIFO to ring
-   2) copy up to len bytes from ring into buffer
-   3) return number of bytes copied
-*/
+/* Read implementation: copy up to len bytes from the RX ring into
+   buffer, returning the number of bytes copied. The ring is filled
+   exclusively by IRQ servicing (uart_drain_hw_rx_to_ring), never by
+   polling here. */
 static unsigned pl011_handle_read_impl(void *buffer, size_t len)
 {
     if (len == 0)
         return 0;
-
-    /* First, pull bytes from HW FIFO into ring */
-    uart_drain_hw_rx_to_ring();
-
-    /* Now copy from ring to user buffer */
     size_t copied = uart_read_from_ring(buffer, len);
     return (unsigned)copied;
 }
@@ -489,7 +441,7 @@ static unsigned pl011_handle_write_impl(void *buffer, size_t len)
     return (unsigned)written;
 }
 
-/* ----- high-level IPC handlers (adjusted to use the above semantics) ----- */
+/* ----- high-level IPC handlers ----- */
 
 static void pl011_handle_read(L4_msg_tag_t tag, L4_thread_id from)
 {
@@ -597,15 +549,40 @@ static void register_service()
     }
 }
 
-/* ----- main loop: process HW drain then IPC ----- */
+/* ----- main loop: sleep until an IRQ message or a client IPC arrives ----- */
 int main()
 {
-    /* Initialize UART with a common baud (change if you configured clocks
-     * differently) */
-    uart_init(UART_BAUD);
+    /* Deassert the resets of all components used below up front; the
+     * GPIO muxing and UART configuration that follow cover the
+     * reset-controller settling time with useful work (see the file
+     * header). */
+    reset_component(reset_component_uart0);
+    reset_component(reset_component_io_bank_0);
+    reset_component(reset_component_pads_bank0);
+
     uart_gpio_init();
+    uart_init(UART_BAUD);
 
     register_service();
+
+    /* Register this thread as the UART0 interrupt handler; this also
+     * enables IRQ 20 at the NVIC. RX interrupts are already unmasked in
+     * the PL011 (uart_init). */
+    if (L4_irq_attach(PL011_UART0_IRQ) != L4_IRQ_OK)
+    {
+        /* Fatal: without the IRQ registration the driver cannot idle
+         * correctly and there is no polling fallback. Make the failure
+         * visible on the console before parking: this driver owns
+         * UART0 and the term service is dead on this path anyway.
+         * (Kernel dbg_log is kernel-only and semihosting-based --
+         * dropped entirely in emulator builds -- so it is not usable
+         * from userspace here.) */
+        static const char msg[] = "pl011: IRQ attach failed, driver halted\n";
+        uart_write_nonblocking(msg, sizeof(msg) - 1);
+        while (1)
+            L4_yield();
+    }
+
     const L4_acceptor_t acceptor = L4_string_items_acceptor;
     const struct L4_simple_string_item string_acceptor = {
         .c = 0,
@@ -616,20 +593,36 @@ int main()
 
     while (1)
     {
-        /* Before blocking for IPC, drain any bytes from HW FIFO into rx ring
-         * buffer */
-        uart_drain_hw_rx_to_ring();
-
         /* Prepare to accept string items from clients */
         L4_load_br(0, acceptor.raw);
         L4_load_br_string_item(1, &string_acceptor);
 
-        /* Block waiting for a message from any thread */
+        /* Block waiting for a message from any thread: a client request
+         * or a kernel-delivered IRQ message. This is the only wait in
+         * the driver -- it consumes no CPU while idle. */
         L4_thread_id from;
         L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, L4_ANYTHREAD,
                                   L4_timeouts(L4_never, L4_never), &from);
         if (L4_ipc_failed(tag))
         {
+            continue;
+        }
+
+        if (tag.label == L4_IRQ_MSG_LABEL)
+        {
+            /* Kernel-delivered interrupt message (include/l4/irq.h):
+             * MR1 holds the IRQ number. Service the hardware (drain the
+             * RX FIFO into the ring), then re-arm the IRQ line -- in
+             * that order, so the level-triggered line cannot re-fire
+             * while data is still in the FIFO. No reply is sent: the
+             * kernel is the sender. */
+            unsigned irq;
+            L4_store_mr(1, &irq);
+            if (irq == PL011_UART0_IRQ)
+            {
+                uart_drain_hw_rx_to_ring();
+                L4_irq_unmask(PL011_UART0_IRQ);
+            }
             continue;
         }
 

@@ -51,11 +51,14 @@ void syscall_schedule()
     }
 
     // All checks passed, apply changes
-    disable_interrupts();
+    /* Kernel-thread (thread-mode) context: nestable PRIMASK
+     * save/restore around the scheduler-heap mutation, see the
+     * concurrency note in kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     if (prio != (unsigned)-1)
         set_thread_priority(dest_tcb, prio);
     dest_tcb->utcb->processor_no = 0;
-    enable_interrupts();
+    restore_interrupts(primask);
     unsigned tstate = L4_tstate_error;
     switch (dest_tcb->state)
     {

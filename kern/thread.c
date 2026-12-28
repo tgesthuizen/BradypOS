@@ -1,9 +1,11 @@
 #include <kern/debug.h>
 #include <kern/hardware.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/memory.h>
 #include <kern/mpu.h>
 #include <kern/platform.h>
+#include <kern/softirq.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
 #include <l4/errors.h>
@@ -11,6 +13,7 @@
 #include <l4/space.h>
 #include <l4/thread.h>
 #include <stddef.h>
+#include <string.h>
 
 enum
 {
@@ -200,16 +203,22 @@ struct tcb_t *create_thread(L4_thread_id global_id)
     struct tcb_t *tcb = allocate_tcb();
     if (!tcb)
         return NULL;
+    /* Initialize ALL per-thread state, not just the fields the create
+     * path happens to set afterwards: TCB slots are recycled by
+     * allocate_tcb()/free_tcb(), and a reused slot must never carry
+     * stale pointers or state from its previous tenant. ctx.sp in
+     * particular is written through by copy_payload()
+     * (kern/syscall/ipc.c) and by the syscall handlers -- a stale value
+     * would corrupt arbitrary memory. kevent must start unlinked
+     * (pause_thread() kasserts prev/next == NULL), ipc_from must not
+     * match a stale partner specifier, and the sibling links must not
+     * point at foreign lists. */
+    memset(tcb, 0, sizeof *tcb);
     tcb->global_id = global_id;
-    tcb->local_id = 0;
     tcb->pager = L4_NILTHREAD;
     tcb->scheduler = L4_NILTHREAD;
-    tcb->as = NULL;
     tcb->priority = 42; // TODO
-    tcb->sched_seq = 0;
     tcb->state = TS_INACTIVE;
-    tcb->utcb = NULL;
-    tcb->fault_ipc = false;
     thread_list_insert(tcb - tcb_store, global_id);
     return tcb;
 }
@@ -254,21 +263,40 @@ static unsigned find_thread_idx_to_schedule_from_target()
 
 void schedule_next_thread()
 {
+    /* Every scheduler-heap and kalarm mutation in this function runs
+     * with interrupts disabled. PendSV (priority 3) can be preempted
+     * by SysTick and the external IRQs (priority 2), and PRIMASK is
+     * what makes these read-modify-writes atomic against them -- a
+     * suspended context's half-finished heap op is NOT made atomic by
+     * the preemptor's own PRIMASK, so the window must be closed here,
+     * not in the ISR. The external-IRQ ISR itself performs no heap
+     * mutations at all (see the concurrency note in
+     * kern/include/kern/irq.h). This also keeps schedule_target from
+     * being changed under our feet. The nestable save/restore pair is
+     * used so this critical section composes safely with any other
+     * (plain cpsid/cpsie pairs do not nest). */
+    const unsigned primask = save_and_disable_interrupts();
     if (current_thread_idx != THREAD_IDX_INVALID &&
         tcb_store[current_thread_idx].state == TS_RUNNABLE)
         sched_enqueue(current_thread_idx);
 
-    // Disable interrupts so that systick cannot read the kalarm heap with a
-    // race condition. Also make sure that schedule_target is not changed under
-    // our feet.
-    disable_interrupts();
+    /* A pended softirq (an SVC call, or an IRQ latched by the
+     * external-IRQ ISR, which cannot wake the kernel thread itself)
+     * must make the kernel thread runnable. This runs here in PendSV
+     * context with interrupts disabled, so the heap insert is atomic
+     * against SysTick preemption. No-op when the kernel thread is
+     * already runnable (set_thread_state only enqueues on a state
+     * transition into TS_RUNNABLE). */
+    if (softirq_any_pending())
+        set_thread_state(get_kernel_tcb(), TS_RUNNABLE);
+
     const unsigned idx = schedule_target != NULL
                              ? find_thread_idx_to_schedule_from_target()
                              : find_thread_idx_to_schedule();
 
     // TODO: Actual quota management
     update_kalarm_event(&reschedule_event, get_current_time() + 10);
-    enable_interrupts();
+    restore_interrupts(primask);
     current_thread_idx = idx;
 }
 
@@ -329,6 +357,9 @@ void delete_thread(struct tcb_t *tcb)
 {
     // Remove a pending kalarm event (unpause or IPC timeout), if any
     remove_kalarm_event(&tcb->kevent);
+    /* Drop the thread's IRQ registrations (kern/irq.c). Latched IRQs
+     * stay latched and are delivered to a future attacher. */
+    irq_on_thread_delete(tcb->global_id);
     // Remove thread from scheduler heap, if present
     if (tcb->state == TS_RUNNABLE)
     {
@@ -338,16 +369,12 @@ void delete_thread(struct tcb_t *tcb)
     }
     // Delete from thread_list
     thread_list_delete(tcb->global_id);
-    if (tcb->next_sibling)
-        tcb->next_sibling->prev_sibling = tcb->prev_sibling;
-    if (tcb->prev_sibling)
-        tcb->prev_sibling->next_sibling = tcb->next_sibling;
-    /* If the current thread is deleted (e.g. it faulted and is killed by
-     * the HardFault handler), detach it from the scheduler so that the
-     * freed TCB is neither re-inserted into the scheduler heap nor written
-     * to on the next context switch. */
-    if (current_thread_idx == (unsigned)(tcb - tcb_store))
-        current_thread_idx = THREAD_IDX_INVALID;
+    /* Unlink from the AS sibling list before dropping the address-space
+     * reference: as_remove_thread fixes up as->first_thread when the
+     * deleted thread is the head and clears the TCB's own links, so the
+     * freed TCB cannot stay reachable from the list. */
+    if (tcb->as != NULL)
+        as_remove_thread(tcb->as, tcb);
     /* Drop the thread's address-space reference; free the address space
      * (and its MPU mapping list) when the last thread leaves it. The
      * root task's address space is never freed: deleting the root thread
@@ -360,6 +387,12 @@ void delete_thread(struct tcb_t *tcb)
         if (--as->ref_count == 0)
             free_as(as);
     }
+    /* If the current thread is deleted (e.g. it faulted and is killed by
+     * the HardFault handler), detach it from the scheduler so that the
+     * freed TCB is neither re-inserted into the scheduler heap nor written
+     * to on the next context switch. */
+    if (current_thread_idx == (unsigned)(tcb - tcb_store))
+        current_thread_idx = THREAD_IDX_INVALID;
     tcb->global_id = L4_NILTHREAD;
     tcb->fault_ipc = false;
     free_tcb(tcb);
@@ -384,6 +417,25 @@ struct tcb_t *get_current_thread()
     if (current_thread_idx == THREAD_IDX_INVALID)
         return NULL;
     return &tcb_store[current_thread_idx];
+}
+
+/* Strong kernel definition of L4_my_utcb(). libl4's weak default
+ * (lib/l4/utcb.c) returns &__utcb, a symbol only userspace binaries
+ * provide. The kernel links libl4.a for helpers like L4_thread_no();
+ * extracting lib/l4/thread.c.obj drags in its L4_my_global_id, which
+ * references L4_my_utcb, which makes the linker extract utcb.c.obj and
+ * its undefined __utcb reference. Non-LTO links survive because
+ * --gc-sections drops that dead chain (per-function sections); the LTO
+ * backend emits monolithic .text in its ltrans objects, so GC cannot
+ * drop it and Debug+LTO fails to link. Defining L4_my_utcb here keeps
+ * utcb.c.obj out of the kernel link entirely. In kernel context "my
+ * UTCB" is the current thread's UTCB. Note: include/l4/utcb.h declares
+ * the function __attribute__((const)), which this definition does not
+ * honor (it reads scheduler state); no kernel code calls it today. */
+L4_utcb_t *L4_my_utcb()
+{
+    struct tcb_t *const current = get_current_thread();
+    return current ? current->utcb : NULL;
 }
 
 static __attribute__((used)) struct thread_context_t *get_current_ctx()

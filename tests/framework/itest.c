@@ -134,9 +134,20 @@ static void ensure_term_service(void)
     }
 }
 
-static bool term_write(const char *buf, size_t size)
+/* Sends `size` bytes at `buf` to the term-protocol server `server` as
+ * chunked TERM_WRITE messages. Returns true when the server accepted all
+ * bytes, false on IPC errors, protocol violations, or when the server
+ * kept replying 0 bytes past TERM_WRITE_ZERO_RETRY_LIMIT.
+ *
+ * A 0-byte reply is transient, not an error: the server's TX path is
+ * non-blocking (it fills the HW TX FIFO once and replies with the count
+ * actually written), so the reply is 0 whenever clients emit faster than
+ * the baud rate drains the FIFO. Giving up there silently drops output,
+ * so yield (letting the UART drain and other threads run) and retry,
+ * bounded by TERM_WRITE_ZERO_RETRY_LIMIT consecutive 0-byte replies. */
+static bool term_write_to(L4_thread_id server, const char *buf, size_t size)
 {
-    ensure_term_service();
+    unsigned zero_replies = 0;
     while (size)
     {
         const size_t chunk = size > ITEST_TERM_CHUNK ? ITEST_TERM_CHUNK : size;
@@ -153,23 +164,55 @@ static bool term_write(const char *buf, size_t size)
                                                    .ptr = (unsigned)buf};
         L4_load_string_item(TERM_WRITE_BUF, &item);
         L4_thread_id from;
-        const L4_msg_tag_t answer = L4_ipc(
-            term_service, term_service, L4_timeouts(L4_never, L4_never), &from);
+        const L4_msg_tag_t answer =
+            L4_ipc(server, server, L4_timeouts(L4_never, L4_never), &from);
         if (L4_ipc_failed(answer) || answer.label != TERM_WRITE_RET)
         {
             return false;
         }
         unsigned written;
         L4_store_mr(TERM_WRITE_RET_SIZE, &written);
-        if (written == 0 || written > chunk)
+        if (written > chunk)
         {
+            /* Protocol violation: the server claims to have written more
+             * bytes than we sent. */
             return false;
         }
+        if (written == 0)
+        {
+            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+            {
+                return false;
+            }
+            L4_yield();
+            continue;
+        }
+        zero_replies = 0;
         buf += written;
         size -= written;
     }
     return true;
 }
+
+static bool term_write(const char *buf, size_t size)
+{
+    ensure_term_service();
+    return term_write_to(term_service, buf, size);
+}
+
+/* Test hook: same client logic as the framework's own output path, but
+ * against an explicit server thread. Lets suites exercise the 0-byte
+ * retry policy against a mock term server -- the real pl011 never
+ * replies 0 on the rp2040js emulator, whose UART drains instantly. See
+ * itest.h. */
+bool itest_term_write_to(L4_thread_id server, const char *buf, size_t size)
+{
+    return term_write_to(server, buf, size);
+}
+
+/* Defined below; used by itest_print_line to fail loudly when the term
+ * service persistently refuses output. */
+static void park_forever(void) __attribute__((noreturn));
 
 void itest_print_line(const char *line)
 {
@@ -187,7 +230,15 @@ void itest_print_line(const char *line)
     frame[0] = '\n';
     memcpy(frame + 1, line, n);
     frame[n + 1] = '\n';
-    term_write(frame, n + 2);
+    if (!term_write(frame, n + 2))
+    {
+        /* The term service kept refusing the write (IPC error or more
+         * than TERM_WRITE_ZERO_RETRY_LIMIT consecutive 0-byte replies).
+         * Dropping the line could hide a FAIL from the host runner and
+         * let a broken suite pass, so fail loudly instead: parking makes
+         * the runner time out and report the suite as failed. */
+        park_forever();
+    }
 }
 
 /* Bounds-checked line building: all append helpers take the end of the
@@ -248,6 +299,41 @@ void itest_print_hex_line(const char *prefix, unsigned value)
     itest_print_line(line_buf);
 }
 
+/* TERM_READ client (include/term.h protocol): posts a string-item
+ * acceptor over `buf`, requests up to `size` bytes and returns the
+ * number of bytes the driver copied into `buf` (0 when its RX ring was
+ * empty), or -1 on IPC/protocol errors. Mirrors the readline() client
+ * in usr/bsh/bsh.c. */
+int itest_term_read(void *buf, unsigned size)
+{
+    ensure_term_service();
+    if (L4_is_nil_thread(term_service) || size == 0)
+        return -1;
+    const struct L4_simple_string_item acceptor_item = {
+        .c = 0,
+        .type = L4_data_type_string_item,
+        .compound = 0,
+        .length = size,
+        .ptr = (unsigned)buf};
+    L4_load_br(0, L4_string_items_acceptor.raw);
+    L4_load_br_string_item(1, &acceptor_item);
+    L4_load_mr(
+        TERM_READ_OP,
+        (L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = TERM_READ}.raw);
+    L4_load_mr(TERM_READ_FLAGS, 0);
+    L4_load_mr(TERM_READ_SIZE, size);
+    L4_thread_id from;
+    const L4_msg_tag_t answer = L4_ipc(term_service, term_service,
+                                       L4_timeouts(L4_never, L4_never), &from);
+    if (L4_ipc_failed(answer) || answer.label != TERM_READ_RET)
+        return -1;
+    struct L4_simple_string_item item;
+    L4_store_string_item(TERM_READ_RET_STR, &item);
+    if (item.ptr != (unsigned)buf || item.length > size)
+        return -1;
+    return (int)item.length;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Per-thread UTCB resolution                                                */
 /* ------------------------------------------------------------------------- */
@@ -285,7 +371,6 @@ static unsigned get_got(void)
     return got;
 }
 
-static void park_forever(void) __attribute__((noreturn));
 static void park_forever(void)
 {
     /* Block receiving from ourselves: nobody ever sends to us, and a
@@ -297,10 +382,13 @@ static void park_forever(void)
                &from);
 }
 
-/* Send ROOT_EXIT_NOTIFY to the pager (root) and delete our own thread.
+/* Send ROOT_EXIT_NOTIFY to the pager (root) and park forever.
  * Used by the main thread after all cases have run, so that a sequential
  * test driver (which spawned us via ROOT_SPAWN) is notified and can
- * proceed to the next suite. Deleting the thread frees the TCB slot.
+ * proceed to the next suite. Root deletes our thread and reclaims our
+ * pages when it processes the notification (usr/root/root.c), so we must
+ * NOT delete ourselves here -- root frees our stack pages as part of the
+ * reclaim.
  *
  * Child threads still use park_forever() — they are joined and deleted
  * by the main thread before it exits. */
@@ -319,10 +407,9 @@ static void itest_main_exit(int code)
          * the exit code and hanging the sequential driver forever. */
         L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     }
-    /* Delete own thread to free the TCB slot for the next suite. */
-    L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,
-                      (L4_thread_id)-1, (void *)-1);
-    park_forever(); /* in case the delete fails */
+    /* Park without burning CPU until root deletes us (blocked receive
+     * from ourselves; nobody ever sends to us). */
+    park_forever();
 }
 
 static void itest_thread_finish(struct itest_slot *slot, int code)
