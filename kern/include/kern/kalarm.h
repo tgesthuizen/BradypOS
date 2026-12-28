@@ -4,7 +4,6 @@
 enum kalarm_type
 {
     KALARM_RESCHEDULE,
-    KALARM_UNPAUSE,
     KALARM_TIMEOUT,
 };
 

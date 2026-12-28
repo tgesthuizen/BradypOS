@@ -50,10 +50,17 @@ static __attribute__((used)) void __isr_svcall(unsigned syscall_number)
     {
     case SYS_THREAD_SWITCH:
     {
-        disable_interrupts();
-        if (current_thread != get_kernel_tcb())
-            pause_thread(current_thread, get_current_time() + 1);
-        enable_interrupts();
+        /* L4 X.2 ThreadSwitch: the caller releases the processor and
+         * remains runnable; the destination is dispatched next (the
+         * schedule_target mechanism picks it out of the runnable heap
+         * regardless of priority), or -- for L4_NILTHREAD (L4_yield) --
+         * the scheduler picks the next thread by priority and FIFO
+         * order. The caller is re-enqueued at the FIFO tail among
+         * equal-priority threads (sched_enqueue stamps a fresh sequence
+         * number), so a yield hands the processor to peers first. There
+         * is deliberately no timed suspension: a pause state is not part
+         * of L4 X.2, and a yield with no other runnable thread simply
+         * re-dispatches the caller. */
         request_reschedule(
             find_thread_by_global_id((L4_thread_id)psp[THREAD_CTX_STACK_R0]));
     }

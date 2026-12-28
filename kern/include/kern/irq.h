@@ -49,8 +49,7 @@ struct tcb_t;
  *   external IRQs (priority 2) or PendSV (priority 3), and no svc
  *   instruction executes in handler mode. (NMI/HardFault can preempt
  *   anything but are fatal anyway.)
- * - SysTick-ISR heap mutations (unpause_thread, do_ipc_timeout) are
- *   PRIMASK-wrapped.
+ * - SysTick-ISR heap mutations (do_ipc_timeout) are PRIMASK-wrapped.
  * - Kernel-thread (thread-mode) heap mutations -- every syscall
  *   handler that softirq_svc() dispatches to (ipc, space_control,
  *   thread_control, schedule, processor_control), unblock_caller(),

@@ -66,6 +66,7 @@ bool term_write(L4_thread_id term_service, const unsigned char *buf,
                 size_t size)
 {
     unsigned zero_replies = 0;
+    unsigned long stall_start = 0;
     while (size)
     {
         L4_load_mr(
@@ -95,11 +96,15 @@ bool term_write(L4_thread_id term_service, const unsigned char *buf,
         if (written == 0)
         {
             /* 0-byte reply is transient (TX FIFO still full -- the
-             * server's TX path is non-blocking). Spinning without a yield
-             * would never let the FIFO drain, so yield and retry, bounded
-             * by TERM_WRITE_ZERO_RETRY_LIMIT, instead of dropping output
-             * or livelocking. See include/term.h. */
-            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+             * server's TX path is non-blocking). Yield and retry within
+             * the time-based budget of include/term.h (a yield only
+             * round-robins the scheduler, so the budget must be measured
+             * in clock ticks, not retry count) instead of dropping
+             * output or livelocking. */
+            if (zero_replies == 0)
+                stall_start = (unsigned long)L4_system_clock().raw;
+            ++zero_replies;
+            if (term_write_retry_exhausted(zero_replies, stall_start))
             {
                 return false;
             }
