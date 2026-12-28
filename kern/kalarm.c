@@ -2,6 +2,7 @@
 #include <kern/interrupts.h>
 #include <kern/kalarm.h>
 #include <kern/platform.h>
+#include <kern/stack_canary.h>
 #include <kern/thread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -108,6 +109,10 @@ static void (*kalarm_event_funcs[])(unsigned data) = {
 static __attribute__((used)) void __isr_systick()
 {
     dbg_log(DBG_INTERRUPT, "Executing systick\n");
+    /* Stack high-water canary (issue #59): sample both kernel stacks
+     * once per tick, early in the ISR so the measurement carries as
+     * little of this handler's own frame as possible. */
+    stack_canary_check();
     ++current_time;
     while (has_pending_kalarm())
     {

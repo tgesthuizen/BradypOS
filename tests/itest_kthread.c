@@ -82,6 +82,17 @@
  *   The ROM-write trigger from the task description is deliberately NOT
  *   attempted: in rp2040js it cannot fault and would only corrupt the
  *   emulated boot ROM.
+ * - stack_canary (issue #59, kern/stack_canary.c + kern/start.s +
+ *   kern/systhread.c): the kernel fills both 512-byte kernel stacks with
+ *   a canary pattern at boot and scans them on every systick, publishing
+ *   the high-water marks in the KIP (include/l4/kip.h). The case reads
+ *   the marks via L4_kernel_interface(), drives deferred syscalls with an
+ *   echo-child ping round trip, waits a few ticks and re-reads: both
+ *   marks must be non-zero (without the canary the KIP words stay 0 and
+ *   the case FAILs -- fail-before verified against a kernel built
+ *   without kern/stack_canary.c), must not decrease, and must stay below
+ *   the 90% panic threshold (reaching the checks at all proves no
+ *   false-positive panic on a normal boot/load).
  *
  * Framework notes:
  * - Children run an "echo loop": they block receiving from the parent and
@@ -894,6 +905,100 @@ static void case_hardfault_kill(void)
                     "hardfault_kill: delete of survived child failed");
     itest_print_line(
         "NOTE itest_kthread.hardfault_kill skip: no fault trigger in emulator");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Case: stack_canary -- kernel stack high-water monitoring (issue #59)       */
+/* ------------------------------------------------------------------------- */
+
+/* The kernel fills both 512-byte kernel stacks with a canary pattern at
+ * boot (the exception stack at KERN_STACK_REGION_BASE in kern/start.s,
+ * the kernel thread's process stack kern_stack in kern/systhread.c) and
+ * scans them on every systick tick (stack_canary_check, called from
+ * __isr_systick in kern/kalarm.c), publishing the high-water marks in
+ * bytes in the KIP words kern_stack_high_water /
+ * kern_thread_stack_high_water (include/l4/kip.h).
+ *
+ * The case reads the marks via L4_kernel_interface(), drives deferred
+ * syscalls (an echo-child ping round trip runs two SYS_IPC syscalls on
+ * the kernel thread stack plus the context switches on the exception
+ * stack), waits a few systick ticks so the canary samples the stacks
+ * after that load, and re-reads the marks:
+ * - both must be > 0 -- on a kernel WITHOUT the canary nothing ever
+ *   writes the KIP words, they stay 0 and the case FAILs (fail-before
+ *   verified by running this suite against a kernel built without
+ *   kern/stack_canary.c);
+ * - they must not decrease between the two reads;
+ * - they must stay below the 90% panic threshold (460 of 512 bytes) --
+ *   at or above it the kernel panics, which wedges the machine, so
+ *   reaching these checks at all also proves the canary does not
+ *   false-positive on a normal boot/load. */
+static void case_stack_canary(void)
+{
+    volatile L4_kip_t *const kip =
+        (volatile L4_kip_t *)L4_kernel_interface(NULL, NULL, NULL);
+    ITEST_CHECK_MSG(kip != NULL, "stack_canary: L4_kernel_interface failed");
+    if (kip == NULL)
+        return;
+    /* Layout sanity: utcb_info sits immediately after the reserved area
+     * that holds the two high-water words; if the KIP offsets ever
+     * drifted between kern/kip.s and include/l4/kip.h, this catches it
+     * before the high-water reads below are trusted. */
+    ITEST_CHECK_MSG(kip->utcb_info == ((9u << 16) | (3u << 10) | (140 / 4)),
+                    "stack_canary: KIP layout mismatch");
+
+    const unsigned exc_before = kip->kern_stack_high_water;
+    const unsigned thread_before = kip->kern_thread_stack_high_water;
+
+    /* Drive kernel stack usage: spawn an echo child and ping it a few
+     * times (deferred SYS_IPC on the kernel thread stack, context
+     * switches on the exception stack), then retire it. */
+    const L4_thread_id me = L4_my_global_id();
+    child_ipc_error = 0;
+    const L4_thread_id child = itest_thread_spawn(1, echo_child_fn, (void *)me);
+    ITEST_CHECK_MSG(child != L4_NILTHREAD, "stack_canary: spawn failed");
+    if (child != L4_NILTHREAD)
+    {
+        for (unsigned i = 0; i < 8; ++i)
+            ITEST_CHECK_MSG(ping_echo_child(child, 0x50 + i),
+                            "stack_canary: ping failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(1, child),
+                        "stack_canary: cleanup failed");
+    }
+    ITEST_CHECK_MSG(child_ipc_error == 0, "stack_canary: child IPC error");
+
+    /* Wait (bounded) for a few systick ticks so the canary check, which
+     * runs from __isr_systick, samples both stacks after the load above. */
+    const unsigned long t0 = itest_clock();
+    unsigned long waited = 0;
+    for (unsigned long i = 0; i < 1500000 && waited < 3; ++i)
+        waited = itest_clock() - t0;
+    ITEST_CHECK_MSG(waited >= 3, "stack_canary: system clock did not advance");
+
+    const unsigned exc_after = kip->kern_stack_high_water;
+    const unsigned thread_after = kip->kern_thread_stack_high_water;
+    itest_print_hex_line(
+        "NOTE itest_kthread.stack_canary exc-stack high-water ", exc_after);
+    itest_print_hex_line(
+        "NOTE itest_kthread.stack_canary thread-stack high-water ",
+        thread_after);
+
+    ITEST_CHECK_MSG(exc_after > 0,
+                    "stack_canary: exception stack high-water still 0");
+    ITEST_CHECK_MSG(thread_after > 0,
+                    "stack_canary: kernel thread stack high-water still 0");
+    ITEST_CHECK_MSG(exc_after >= exc_before,
+                    "stack_canary: exception stack high-water decreased");
+    ITEST_CHECK_MSG(thread_after >= thread_before,
+                    "stack_canary: kernel thread stack high-water decreased");
+    /* 90% of the 512-byte stacks = 460 bytes; at or above that the kernel
+     * panics (see STACK_CANARY_PANIC_PERCENT in kern/stack_canary.c). */
+    ITEST_CHECK_MSG(
+        exc_after < 460,
+        "stack_canary: exception stack high-water at panic threshold");
+    ITEST_CHECK_MSG(
+        thread_after < 460,
+        "stack_canary: kernel thread stack high-water at panic threshold");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1803,6 +1908,10 @@ void itest_suite_main(void)
         {"create_delete_churn", case_create_delete_churn},
         {"hardfault_kill", case_hardfault_kill},
         {"spawn_frame_write", case_spawn_frame_write},
+        /* stack_canary runs last: it spawns/pings/deletes a slot1 child
+         * of its own and only reads KIP words otherwise, so it does not
+         * disturb the ordering-sensitive cases above. */
+        {"stack_canary", case_stack_canary},
     };
     itest_run("itest_kthread", cases, sizeof(cases) / sizeof(cases[0]));
 }
