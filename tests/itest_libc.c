@@ -593,12 +593,36 @@ static int name_in(char names[][MAXNAMLEN + 1], unsigned n, const char *name)
     return 0;
 }
 
-static const char *case_dirent_list_etc(void)
+/* /etc always holds version, inittab and motd.txt plus the genromfs "."
+ * and ".." entries; images that contain privileged-main suites (issue
+ * #52) additionally hold "privileged" (mkdist generates it from the
+ * CMake PRIVILEGED_MAIN properties of the components in the image).
+ * Returns 1 when the listing is exactly the expected set plus any
+ * number of "privileged" entries (a directory cannot list the same name
+ * twice, so that means at most one). */
+static int etc_listing_ok(char names[][MAXNAMLEN + 1], unsigned n)
 {
-    /* The libc.yaml image's /etc holds version, inittab and motd.txt
-     * plus the genromfs "." and ".." entries. */
     static const char *const expected[] = {".", "..", "version", "inittab",
                                            "motd.txt"};
+    for (unsigned i = 0; i < 5; ++i)
+        if (!name_in(names, n, expected[i]))
+            return 0;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        int known = 0;
+        for (unsigned e = 0; e < 5; ++e)
+            if (strcmp(names[i], expected[e]) == 0)
+                known = 1;
+        if (known)
+            continue;
+        if (strcmp(names[i], "privileged") != 0)
+            return 0; /* unexpected entry */
+    }
+    return 1;
+}
+
+static const char *case_dirent_list_etc(void)
+{
     DIR *const d = opendir("/etc");
     if (d == NULL)
         return "opendir(/etc) failed";
@@ -618,18 +642,10 @@ static const char *case_dirent_list_etc(void)
         types[n] = de->d_type;
         ++n;
     }
-    if (n != 5)
+    if (!etc_listing_ok(names, n))
     {
         closedir(d);
-        return "wrong entry count in /etc";
-    }
-    for (unsigned i = 0; i < 5; ++i)
-    {
-        if (!name_in(names, n, expected[i]))
-        {
-            closedir(d);
-            return "expected entry missing in /etc listing";
-        }
+        return "wrong entry set in /etc";
     }
     /* d_type mapping: regular files DT_REG. genromfs emits "." and
      * ".." as hardlinks in subdirectories ("." points at the directory
@@ -964,6 +980,7 @@ static const char *case_dirent_readdir_r(void)
         return "opendir(/etc) for readdir_r failed";
     struct dirent entry;
     struct dirent *result;
+    static char names[8][MAXNAMLEN + 1];
     unsigned n = 0;
     for (;;)
     {
@@ -985,12 +1002,19 @@ static const char *case_dirent_readdir_r(void)
             closedir(d);
             return "readdir_r returned an empty name";
         }
+        if (n >= 8)
+        {
+            closedir(d);
+            return "more than 8 entries in /etc";
+        }
+        strncpy(names[n], entry.d_name, MAXNAMLEN);
+        names[n][MAXNAMLEN] = '\0';
         ++n;
     }
-    if (n != 5)
+    if (!etc_listing_ok(names, n))
     {
         closedir(d);
-        return "readdir_r listed a wrong entry count for /etc";
+        return "readdir_r listed a wrong entry set for /etc";
     }
     if (closedir(d) != 0)
         return "closedir failed";

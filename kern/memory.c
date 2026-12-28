@@ -66,14 +66,14 @@ static unsigned alloc_as()
  * and the back-links consistent. A thread with tcb->as == NULL is in
  * no list and must carry NULL sibling pointers.
  *
- * The list order is observable: the IPC partner walks take the FIRST
- * viable match, and find_ipc_partner_local matches local ids coarsely
- * (L4_same_threads compares thread numbers, i.e. id >> 14, so UTCB
- * addresses within one 16 KiB block collide). Insertion therefore
+ * The list order is observable: the any/anylocal IPC partner walks take
+ * the FIRST viable match. (find_ipc_partner_local formerly matched local
+ * ids coarsely via L4_same_threads -- thread number, id >> 14, so UTCB
+ * addresses within one 16 KiB block collided; it now matches the UTCB
+ * address exactly, see kern/syscall/ipc.c.) Insertion therefore still
  * preserves the relative order of the threads already in the list:
  * as_add_thread appends at the tail, and the thread_control create
- * path keeps its historical insert-after-the-space-specifier position.
- * (Fixing the coarse local-id match itself is out of scope here.) */
+ * path keeps its historical insert-after-the-space-specifier position. */
 
 void as_add_thread(struct as_t *as, struct tcb_t *tcb)
 {

@@ -556,22 +556,27 @@ find_ipc_partner_local(struct tcb_t *target, L4_thread_id who, bool sending,
     for (struct tcb_t *local_thread = first_local_thread; local_thread;
          local_thread = local_thread->next_sibling)
     {
+        /* A local thread ID is the thread's UTCB address (spec p.14:
+         * low 6 bits 0; thread_control.c sets local_id = utcb_location),
+         * so the match must be exact address equality. The former
+         * L4_same_threads() compare (thread number, id >> 14) collided
+         * for every UTCB address within one 16 KiB block -- all threads
+         * of an address space typically share it -- and could deliver a
+         * message to the wrong sibling. */
+        if (local_thread->local_id != who)
+            continue;
+        /* The thread exists: mirror the global-id path in
+         * find_ipc_partner() -- notready (with the tcb) when it is not
+         * in the required state or not a viable partner; only an ID
+         * matching no thread in the address space is nonexistent. */
         if (local_thread->state == target_state &&
-            L4_same_threads(local_thread->local_id, who))
+            is_viable_ipc_partner(target, local_thread))
         {
-            if (is_viable_ipc_partner(target, local_thread))
-            {
-                *tcb_out = local_thread;
-                return ipc_partner_found;
-            }
-            else
-            {
-                /* The thread exists but is not a viable partner: report
-                 * notready WITH the tcb (see find_ipc_partner). */
-                *tcb_out = local_thread;
-                return ipc_partner_notready;
-            }
+            *tcb_out = local_thread;
+            return ipc_partner_found;
         }
+        *tcb_out = local_thread;
+        return ipc_partner_notready;
     }
     return ipc_partner_nonexistent;
 }

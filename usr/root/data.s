@@ -12,9 +12,15 @@ __stack:
 __sp:
 	.size __stack,.-__stack
 
-	.align 9
+	/* 1024-byte aligned and 1024 bytes in size: the area holds three
+	 * UTCB slots (root +0, romfs server +192, privileged-suite main
+	 * +384; stride 192 = 3*64 keeps every slot 64-byte aligned so each
+	 * UTCB address is a valid local thread ID per L4 X.2 p.14). The
+	 * .align 10 also raises the rw PT_LOAD p_align to 1024, which makes
+	 * the boot loader place the segment 1024-aligned at runtime. */
+	.align 10
 	.global __utcb
 	.type __utcb, %object
 __utcb:
-	.space 512
+	.space 1024
 	.size __utcb,.-__utcb

@@ -3,10 +3,38 @@
 #include <l4/ipc.h>
 #include <l4/schedule.h>
 #include <l4/space.h>
+#include <stdbool.h>
 #include <string.h>
 #include <vfs/client.h>
 
 void kill_root_thread();
+
+/* ----- privileged program list (/etc/privileged, issue #52) --------------
+ *
+ * Programs listed here are spawned inside root's own address space (L4
+ * X.2 p.7 privileged threads) instead of a fresh unprivileged one. The
+ * list is root's own boot configuration -- a spawn requester cannot
+ * elevate itself by asking for a privileged spawn; root only honors
+ * names it was configured with. Matching is by romfs file name (the
+ * last path component, at most 15 characters + NUL per romfs.h), which
+ * is unique for all in-tree programs. mkdist.py generates the file from
+ * the CMake PRIVILEGED_MAIN target properties of the components present
+ * in the image. */
+#define PRIVILEGED_MAX_ENTRIES 8
+#define PRIVILEGED_NAME_MAX 16
+
+static char privileged_names[PRIVILEGED_MAX_ENTRIES][PRIVILEGED_NAME_MAX];
+static unsigned privileged_count;
+
+bool root_program_is_privileged(const char *name)
+{
+    for (unsigned i = 0; i < privileged_count; ++i)
+    {
+        if (strcmp(privileged_names[i], name) == 0)
+            return true;
+    }
+    return false;
+}
 
 enum
 {
@@ -24,6 +52,8 @@ static void swap_fds(int *fda, int *fdb)
 }
 
 static char filename_buf[VFS_PATH_MAX];
+
+static void parse_privileged_list(L4_thread_id romfs_server);
 
 static void parse(L4_thread_id romfs_server, const char *str_start,
                   const char *end)
@@ -98,7 +128,8 @@ static void parse(L4_thread_id romfs_server, const char *str_start,
                             name_len = sizeof(name_buf) - 1;
                         memcpy(name_buf, str_start, name_len);
                         name_buf[name_len] = '\0';
-                        load_executable(exe_mapping.addr, name_buf);
+                        load_executable(exe_mapping.addr, name_buf,
+                                        root_program_is_privileged(name_buf));
                     }
                 }
                 if (dir_fd != ROOT_FD)
@@ -173,4 +204,59 @@ void parse_init_config(L4_thread_id romfs_server)
     parse(romfs_server, inittab_mapping.addr,
           inittab_mapping.addr + inittab_stat.size);
     close(romfs_server, INITTAB_FD);
+
+    /* Optional privileged-program list; absence means an empty list. */
+    parse_privileged_list(romfs_server);
+}
+
+/* Read /etc/privileged (newline-separated romfs file names) into the
+ * privileged-name table. Missing file, unreadable file or an over-long
+ * list all degrade to "no privileged programs" rather than failing the
+ * boot: privileged spawns are an opt-in test mechanism. */
+static void parse_privileged_list(L4_thread_id romfs_server)
+{
+    privileged_count = 0;
+    /* ROOT_FD still holds the romfs root from parse_init_config (parse()
+     * never closes it); re-opening it would fail on the busy fd. */
+    static const char etc_path[] = "etc";
+    if (!open_at(romfs_server, ROOT_FD, ETC_FD, etc_path, sizeof(etc_path) - 1))
+        return;
+    static const char priv_path[] = "privileged";
+    if (!open_at(romfs_server, ETC_FD, INITTAB_FD, priv_path,
+                 sizeof(priv_path) - 1))
+    {
+        close(romfs_server, ETC_FD);
+        return;
+    }
+    close(romfs_server, ETC_FD);
+    const struct vfs_stat_result st =
+        stat(romfs_server, INITTAB_FD, filename_buf);
+    if (!st.success)
+    {
+        close(romfs_server, INITTAB_FD);
+        return;
+    }
+    const struct map_result mapping = map(romfs_server, INITTAB_FD, 0, st.size);
+    close(romfs_server, INITTAB_FD);
+    if (L4_is_nil_fpage(mapping.fpage))
+        return;
+
+    const char *pos = mapping.addr;
+    const char *const end = mapping.addr + st.size;
+    while (pos < end && privileged_count < PRIVILEGED_MAX_ENTRIES)
+    {
+        const char *nl = pos;
+        while (nl < end && *nl != '\n')
+            ++nl;
+        size_t len = (size_t)(nl - pos);
+        if (len > 0 && pos[len - 1] == '\r')
+            --len;
+        if (len > 0 && len < PRIVILEGED_NAME_MAX)
+        {
+            memcpy(privileged_names[privileged_count], pos, len);
+            privileged_names[privileged_count][len] = '\0';
+            ++privileged_count;
+        }
+        pos = nl + 1;
+    }
 }

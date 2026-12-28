@@ -18,7 +18,8 @@ enum
 {
     L4_NILTHREAD = 0,
     L4_ANYTHREAD = 0xFFFFFFFF,
-    L4_ANYLOCALTHREAD = 0xFFFFFFB0,
+    /* L4 X.2 p.14: anylocalthread is -1 with the 6 lowermost bits 0. */
+    L4_ANYLOCALTHREAD = 0xFFFFFFC0,
 };
 
 inline L4_thread_id L4_global_id(unsigned number, unsigned version)
@@ -32,13 +33,19 @@ inline bool L4_same_threads(L4_thread_id lhs, L4_thread_id rhs)
     return L4_thread_no(lhs) == L4_thread_no(rhs);
 }
 inline bool L4_is_nil_thread(L4_thread_id tid) { return tid == L4_NILTHREAD; }
+/* L4 X.2 p.14: local thread IDs are identified by the 6 lowermost bits
+ * being 0; a global ID must have at least one of the lowermost 6 version
+ * bits set. (The kernel formerly tested 7 bits, which misclassified
+ * 64-byte-aligned UTCB addresses -- valid local IDs -- as global IDs and
+ * made every same-address-space IPC reply to them fail with
+ * nonexistent_partner.) */
 inline bool L4_is_local_id(L4_thread_id tid)
 {
-    return (tid & ((1 << 7) - 1)) == 0;
+    return (tid & ((1 << 6) - 1)) == 0;
 }
 inline bool L4_is_global_id(L4_thread_id tid)
 {
-    return (tid & ((1 << 7) - 1)) != 0;
+    return (tid & ((1 << 6) - 1)) != 0;
 }
 L4_thread_id L4_local_id_of(L4_thread_id tid);
 L4_thread_id L4_global_id_of(L4_thread_id tid);

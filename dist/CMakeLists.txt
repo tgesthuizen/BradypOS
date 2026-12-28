@@ -55,10 +55,19 @@ foreach(_entry ${_dist_components})
   if(_init_task)
     set(_init_json "\"${_init_task}\"")
   endif()
+  # Privileged spawns (issue #52): components whose target sets
+  # PRIVILEGED_MAIN are started inside root's own address space; mkdist
+  # lists them in /etc/privileged.
+  get_target_property(_privileged_main ${_target} PRIVILEGED_MAIN)
+  set(_priv_json "false")
+  if(_privileged_main)
+    set(_priv_json "true")
+  endif()
   string(JSON _component SET "{}" elf "\"$<TARGET_FILE:${_target}>\"")
   string(JSON _component SET "${_component}" output_name "\"${_output_name}\"")
   string(JSON _component SET "${_component}" dir "\"${_dir}\"")
   string(JSON _component SET "${_component}" init ${_init_json})
+  string(JSON _component SET "${_component}" privileged ${_priv_json})
   string(JSON _manifest SET "${_manifest}" components ${_target} "${_component}")
 endforeach()
 

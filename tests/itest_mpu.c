@@ -325,6 +325,8 @@ static volatile unsigned resolve_target_page[128] __attribute__((aligned(512)));
  *   [SP+0]  value to store       -> r0
  *   [SP+4]  target address        -> r1
  *   [SP+8]  result page address   -> r2
+ *   [SP+12] own UTCB address      -> r3 (issue #52: root's pool page;
+ *                                   the child nils its own acceptor)
  *
  * The store at mpu_resolve_store_ip is the faulting instruction: the
  * target page is unmapped in the child's AS until the pager's map-item
@@ -338,9 +340,11 @@ __attribute__((naked, aligned(512))) static void resolve_child_entry(void)
 {
     asm volatile(
         "pop {r0, r1}\n\t" /* r0 = value, r1 = target address */
+        "pop {r2, r3}\n\t" /* r2 = result page, r3 = own UTCB address */
+        "movs r4, #0\n\t"
+        "str r4, [r3, #108]\n\t" /* nil own acceptor (UTCB br[0]) */
         "mpu_resolve_store_ip:\n\t"
         "str r0, [r1]\n\t" /* faulting store; re-executed after resolve */
-        "pop {r2}\n\t"     /* r2 = result page address */
         "movs r3, #1\n\t"
         "str r3, [r2]\n\t"     /* result[0] = 1: reached past the store */
         "str r0, [r2, #4]\n\t" /* result[1] = fault-time r0 */
@@ -354,14 +358,16 @@ extern char mpu_resolve_store_ip[];
  * first store faults until the pager resolves it; after an unmap
  * revokes the derived mapping, the store faults again. Used by the
  * unmap provenance tests. Same stack layout as resolve_child_entry:
- * [SP]=value, [SP+4]=target, [SP+8]=result page. */
+ * [SP]=value, [SP+4]=target, [SP+8]=result page, [SP+12]=own UTCB. */
 asm(".global mpu_loop_store_ip\n\t");
 
 __attribute__((naked, aligned(512))) static void resolve_loop_entry(void)
 {
     asm volatile(
         "pop {r0, r1}\n\t" /* r0 = value, r1 = target address */
-        "pop {r2}\n\t"     /* r2 = result page address */
+        "pop {r2, r3}\n\t" /* r2 = result page, r3 = own UTCB address */
+        "movs r4, #0\n\t"
+        "str r4, [r3, #108]\n\t" /* nil own acceptor (UTCB br[0]) */
         "mpu_loop_store_ip:\n"
         "1:\n\t"
         "str r0, [r1]\n\t" /* faulting store (at the exported label) */
@@ -393,18 +399,24 @@ struct resolve_child_params
 };
 
 /* Delete a resolve child, freeing its TCB slot and its address space
- * (the AS refcount drops to zero when its last thread dies). */
+ * (the AS refcount drops to zero when its last thread dies). Issue #52:
+ * unprivileged callers may not invoke ThreadControl themselves; root
+ * deletes threads it created for us. */
 static void delete_resolve_child(L4_thread_id child)
 {
-    L4_thread_control(child, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
-                      (void *)-1);
+    itest_root_thread_delete(child);
 }
 
 /* Create a child in a FRESH address space with this suite as pager and
- * scheduler, map its stack, code and result pages into that AS, nil
- * its acceptor, and start it at `entry` via the pager start protocol.
- * On failure returns L4_NILTHREAD, sets *stage to a static diagnostic
- * string and *err to the L4 error code (when a syscall failed). */
+ * scheduler, map its stack, code and result pages into that AS, and
+ * start it at `entry` via the pager start protocol. Issue #52: the
+ * create + AS configuration go through root (unprivileged callers may
+ * not invoke ThreadControl/SpaceControl themselves, L4 X.2 §2.4/§2.5);
+ * root picks the UTCB area from its own pool, so the child nils its own
+ * acceptor as its first action (the parent can no longer write the
+ * child's UTCB directly under the MPU). On failure returns L4_NILTHREAD,
+ * sets *stage to a static diagnostic string and *err to the L4 error
+ * code (when a syscall failed). */
 static L4_thread_id spawn_resolve_child(unsigned entry,
                                         const struct resolve_child_params *p,
                                         const char **stage, unsigned *err)
@@ -412,34 +424,16 @@ static L4_thread_id spawn_resolve_child(unsigned entry,
     const L4_thread_id my_id = L4_my_global_id();
     const L4_thread_id child_id = L4_global_id(
         L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
-    const unsigned child_utcb = (unsigned)resolve_utcb_page;
+    unsigned child_utcb;
     L4_thread_id from;
 
-    /* Create the thread UNASSIGNED (dest == space_specifier): no address
-     * space yet, TS_INACTIVE. Us as scheduler and pager. */
-    if (L4_thread_control(child_id, child_id, my_id, my_id,
-                          (void *)child_utcb) != 1)
+    /* Root creates the thread in a fresh AS with us as pager and
+     * scheduler; the kernel maps the pinned KIP fpage (ro) and the UTCB
+     * area (fixed rw, root's pool page) into it and activates it. */
+    if (!itest_root_thread_create_fresh(child_id, &child_utcb))
     {
-        *stage = "resolve: thread_control create failed";
+        *stage = "resolve: root thread create failed";
         *err = L4_error_code();
-        return L4_NILTHREAD;
-    }
-
-    /* Assign a first address space: the kernel maps the pinned KIP
-     * fpage (ro) and the UTCB area (fixed rw) into it and activates the
-     * thread. The UTCB area must lie inside memory we hold R|W on (the
-     * kernel rights-bounds it for unprivileged callers). */
-    const L4_fpage_t kip_area =
-        L4_fpage_add_rights(L4_fpage_log2(kip_addr, 10), L4_readable);
-    const L4_fpage_t utcb_area = L4_fpage_add_rights(
-        L4_fpage_log2(child_utcb, 9), L4_readable | L4_writable);
-    unsigned old_control = 0;
-    if (L4_space_control(child_id, 0, kip_area, utcb_area, L4_NILTHREAD,
-                         &old_control) == 0)
-    {
-        *stage = "resolve: space_control failed";
-        *err = L4_error_code();
-        delete_resolve_child(child_id);
         return L4_NILTHREAD;
     }
 
@@ -476,13 +470,15 @@ static L4_thread_id spawn_resolve_child(unsigned entry,
         return L4_NILTHREAD;
     }
 
-    /* Nil the child's acceptor. The pager's LATER reply must still be
-     * accepted: per L4 X.2 §7.3 the kernel accepts a pager's reply into
-     * the complete address space on behalf of the faulting thread, so
-     * the faulter's own acceptor does not apply. (The initial mappings
-     * above were sent while the kernel-initialized acceptor was still
-     * in place.) */
-    ((L4_utcb_t *)resolve_utcb_page)->br[0] = 0;
+    /* The child nils its own acceptor as its first action (passed as the
+     * fourth stack word): the pager's LATER reply must still be
+     * accepted -- per L4 X.2 §7.3 the kernel accepts a pager's reply
+     * into the complete address space on behalf of the faulting thread,
+     * so the faulter's own acceptor does not apply. (The initial
+     * mappings above were sent while the kernel-initialized acceptor
+     * was still in place.) The parent cannot nil it directly anymore:
+     * the UTCB now lies in root's pool page, which this AS does not
+     * map (issue #52). */
 
     /* Pager start protocol: u=2, label=0, mr[1] = entry, mr[2] = SP.
      * The kernel places the exception frame below mr[2]; after the
@@ -491,10 +487,11 @@ static L4_thread_id spawn_resolve_child(unsigned entry,
      * so SP stays strictly inside the stack page. */
     unsigned *const top =
         (unsigned *)(resolve_stack_page + sizeof resolve_stack_page);
-    unsigned *const sp = top - 4;
+    unsigned *const sp = top - 5;
     sp[0] = p->value;
     sp[1] = p->target;
     sp[2] = (unsigned)resolve_result_page;
+    sp[3] = child_utcb;
     L4_set_msg_tag((L4_msg_tag_t){.u = 2, .t = 0, .flags = 0, .label = 0});
     L4_load_mr(1, entry);
     L4_load_mr(2, (unsigned)sp);
@@ -548,15 +545,15 @@ static void case_no_as_escalation(void)
      * the system keeps running. */
 }
 
-/* Attack: unprivileged space_control. The syscall maps the caller-chosen
- * KIP/UTCB areas into the target AS; before the privileged-caller guard
- * an unprivileged thread could map arbitrary rights over arbitrary
- * ranges (e.g. RWX over kernel memory) into a fresh AS. Must be
- * rejected. The self-service exception (a pager initializing the AS of
- * a thread it created) is bounded too: it must not work for threads
- * with a different pager, nor with a UTCB area outside the caller's own
- * R|W memory. The positive path is exercised by the pager_resolve_*
- * cases. */
+/* Attack: unprivileged space_control. L4 X.2 p.47 marks SpaceControl
+ * [Privileged Systemcall], so every unprivileged call must be rejected
+ * with L4_error_no_privilege -- on ourselves, on a thread with a
+ * different pager, and with a UTCB area outside the caller's own R|W
+ * memory (the privilege gate fires before any area validation; the
+ * former self-service exception, issue #61, is removed -- unprivileged
+ * pagers get fresh address spaces configured by root via
+ * ROOT_THREAD_CREATE instead). The positive path is exercised by the
+ * pager_resolve_* cases, where root configures the child's AS. */
 static void case_space_control_denied(void)
 {
     const L4_fpage_t kip_area =
@@ -570,9 +567,10 @@ static void case_space_control_denied(void)
     ITEST_CHECK_MSG(L4_error_code() == L4_error_no_privilege,
                     "space_control: wrong error code");
 
-    /* Self-service boundary 1: a thread whose pager is NOT the caller
-     * must not be initializable by the caller. Create an unassigned
-     * thread with root as its pager and try to assign it an AS. */
+    /* Boundary 1: a thread whose pager is NOT the caller must not be
+     * initializable by the caller either. Create an unassigned thread
+     * with root as its pager and try to assign it an AS -- the
+     * privilege gate rejects the call before any pager check. */
     const L4_thread_id my_id = L4_my_global_id();
     const L4_thread_id foreign = L4_global_id(
         L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
@@ -593,11 +591,10 @@ static void case_space_control_denied(void)
         ITEST_CHECK_MSG(false, "space_control: foreign thread create failed");
     }
 
-    /* Self-service boundary 2: the UTCB area must lie inside memory the
-     * caller holds R|W on. An unassigned thread with us as pager plus a
-     * UTCB area over a range we have no rights on must be rejected with
-     * L4_error_utcb_area (the fixed R|W mapping must not become a
-     * backdoor for mapping arbitrary ranges into a fresh AS). */
+    /* Boundary 2: a UTCB area over a range the caller has no rights on
+     * must not be mappable either -- the privilege gate rejects the
+     * call before any area validation (the former self-service
+     * rights-bound check, issue #61, is gone). */
     const L4_thread_id own = L4_global_id(
         L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
     if (L4_thread_control(own, own, my_id, my_id, (void *)resolve_utcb_page) ==
@@ -609,7 +606,7 @@ static void case_space_control_denied(void)
                                                L4_NILTHREAD, &old_control);
         ITEST_CHECK_MSG(ret3 == 0,
                         "space_control: out-of-rights UTCB area accepted");
-        ITEST_CHECK_MSG(L4_error_code() == L4_error_utcb_area,
+        ITEST_CHECK_MSG(L4_error_code() == L4_error_no_privilege,
                         "space_control: out-of-rights UTCB wrong error code");
         L4_thread_control(own, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
                           (void *)-1);

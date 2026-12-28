@@ -149,14 +149,17 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     }
 
     /* utcb_location == (void *)-1 means "keep the current UTCB"; any
-     * other value must be a writable, word-aligned address inside the
-     * (possibly new) address space's UTCB area. Without an MMU these are
-     * the only checks that are sound: alignment (the kernel writes word
-     * fields through the pointer), non-NULL, and containment in the UTCB
-     * fpage. Anything beyond that (actual writability, aliasing) cannot
-     * be validated on this platform. */
+     * other value must be a writable, suitably aligned address inside
+     * the (possibly new) address space's UTCB area. Without an MMU these
+     * are the only checks that are sound: alignment (the kernel writes
+     * word fields through the pointer, and the address is the thread's
+     * local ID, which the spec encodes with the 6 lowermost bits 0 --
+     * hence the 64-byte alignment published in the KIP UtcbInfo field),
+     * non-NULL, and containment in the UTCB fpage. Anything beyond that
+     * (actual writability, aliasing) cannot be validated on this
+     * platform. */
     if ((unsigned)utcb_location != (unsigned)-1 &&
-        (((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0 ||
+        (((unsigned)utcb_location & (L4_UTCB_ALIGN - 1)) != 0 ||
          !fpage_contains_object(space_specifier_tcb->as->utcb_page,
                                 utcb_location, L4_UTCB_SIZE)))
     {
@@ -246,17 +249,19 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         }
     }
     /* UTCB location validation. Without an MMU the sound checks are:
-     * non-NULL, word alignment (the kernel writes word fields through
-     * the pointer), and -- when the space specifier names an existing
-     * thread whose address space already has a UTCB area -- containment
-     * in that fpage. When dest == space_specifier (a new address space
-     * is being created) no UTCB area exists yet; containment is then
-     * validated by syscall_space_control() before it calls
-     * write_utcb(), so no kernel write through an unvalidated pointer
-     * can happen in between (the thread stays TS_INACTIVE until then and
-     * TS_INACTIVE threads are never IPC partners). */
+     * non-NULL, 64-byte alignment (L4_UTCB_ALIGN -- the address is the
+     * thread's local ID, which spec p.14 encodes with the 6 lowermost
+     * bits 0; same bound as the modify path below), and -- when the
+     * space specifier names an existing thread whose address space
+     * already has a UTCB area -- containment in that fpage. When
+     * dest == space_specifier (a new address space is being created) no
+     * UTCB area exists yet; containment is then validated by
+     * syscall_space_control() before it calls write_utcb(), so no
+     * kernel write through an unvalidated pointer can happen in
+     * between (the thread stays TS_INACTIVE until then and TS_INACTIVE
+     * threads are never IPC partners). */
     if (utcb_location == NULL ||
-        ((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0)
+        ((unsigned)utcb_location & (L4_UTCB_ALIGN - 1)) != 0)
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;

@@ -96,6 +96,18 @@ foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()
 
+# Issue #52 strict-spec migration: these two suites exercise
+# ThreadControl/SpaceControl semantics directly, which L4 X.2 reserves
+# for privileged threads (§2.4/§2.5). They therefore run as privileged
+# mains inside root's own address space (spec p.7: threads of the
+# initial boot-time AS are privileged); mkdist lists them in
+# /etc/privileged and root spawns them there. All other suites keep
+# unprivileged mains (itest_mpu tests its own AS's enforcement,
+# itest_payctl/itest_pgrant need an unprivileged sender for
+# rights-intersection and grant-revocation semantics).
+set_target_properties(itest_kthread itest_thread
+  PROPERTIES PRIVILEGED_MAIN TRUE)
+
 # libc-integration suite: a STANDARD C program built through
 # bradypos_add_standard_program() (like usr/hello), NOT through
 # add_itest_binary -- the native itest framework links the l4/libstring

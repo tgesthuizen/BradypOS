@@ -502,6 +502,20 @@ def run_mkdist(args):
                               for e in init_entries)
             with open(os.path.join(rootfs, "etc", "inittab"), "w") as f:
                 f.write(inittab)
+        # /etc/privileged (issue #52): romfs file names of the components
+        # whose CMake target sets PRIVILEGED_MAIN, spawned by root inside
+        # its own address space (L4 X.2 p.7 privileged threads). Only
+        # written when non-empty so images without privileged programs
+        # stay byte-identical.
+        manifest_components = manifest.get("components") or {}
+        priv_names = [
+            info["output_name"]
+            for name, _directory, info in selected
+            if manifest_components.get(name, {}).get("privileged")
+        ]
+        if priv_names:
+            with open(os.path.join(rootfs, "etc", "privileged"), "w") as f:
+                f.write("".join(n + "\n" for n in priv_names))
         if etc.get("motd"):
             shutil.copy(motd_file, os.path.join(rootfs, "etc", "motd.txt"))
         for dest, src_path in extra_files:

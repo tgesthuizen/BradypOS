@@ -13,6 +13,48 @@ enum root_thread_ops
  * requested the spawn via ROOT_SPAWN. */
 #define ROOT_EXIT_NOTIFY 0x50
 
+/* Raw thread lifecycle ops (issue #52 strict-spec migration): unprivileged
+ * threads may not invoke ThreadControl/SpaceControl themselves (L4 X.2
+ * §2.4/§2.5 mark both [Privileged Systemcall]), so the test framework and
+ * the suites that need raw children ask root -- which is privileged -- to
+ * perform the narrow lifecycle operations below. Root picks every
+ * protection-relevant parameter itself (fresh-AS UTCB areas come from
+ * root's own page pool; the kernel still validates UTCB containment), so
+ * the ops confer no privilege the requester did not already have.
+ *
+ * ROOT_THREAD_CREATE args: MR1 = dest thread id, MR2 = mode
+ * (root_thread_create_mode), MR3 = UTCB location (caller-AS mode only).
+ * Reply: MR1 = 1 on success, 0 on failure (MR2 = errno then).
+ * On success MR2 = dest thread id and MR3 = the child's UTCB address
+ * (fresh-AS mode; caller-AS mode leaves MR3 unset). */
+#define ROOT_THREAD_CREATE 0x53
+
+/* ROOT_THREAD_DELETE args: MR1 = dest thread id. Only honored for threads
+ * root created for THIS requester via ROOT_THREAD_CREATE. Reply: MR1 = 1
+ * on success, 0 on failure. */
+#define ROOT_THREAD_DELETE 0x54
+
+enum root_thread_create_mode
+{
+    ROOT_THREAD_CREATE_CALLER_AS = 0, /* child joins the requester's AS */
+    ROOT_THREAD_CREATE_FRESH_AS = 1,  /* child gets a fresh AS from root */
+};
+
+enum root_thread_create_args
+{
+    root_thread_create_op,   /* MR0: message tag */
+    root_thread_create_dest, /* MR1 */
+    root_thread_create_mode, /* MR2 */
+    root_thread_create_utcb, /* MR3 */
+};
+
+enum root_thread_create_reply
+{
+    root_thread_create_ret_status = 1, /* MR1 */
+    root_thread_create_ret_dest,       /* MR2 */
+    root_thread_create_ret_utcb,       /* MR3 */
+};
+
 enum root_thread_alloc_pages_args
 {
     root_thread_alloc_mem_op,
@@ -33,6 +75,8 @@ enum root_thread_return_codes
     ROOT_FREE_MEM_RET,
     ROOT_ERROR,
     ROOT_SPAWN_RET,
+    ROOT_THREAD_CREATE_RET,
+    ROOT_THREAD_DELETE_RET,
 };
 
 #endif

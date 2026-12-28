@@ -1,5 +1,6 @@
 #include "clocks.h"
 #include "config.h"
+#include "exec.h"
 #include "memory.h"
 #include "spawn.h"
 #include "variables.h"
@@ -37,7 +38,13 @@ void kill_root_thread()
 
 enum
 {
-    UTCB_ALIGN = 160,
+    /* UTCB slot stride within root's 1024-byte area (usr/root/data.s):
+     * 192 = 3*64 keeps every slot 64-byte aligned, so each slot address
+     * is a valid local thread ID (L4 X.2 p.14: low 6 bits 0) and passes
+     * the kernel's L4_UTCB_ALIGN validation. Slots: root +0, romfs
+     * server +UTCB_ALIGN, privileged-suite main +2*UTCB_ALIGN
+     * (ROOT_PRIV_UTCB_OFFSET in exec.c). */
+    UTCB_ALIGN = 192,
     ROMFS_SERVER_STACK_SIZE = 512,
 };
 static unsigned char romfs_server_stack[ROMFS_SERVER_STACK_SIZE]
@@ -101,13 +108,21 @@ int main()
     register_service_from_name(my_thread_id, "serv");
     // The kernel has cheated a bit when it created us.
     // Add the necessary pages and address space information now in the
-    // aftermath.
+    // aftermath. The UTCB area is 1024 bytes when &__utcb is runtime
+    // 1024-aligned (guaranteed: usr/root/data.s .align 10 raises the rw
+    // PT_LOAD p_align, and the boot loader preserves vaddr mod p_align);
+    // derive the fpage size from the runtime address so a layout
+    // regression degrades to a clean containment failure at the first
+    // slot-2 spawn instead of silent corruption.
+    const unsigned root_utcb_area_log2 =
+        (((unsigned)L4_my_utcb() & 0x3FFu) == 0) ? 10 : 9;
     if (L4_space_control(
             my_thread_id, 0,
             L4_fpage_add_rights(L4_fpage_log2((unsigned)the_kip, 10),
                                 L4_readable),
-            L4_fpage_add_rights(L4_fpage_log2((unsigned)L4_my_utcb(), 9),
-                                L4_readable | L4_writable),
+            L4_fpage_add_rights(
+                L4_fpage_log2((unsigned)L4_my_utcb(), root_utcb_area_log2),
+                L4_readable | L4_writable),
             L4_NILTHREAD, &old_ctrl) != 1)
     {
         kill_root_thread();
@@ -164,6 +179,16 @@ int main()
             continue;
         }
 
+        /* L4 X.2 p.66: a sender executing in our own address space is
+         * reported by its LOCAL thread id (its UTCB address), not its
+         * global id. Normalize to the global id -- read from the
+         * sender's UTCB, reachable because it shares our address space;
+         * same pattern as handle_service_register() -- so all bookkeeping
+         * below (reply targets, spawn-table requesters, pagefault
+         * handling, the privileged-slot tid) works with global ids. */
+        if (from != L4_NILTHREAD && L4_is_local_id(from))
+            from = L4_global_id_of(from);
+
         if (L4_is_pagefault_tag(msg_tag))
         {
             handle_pagefault(msg_tag, from);
@@ -185,6 +210,12 @@ int main()
         case ROOT_SPAWN:
             handle_ipc_spawn(msg_tag, from);
             break;
+        case ROOT_THREAD_CREATE:
+            handle_ipc_thread_create(msg_tag, from);
+            break;
+        case ROOT_THREAD_DELETE:
+            handle_ipc_thread_delete(msg_tag, from);
+            break;
         case ROOT_EXIT_NOTIFY:
         {
             unsigned exit_code;
@@ -203,6 +234,10 @@ int main()
                 L4_thread_control(from, L4_NILTHREAD, L4_NILTHREAD,
                                   L4_NILTHREAD, (void *)-1);
                 mem_reclaim_owner(from);
+                /* A privileged main (spawned inside root's own address
+                 * space, issue #52) frees root's UTCB-area slot for the
+                 * next privileged spawn. */
+                root_privileged_slot_release(from);
             }
             if (requester != L4_NILTHREAD)
             {
