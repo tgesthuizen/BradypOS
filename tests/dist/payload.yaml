@@ -6,10 +6,11 @@
 # The kernel's THREAD_MAX_COUNT is 16 (kern/thread.c) and this image uses
 # 15 threads (4 system + pl011 + 5 suite mains + 5 children), so the
 # standard userspace programs do not fit; mkdist's thread-budget check
-# enforces this. itest_pcomp is excluded: compound string items are not
-# implemented in the kernel's copy_payload and panic the machine, so the
-# suite can never pass (it is excluded from sequential.yaml for the same
-# reason). See tests/README.md, "IPC payload test distribution".
+# enforces this. itest_pcomp is NOT in this image: with 6 suite mains +
+# 6 children the image would need 17 threads and exceed THREAD_MAX_COUNT.
+# Compound strings are implemented in the kernel's copy_payload, so
+# itest_pcomp runs in the sequential distribution (sequential.yaml)
+# instead. See tests/README.md, "IPC payload test distribution".
 #
 # Inherits the default spec's sbin components, etc files and genromfs
 # flags; the bin and init lists REPLACE the inherited lists. All suites

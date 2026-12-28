@@ -57,11 +57,13 @@
  *   send+recv), so a failed send phase cannot skip a needed recv phase.
  *
  * Hang scope (verified from the kernel sources): copy_payload() runs on the
- * KERNEL thread (softirq_svc -> syscall_ipc). An infinite loop there (the
- * current kernel loops forever on grant/ctrl/reserved/cache-hint items) or a
- * panic (compound strings) wedges the WHOLE machine, not just one thread —
- * the kernel thread never yields and nothing preempts it. The host runner
- * detects this as a missing ITEST-DONE report (exit 2).
+ * KERNEL thread (softirq_svc -> syscall_ipc). An infinite loop or a panic
+ * there wedges the WHOLE machine, not just one thread -- the kernel thread
+ * never yields and nothing preempts it. The host runner detects this as a
+ * missing ITEST-DONE report (exit 2). (Before the typed-item rework in
+ * kern/syscall/ipc.c the kernel silently skipped unknown item types and
+ * panicked on compound strings; it now rejects malformed or unsupported
+ * items with a clean IPC error instead.)
  *
  * All expectations asserted by the payload binaries are derived from the
  * L4 X.2 specification (docs/l4-x2-r7.pdf), NOT from current kernel
@@ -87,6 +89,13 @@ struct payload_msg_spec
     unsigned br1;          /* BR1: rcv string descriptor word 0 (0 if unused) */
     unsigned br2;          /* BR2: rcv string descriptor word 1 = buffer ptr */
     unsigned expected_len; /* expected string length; 0 = no string expected */
+    unsigned br3;          /* BR3..BR6: further rcv string descriptor pairs
+                            * (0 if unused) -- only needed by messages with
+                            * more than one string item (itest_payctl's
+                            * string_items_br_exhausted case) */
+    unsigned br4;
+    unsigned br5;
+    unsigned br6;
 };
 
 /* What the parent observed for one request-response roundtrip. */
@@ -193,6 +202,10 @@ static inline void payload_child_serve(const struct payload_msg_spec *specs,
         L4_load_br(0, specs[i].br0);
         L4_load_br(1, specs[i].br1);
         L4_load_br(2, specs[i].br2);
+        L4_load_br(3, specs[i].br3);
+        L4_load_br(4, specs[i].br4);
+        L4_load_br(5, specs[i].br5);
+        L4_load_br(6, specs[i].br6);
         memset(rcv_buf, 0, rcv_buf_size);
         L4_thread_id from;
         const L4_msg_tag_t tag = L4_ipc(L4_NILTHREAD, parent,

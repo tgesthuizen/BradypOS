@@ -14,13 +14,6 @@
 # file listing every suite the runner should expect to hear from.
 # The manifest also includes itest_driver itself (the driver reports
 # spawn_<name> results for each suite it runs).
-#
-# NOTE: itest_pcomp is deliberately excluded -- it triggers a known
-# kernel panic on compound string items (copy_payload in kern/syscall/
-# ipc.c calls panic() -> reset_processor()), which wedges the entire
-# machine and would prevent all subsequent suites from running. It stays
-# isolated in the payload distribution (payload.yaml) until the kernel
-# implements compound strings.
 base: ../../dist/default.yaml
 components:
   bin:
@@ -35,6 +28,7 @@ components:
     - itest_pgrant
     - itest_pctrl
     - itest_presvd
+    - itest_pcomp
     - itest_libc
     - itest_kthread
     - itest_kipc
@@ -56,6 +50,7 @@ suites:
   - itest_pgrant
   - itest_pctrl
   - itest_presvd
+  - itest_pcomp
   - itest_libc
   - itest_kthread
   - itest_kipc

@@ -7,21 +7,6 @@
 # should be cleaned up.
 #
 # Format: suite.case  (one per line, '#' comments and blank lines ignored)
-
-# --- itest_pshint: string item cache hint ---
-
-# String bytes with hh!=00 cache hint are not delivered like hh=00;
-# spec p.51 (0hhC StringItem) and §5.5 p.59 require identical delivery.
-itest_pshint.string_item_cache_hint
-
-# --- itest_presvd: reserved message tag ---
-
-# Kernel accepts reserved tag 111C; spec p.51 assigns no semantics, IPC must
-# terminate with E=1.
-itest_presvd.reserved_type
-
-# --- itest_pctrl: control transfer item ---
-
-# Kernel accepts ctrl transfer with c=0; spec p.66 says the item is not
-# accepted and IPC must terminate with E=1.
-itest_pctrl.ctrl_xfer_not_accepted
+#
+# (none currently: the string-item cache-hint, reserved-type, ctrl-xfer
+# and compound-string gaps were fixed in kern/syscall/ipc.c)

@@ -293,8 +293,10 @@ kernel, root, pl011 (the framework reports through the term service)
 and the payload suites (the spec drops `bsh`/`shterm`): the kernel has
 `THREAD_MAX_COUNT = 16` (`kern/thread.c`) and the payload image uses 15
 threads (4 system + pl011 + 5 suite mains + 5 children). `itest_pcomp`
-is excluded because compound string items panic the kernel's
-`copy_payload`, so that suite can never pass. `tools/mkdist.py`
+is not in this image: with 6 suite mains + 6 children it would need 17
+threads and exceed `THREAD_MAX_COUNT`; compound strings are implemented
+in `copy_payload`, so the suite runs in the sequential distribution
+(`sequential.yaml`) instead. `tools/mkdist.py`
 enforces this budget for every spec (each init entry counts 1 thread
 plus its optional `children` estimate, on top of 4 system threads).
 
@@ -343,15 +345,15 @@ strictly after it loaded its BRs.
 ### Hang scope (verified empirically)
 
 `copy_payload()` runs on the **kernel thread** (`softirq_svc` ->
-`syscall_ipc`). An infinite loop there (the current kernel loops forever
-on grant/ctrl/reserved/cache-hint typed items) or a panic (compound
-strings; `reset_processor()`'s AIRCR write is not implemented by rp2040js,
-so the kernel thread wedges in its idle loop) **wedges the WHOLE
-machine**, not just the sender: in a combined run the first hanging
-suite stops all later suites from reporting (observed: `itest_pshint`
-announced its cases, then the PC froze inside kernel flash at
-`0x1000d4xx` and `itest_pgrant`/`itest_pctrl`/`itest_presvd`/`itest_pcomp`
-were "never heard from"). This is why `--per-suite` exists: it stamps a
+`syscall_ipc`). An infinite loop or a panic there **wedges the WHOLE
+machine**, not just the sender (observed before the typed-item rework:
+`itest_pshint` announced its cases, then the PC froze inside kernel
+flash at `0x1000d4xx` and the later payload suites were "never heard
+from"; the compound-string panic wedged the machine the same way,
+because `reset_processor()`'s AIRCR write is not implemented by
+rp2040js). The reworked `copy_payload` rejects malformed or unsupported
+items with a clean IPC error instead of looping or panicking. This is
+why `--per-suite` exists: it stamps a
 single-suite image per run (`tools/mkdist.py --only-suite <suite>` on
 the same spec, from the same build -- nothing is recompiled) so every
 case gets an exact PASS/FAIL/HANG attribution.
@@ -390,23 +392,31 @@ codes for the SPEC-SILENT cases**.
 | 1 | `map_item_valid` (`itest_payctl`) | §5.2 p.55 ("A map operation is a no-op within the same address space"), p.51, p.66 | 2-word map item delivered intact, receiver C bit regenerated (single item => C=0), no error | SPEC-MANDATED | **PASS** |
 | 2 | `string_item_valid` (`itest_payctl`) | §5.5 p.59, p.66 (s=1 + buffer string items in BR1...) | 16 string bytes copied into the receiver's buffer | SPEC-MANDATED | **PASS** |
 | 3 | `string_item_not_accepted` (`itest_payctl`) | p.66 ("StringItems are accepted iff s = 1"; BR1... ignored if s=0), p.68 e=4 "(2) if not enough buffer string items are present" | E=1 with e=4 on both threads, nothing delivered | SPEC-MANDATED | **PASS** (positive control) |
-| 4 | `string_item_cache_hint` (`itest_pshint`, hh=01/10/11) | p.51 ("0hhC StringItem" for ALL four hh), §5.5 p.59 (hh is only a processor-dependent cacheability hint; this spec revision defines no ARM hint semantics — the changelog removed the ARM appendix) | transferred EXACTLY like hh=00: bytes delivered, no error. An error return is NOT spec-conforming | SPEC-MANDATED | **FAIL** (kernel does not deliver hh!=00 bytes like hh=00; clean failure, marked expected in `tests/dist/expected-failures.txt`) |
+| 4 | `string_item_cache_hint` (`itest_pshint`, hh=01/10/11) | p.51 ("0hhC StringItem" for ALL four hh), §5.5 p.59 (hh is only a processor-dependent cacheability hint; this spec revision defines no ARM hint semantics — the changelog removed the ARM appendix) | transferred EXACTLY like hh=00: bytes delivered, no error. An error return is NOT spec-conforming | SPEC-MANDATED | **PASS** (since the typed-item rework: every 0hhC type field is treated as a string item) |
 | 5 | `grant_item` (`itest_pgrant`) | §5.3 p.57, p.66 (RcvWindow covers the snd fpage => accepted), p.51 | item accepted and delivered (2 words, C regenerated), no error | SPEC-MANDATED (delivery level) | **PASS** (grant items are delivered as two MR words; no MMU, so the mapping side effect is not observable) |
-| 6a | `ctrl_xfer_not_accepted` (`itest_pctrl`, acceptor c=0) | p.66 ("CtrlXferItems are accepted iff c = 1") | not accepted; resulting error code not stated by the spec | SPEC-SILENT (code) | **FAIL** (kernel accepts the item; clean failure, marked expected in `tests/dist/expected-failures.txt`) |
-| 6b | `ctrl_xfer_accepted` (`itest_pctrl`, acceptor c=1) | §5.4 p.58 (kernel sets the masked control registers; ids architecture-specific; this spec revision defines no ARM ids) | IPC terminates; if it fails, a defined error code | SPEC-SILENT | **PASS** |
-| 7 | `reserved_type` (`itest_presvd`, type field 0b111) | p.51 assigns "Reserved" — no semantics, no section | IPC terminates with E=1 + defined error code; no hang/crash/OOB | SPEC-SILENT | **FAIL** (kernel accepts the reserved tag; clean failure, marked expected in `tests/dist/expected-failures.txt`) |
-| 8a | `mr_file_boundary_16` (`itest_payctl`, u=14 t=2 => 1+u+t=17 > 16 MRs) | p.51/p.65 (message words live in MRs; this implementation has 16 MRs incl. tag, `include/l4/utcb.h`) | kernel must reject (words beyond the implemented MR file cannot exist) and never read/write OOB; exact code not stated | SPEC-SILENT (code) | **FAIL** — bounds check is `payload_size > L4_MR_COUNT` (16 > 16 false), so the kernel silently accepts, over-reads MR16 (aliases BR0) on the sender side and writes it OOB into the receiver's BR0 (detected via the BR0 sentinel) |
+| 6a | `ctrl_xfer_not_accepted` (`itest_pctrl`, acceptor c=0) | p.66 ("CtrlXferItems are accepted iff c = 1") | not accepted; resulting error code not stated by the spec | SPEC-SILENT (code) | **PASS** (rejected with E=1 + e=4 message overflow since the typed-item rework; the exact code remains an owner decision) |
+| 6b | `ctrl_xfer_accepted` (`itest_pctrl`, acceptor c=1) | §5.4 p.58 (kernel sets the masked control registers; ids architecture-specific; this spec revision defines no ARM ids) | IPC terminates; if it fails, a defined error code | SPEC-SILENT | **PASS** (accepted with c=1, mask=0: delivered verbatim, no register side effects — no ARM ids defined; a non-zero mask is rejected, see case 6c) |
+| 6c | `ctrl_xfer_mask_unsupported` (`itest_pctrl`, acceptor c=1, mask=1) | §5.4 p.58 (word count architecture-specific; this spec revision defines no ARM ids) | IPC terminates with E=1 + defined error code; no hang/crash | SPEC-SILENT | **PASS** (rejected cleanly with e=4 — the register word count is unknowable) |
+| 7 | `reserved_type` (`itest_presvd`, type field 0b111) | p.51 assigns "Reserved" — no semantics, no section | IPC terminates with E=1 + defined error code; no hang/crash/OOB | SPEC-SILENT | **PASS** (rejected with E=1 + e=4 message overflow since the typed-item rework; exact code remains an owner decision) |
+| 8a | `mr_file_boundary_16` (`itest_payctl`, u=14 t=2 => 1+u+t=17 > 16 MRs) | p.51/p.65 (message words live in MRs; this implementation has 16 MRs incl. tag, `include/l4/utcb.h`) | kernel must reject (words beyond the implemented MR file cannot exist) and never read/write OOB; exact code not stated | SPEC-SILENT (code) | **PASS** (rejected with E=1 + e=4 since the copy_payload bounds fix: u+t must fit MR1..MR15) |
 | 8b | `mr_file_boundary_17` (`itest_payctl`, u=15 t=2 => u+t=17) | same | reject + defined code + no OOB | SPEC-SILENT (code) | **PASS** (positive control: 17 > 16 triggers the existing check) |
-| 9 | `odd_t` (`itest_payctl`, t=1 with a 2-word map item) | p.51 ("The typed items must exactly fit into MR u+1...u+t" — a sender obligation; kernel reaction not defined) | no hang; kernel either rejects (E=1 + defined code) or bounds the transfer to the declared section (receiver t <= 1) | SPEC-SILENT | **FAIL** — the typed loop reads 2 words per item without checking the item fits in t, transfers MR2 (sentinel 0xDEADBEEF) and reports t=2 to the receiver |
+| 9 | `odd_t` (`itest_payctl`, t=1 with a 2-word map item) | p.51 ("The typed items must exactly fit into MR u+1...u+t" — a sender obligation; kernel reaction not defined) | no hang; kernel either rejects (E=1 + defined code) or bounds the transfer to the declared section (receiver t <= 1) | SPEC-SILENT | **PASS** (odd t rejected up front with E=1 + e=4 since the copy_payload bounds fix) |
 | 10a | `c_bit_correct` (`itest_payctl`, sender C bits (1,0)) | p.51 ("Upon message sending, the C bits are completely ignored. The kernel will, however, ensure that the MRs on the receiver side will have the C bits set properly.") | receiver C bits (1,0) | SPEC-MANDATED | **PASS** (control: verbatim copy coincidentally complies) |
-| 10b | `c_bit_all_clear` (sender C bits (0,0)) | p.51 | receiver C bits (1,0) | SPEC-MANDATED | **FAIL** — kernel copies descriptor words verbatim, receiver sees (0,0) |
-| 10c | `c_bit_last_set` (sender C bits (1,1)) | p.51 | receiver C bits (1,0) | SPEC-MANDATED | **FAIL** — receiver sees (1,1) verbatim |
-| 11 | `compound_string` (`itest_pcomp`) | §5.5 p.59-60 (compound strings gathered/scattered as ONE logical string) | the two substrings "BradypOS"+"-payload" are delivered as one 16-byte logical string, no error | SPEC-MANDATED | **HANG (panic)** — kernel panics ("Compound strings are not yet implemented"); the panic wedges the machine (AIRCR/reset not implemented in rp2040js), detected by the runner as a missing report |
+| 10b | `c_bit_all_clear` (sender C bits (0,0)) | p.51 | receiver C bits (1,0) | SPEC-MANDATED | **PASS** (C bits regenerated on delivery) |
+| 10c | `c_bit_last_set` (sender C bits (1,1)) | p.51 | receiver C bits (1,0) | SPEC-MANDATED | **PASS** (C bits regenerated on delivery) |
+| 10d | `c_bit_string_item` (`itest_payctl`, string+map items, sender C bits (1,1)) | p.51 (C bits regenerated for ALL typed items) | receiver C bits (1,0), string bytes delivered, map item intact | SPEC-MANDATED | **PASS** (string-item C bits regenerated since the typed-item rework) |
+| 11 | `compound_string` (`itest_pcomp`) | §5.5 p.59-60 (compound strings gathered/scattered as ONE logical string) | the two substrings "BradypOS"+"-payload" are delivered as one 16-byte logical string, no error | SPEC-MANDATED | **PASS** (since the typed-item rework: the substring chain is gathered into the receiver's buffer as one logical string and delivered as one simple string item; the suite runs in the sequential distribution) |
+| 11b | `compound_not_accepted` (`itest_pcomp`, acceptor s=0) | p.66 (s bit), p.68 e=4 | E=1 + e=4 on both threads, nothing delivered | SPEC-MANDATED | **PASS** |
+| 11c | `compound_buffer_too_small` (`itest_pcomp`, 8-byte buffer < 16-byte gathered string) | p.68 e=4 | E=1 + e=4, nothing delivered | SPEC-MANDATED | **PASS** |
+| 11d | `compound_truncated_chain` (`itest_pcomp`, cont=1 but t ends the chain) | p.51 (items must exactly fit MR u+1..u+t) | E=1 + defined code, no hang/OOB, nothing delivered | SPEC-SILENT | **PASS** (rejected with e=4) |
 | 12a | `atomic_malformed_item` (`itest_payctl`, valid map item + malformed fpage size_log2=32, receiver in a fresh AS) | §5.2/§5.3 (map/grant side effects happen on delivery; a failed send delivers nothing), §5.7 (no-op items are not errors) | E=1 + e=4, and the valid first item is NOT applied to the receiver's AS: verified via a region-budget probe (3 further valid items must fit) and, on MPU-enforcing targets, via the child's probe store faulting with a pagefault IPC (MR1 = target, MR2 = store IP) | SPEC-MANDATED | **PASS** since the copy_payload two-phase delivery fix (issue #51); **FAIL** before it (first item applied despite the failed send) |
 | 12b | `atomic_budget_item` (`itest_payctl`, 4 valid map items, 4th exhausts the 8-region budget, receiver in a fresh AS with 5 mappings) | same | E=1 + e=4, and none of the first three items is applied: verified via a region-budget probe with 3 fresh pages (must be accepted) | SPEC-MANDATED | **PASS** since the copy_payload two-phase delivery fix (issue #51); **FAIL** before it |
+| 13 | `string_items_br_exhausted` (`itest_payctl`, 4 string items, 3 buffer descriptors in BR1..BR6) | p.68 e=4 ("not enough buffer string items are present"), p.65 (BR file bound) | E=1 + e=4, nothing delivered (atomic), no OOB read past the BR file | SPEC-MANDATED | **PASS** (BR bounds check added in the typed-item rework; previously the 4th item read br[8] OOB) |
+| 14 | `string_scatter_buffer_unsupported` (`itest_payctl`, receiver buffer descriptor with the compound bit set) | §5.5 (compound receiver string items) | E=1 + defined code instead of a panic, nothing delivered | SPEC-SILENT | **PASS** (clean rejection since the typed-item rework; previously panicked) |
 
-**SPEC-SILENT cases awaiting an owner decision on the exact expected
-error codes: 6a, 6b, 7, 8a, 8b, 9.**
+**SPEC-SILENT cases where the kernel now chooses message overflow
+(e=4) unless the owner decides otherwise: 6a, 6c, 7, 11d, 14 (8a, 8b, 9
+and 6b also leave the exact code open; the kernel uses e=4 for them).**
 
 **Known spec gaps (untestable in the current OS design):**
 
@@ -415,23 +425,24 @@ error codes: 6a, 6b, 7, 8a, 8b, 9.**
   fpage in the grantee, implicitly unmapping conflicting pages) and the
   §5.4 register transfer cannot be observed. The tests assert the
   expressible delivery/acceptance level only.
-* Case 11: full compound-string semantics beyond the gather-into-buffer
-  assertion (e.g. scatter on receive) once the kernel implements them.
+* Case 11/14: scatter on receive (compound receiver buffer descriptors
+  in the BR file) is still unimplemented -- the kernel rejects it with a
+  clean E=1 + e=4 error (case 14) instead of panicking.
 
-### Actual vs expected summary (current kernel, verified in the emulator on main)
+### Actual vs expected summary (current kernel, verified in the emulator)
 
-* Combined run (`--payload`): all five suites report — `itest_payctl` 7 PASS / 2 FAIL,
-  `itest_pshint` 0/1, `itest_pgrant` 1/0, `itest_pctrl` 1/1, `itest_presvd` 0/1 —
-  with the deviations above reported as clean case failures, marked expected via
-  `tests/dist/expected-failures.txt`. Runner verdict:
-  `DISTRIBUTION RESULT: PASS (all 5 suites reported, 9 cases passed)`,
-  exit 0 ("ALL TESTS PASSED (with expected failures)"). The typed-item loop in
-  `copy_payload` now always advances its MR offsets, so the earlier infinite-loop
-  hangs are gone.
+* Sequential run (default mode): all 14 suites report — including all
+  payload suites and `itest_pcomp` — with **every case PASS** (103 cases).
+  `tests/dist/expected-failures.txt` is empty: no known typed-item
+  conformance gaps remain. Runner verdict:
+  `DISTRIBUTION RESULT: PASS (all 14 suites reported, 103 cases passed)`,
+  exit 0 ("ALL TESTS PASSED").
+* Combined run (`--payload`): all five payload suites report with every
+  case PASS (`itest_pcomp` is not in this image — thread budget, see
+  above; it runs in the sequential distribution).
 * Per-suite runs (`--payload --per-suite`): every suite gets its own
-  image and emulator run, so each deviation is attributed exactly (see the
-  table's "current kernel" column); the aggregate exit code is the worst
-  per-suite code.
+  image and emulator run, so each case is attributed exactly; the
+  aggregate exit code is the worst per-suite code.
 
 ## Kernel bugs found while writing these tests
 

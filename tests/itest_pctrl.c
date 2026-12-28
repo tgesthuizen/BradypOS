@@ -25,20 +25,21 @@
  * CtrlXferItem on RP2040 is left to the owner/implementation.
  *
  * KNOWN SPEC GAP: the register-transfer side effect itself is untestable
- * until ARM register ids are defined.
+ * until ARM register ids are defined. The kernel therefore accepts a
+ * c=1 item with mask=0 without applying register side effects (delivered
+ * verbatim) and rejects a non-zero mask with a clean error, because the
+ * item's word count is unknowable without defined register ids.
  *
- * The current kernel hangs forever on ctrl items (the ctrl case of
- * copy_payload's switch is a bare break with no increment —
- * kern/syscall/ipc.c), a spec deviation this test exists to detect. The
- * hang wedges the whole machine, so this suite is isolated in its own
- * binary. On the current kernel the first sub-case (c=0) already hangs,
- * so the second never runs; both run on a conforming kernel.
+ * Before the typed-item rework in kern/syscall/ipc.c the kernel silently
+ * skipped ctrl items, so the first sub-case (c=0) failed: the send
+ * succeeded although the item is not accepted per spec p.66. Both
+ * sub-cases now run on the conforming behavior.
  */
 
 #include "payload_common.h"
 
 #define LABEL_CTRL 0x209u
-#define CTRL_SENDS 2
+#define CTRL_SENDS 3
 
 static unsigned char rcv_buf[16]; /* unused (no string messages) */
 
@@ -47,6 +48,7 @@ static L4_thread_id child;
 static struct payload_msg_spec specs[CTRL_SENDS] = {
     {0, 0, 0, 0}, /* c=0: untyped-words acceptor (raw 0: s=0, c=0) */
     {2, 0, 0, 0}, /* c=1: L4_ctrl_xfer_items_acceptor raw = c bit (bit 1) */
+    {2, 0, 0, 0}, /* c=1 again, for the non-zero-mask case below */
 };
 
 static void ctrl_child_fn(void *arg)
@@ -104,9 +106,39 @@ static void case_ctrl_xfer_accepted(void)
     ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 0u ||
                         payload_err_defined(res.child_error_raw),
                     "ctrl c=1: undefined receiver error code (SPEC-SILENT)");
+}
 
-    /* The child served both messages and returned; collect its completion
-     * message and delete it so the framework's leak check stays clean. */
+/* Accepted (c=1) CtrlXferItem with a NON-ZERO register mask: the
+ * item's word count is architecture-specific (spec §5.4 p.58) and this
+ * spec revision defines no ARM register ids, so the kernel cannot know
+ * how many register words follow the descriptor — SPEC-SILENT. Asserted:
+ * the IPC terminates with E=1 + a defined error code (the kernel
+ * rejects the item cleanly instead of mis-parsing the typed section);
+ * never a hang, never a crash. */
+static void case_ctrl_xfer_mask_unsupported(void)
+{
+    /* Descriptor word 0: type 0b110 (6<<1), id=0, mask=1 (bit 12) — one
+     * register selected, whose word would follow the psr word. C=0. */
+    L4_load_mr(1, (6u << 1) | (1u << 12));
+    L4_load_mr(2, 0u); /* psr word */
+    const struct payload_result res =
+        payload_roundtrip(child, 0u, 2u, LABEL_CTRL);
+    ITEST_CHECK_MSG(payload_tag_e(res.send_tag_raw) == 1u,
+                    "ctrl mask!=0: send did not fail — the register word "
+                    "count is unknowable without defined ARM ids, the item "
+                    "must be rejected cleanly (SPEC-SILENT)");
+    ITEST_CHECK_MSG(payload_err_defined(res.send_error_raw),
+                    "ctrl mask!=0: undefined sender error code (spec "
+                    "p.67-68)");
+    ITEST_CHECK_MSG(payload_tag_e(res.child_tag_raw) == 1u,
+                    "ctrl mask!=0: receiver did not get E=1");
+    ITEST_CHECK_MSG(payload_err_defined(res.child_error_raw),
+                    "ctrl mask!=0: undefined receiver error code "
+                    "(SPEC-SILENT)");
+
+    /* The child served all three messages and returned; collect its
+     * completion message and delete it so the framework's leak check
+     * stays clean. */
     const int code = itest_thread_join(1);
     ITEST_CHECK_MSG(code == 0, "ctrl: child exit code != 0");
     ITEST_CHECK_MSG(itest_thread_delete(1),
@@ -126,6 +158,7 @@ void itest_suite_main(void)
     static const struct itest_case cases[] = {
         {"ctrl_xfer_not_accepted", case_ctrl_xfer_not_accepted},
         {"ctrl_xfer_accepted", case_ctrl_xfer_accepted},
+        {"ctrl_xfer_mask_unsupported", case_ctrl_xfer_mask_unsupported},
     };
     itest_run("itest_pctrl", cases, sizeof(cases) / sizeof(cases[0]));
 }
