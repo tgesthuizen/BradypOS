@@ -255,6 +255,14 @@ vector fetches, and multi-access instructions fault non-atomically.
 Real-hardware verification therefore remains important (see
 `docs/mpu-design.md`).
 
+The MPU suite also runs in CI on every push and pull request: the
+integration-tests workflow applies `tests/emulator/rp2040js-mpu.patch`
+to the builder image's stock rp2040js checkout (`$RP2040JS_HOME`,
+installing `patch(1)` via apt when missing) and then runs
+`tests/run-integration-tests.sh --mpu --no-build` off the shared build
+tree — see the "Run MPU integration tests" step in
+`.github/workflows/build-integration-tests.yaml`.
+
 ## IPC payload test distribution
 
 A second test distribution (`tests/itest_p*.c`, shared helpers in

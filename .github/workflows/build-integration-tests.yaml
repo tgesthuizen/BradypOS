@@ -20,9 +20,10 @@ jobs:
       packages: read
     timeout-minutes: 20
     env:
-      # Point this at the rp2040js checkout inside the container once the
-      # builder image ships node + rp2040js (+ tsx). The emulator step
-      # below then starts executing the integration tests automatically.
+      # rp2040js checkout inside the container (the builder image ships
+      # node + tsx + a stock rp2040js 1.4.4 checkout here; see the
+      # Dockerfile on the ci-container branch). The emulator steps below
+      # run the integration tests automatically when it is present.
       RP2040JS_HOME: ${{ vars.RP2040JS_HOME || '/opt/rp2040js' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESS: "true"
@@ -67,4 +68,34 @@ jobs:
             tests/run-integration-tests.sh --no-build
           else
             echo "::warning title=Emulator unavailable::The CI container image does not ship node + rp2040js + tsx yet, so the emulator run is skipped. Set RP2040JS_HOME (and install tsx) or ITEST_EMULATOR_CMD once the image provides them; this step will then execute the integration tests and fail on regressions."
+          fi
+
+      - name: Run MPU integration tests (MPU-patched emulator)
+        shell: bash
+        run: |
+          # The MPU-enforcement suite (tests/dist/mpu.yaml, itest_mpu) must
+          # run on an MPU-enforcing emulator: stock rp2040js does not
+          # emulate the ARMv6-M PMSAv6 MPU, so
+          # tests/emulator/rp2040js-mpu.patch has to be applied to the
+          # rp2040js checkout first (see tests/README.md, "MPU enforcement
+          # tests"). This step runs AFTER the standard suite above so that
+          # suite always sees the stock emulator. The builder image ships
+          # a stock checkout at $RP2040JS_HOME without git/patch tooling;
+          # install patch(1) if it is missing (the job container runs as
+          # root, see options above). Note: if ITEST_EMULATOR_CMD is ever
+          # set to a custom runner, that command must use the patched
+          # checkout for this step to be meaningful.
+          if [ -n "${ITEST_EMULATOR_CMD:-}" ] || \
+             { command -v node >/dev/null 2>&1 && command -v tsx >/dev/null 2>&1 && \
+               [ -f "$RP2040JS_HOME/src/rp2040.ts" ]; }; then
+            if ! command -v patch >/dev/null 2>&1; then
+              apt-get update \
+                && apt-get install -y --no-install-recommends patch \
+                && apt-get clean
+            fi
+            patch -d "$RP2040JS_HOME" -p1 --forward --batch \
+              < tests/emulator/rp2040js-mpu.patch
+            tests/run-integration-tests.sh --mpu --no-build
+          else
+            echo "::warning title=Emulator unavailable::Skipping the MPU suite (same availability condition as the standard run above)."
           fi
