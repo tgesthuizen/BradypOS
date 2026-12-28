@@ -85,9 +85,6 @@ void syscall_schedule()
          * observe it -- report an error if it ever leaks. */
         tstate = L4_tstate_error;
         break;
-    case TS_PAUSED:
-        tstate = L4_tstate_dead;
-        break;
     }
     sp[THREAD_CTX_STACK_R0] = tstate;
     // TODO: Revisit when time slices are implemented

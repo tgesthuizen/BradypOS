@@ -137,17 +137,18 @@ static void ensure_term_service(void)
 /* Sends `size` bytes at `buf` to the term-protocol server `server` as
  * chunked TERM_WRITE messages. Returns true when the server accepted all
  * bytes, false on IPC errors, protocol violations, or when the server
- * kept replying 0 bytes past TERM_WRITE_ZERO_RETRY_LIMIT.
+ * kept replying 0 bytes past the retry budget of include/term.h.
  *
  * A 0-byte reply is transient, not an error: the server's TX path is
  * non-blocking (it fills the HW TX FIFO once and replies with the count
  * actually written), so the reply is 0 whenever clients emit faster than
  * the baud rate drains the FIFO. Giving up there silently drops output,
- * so yield (letting the UART drain and other threads run) and retry,
- * bounded by TERM_WRITE_ZERO_RETRY_LIMIT consecutive 0-byte replies. */
+ * so yield (letting the UART drain and other threads run) and retry
+ * within the time-based budget of include/term.h. */
 static bool term_write_to(L4_thread_id server, const char *buf, size_t size)
 {
     unsigned zero_replies = 0;
+    unsigned long stall_start = 0;
     while (size)
     {
         const size_t chunk = size > ITEST_TERM_CHUNK ? ITEST_TERM_CHUNK : size;
@@ -180,7 +181,10 @@ static bool term_write_to(L4_thread_id server, const char *buf, size_t size)
         }
         if (written == 0)
         {
-            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+            if (zero_replies == 0)
+                stall_start = (unsigned long)L4_system_clock().raw;
+            ++zero_replies;
+            if (term_write_retry_exhausted(zero_replies, stall_start))
             {
                 return false;
             }
@@ -232,8 +236,8 @@ void itest_print_line(const char *line)
     frame[n + 1] = '\n';
     if (!term_write(frame, n + 2))
     {
-        /* The term service kept refusing the write (IPC error or more
-         * than TERM_WRITE_ZERO_RETRY_LIMIT consecutive 0-byte replies).
+        /* The term service kept refusing the write (IPC error or the
+         * retry budget of include/term.h expired).
          * Dropping the line could hide a FAIL from the host runner and
          * let a broken suite pass, so fail loudly instead: parking makes
          * the runner time out and report the suite as failed. */

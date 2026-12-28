@@ -113,8 +113,8 @@ int itest_term_read(void *buf, unsigned size);
 /* Sends `size` bytes at `buf` to the term-protocol server `server`
  * (include/term.h TERM_WRITE protocol) using the same client logic as the
  * framework's own output path: chunked writes, and on a 0-byte reply
- * L4_yield() + retry, bounded by TERM_WRITE_ZERO_RETRY_LIMIT consecutive
- * 0-byte replies. Returns true when the server accepted all bytes.
+ * L4_yield() + retry within the time-based retry budget of
+ * include/term.h. Returns true when the server accepted all bytes.
  *
  * Exposed so suites can test the client retry policy against a mock term
  * server: the real pl011 never replies 0 on the rp2040js emulator (its

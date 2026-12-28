@@ -23,7 +23,6 @@ enum thread_state_t
      * within the same syscall by the iterative completion drain in
      * syscall_ipc() (kern/syscall/ipc.c). */
     TS_IPC_COMPLETING,
-    TS_PAUSED,
 };
 
 enum thread_context_registers
@@ -99,7 +98,6 @@ struct tcb_t *create_thread(L4_thread_id global_id);
 void request_reschedule(struct tcb_t *target);
 void set_thread_state(struct tcb_t *thread, enum thread_state_t state);
 void set_thread_priority(struct tcb_t *thread, unsigned priority);
-void pause_thread(struct tcb_t *thread, unsigned long until);
 void delete_thread(struct tcb_t *thread);
 void write_utcb(struct tcb_t *thread);
 struct tcb_t *get_current_thread();

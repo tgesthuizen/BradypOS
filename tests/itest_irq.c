@@ -536,10 +536,18 @@ static void case_irq_storm_stress(void)
         ITEST_CHECK_MSG(itest_thread_delete(2),
                         "irq_storm_stress: post-storm delete failed");
     }
+    /* Post-storm sanity: the clock must still advance. A yield only
+     * round-robins the scheduler since the pause state was removed (it
+     * no longer waits for a tick), so poll bounded instead of expecting
+     * the yield itself to advance the clock. */
     const unsigned long t0 = itest_clock();
-    L4_yield();
-    ITEST_CHECK_MSG(itest_clock() > t0,
-                    "irq_storm_stress: clock stuck after storm");
+    unsigned long now = t0;
+    for (unsigned i = 0; i < READ_DEADLINE_TICKS && now == t0; ++i)
+    {
+        L4_yield();
+        now = itest_clock();
+    }
+    ITEST_CHECK_MSG(now > t0, "irq_storm_stress: clock stuck after storm");
 
     /* Leave the RX ring empty for any later TERM_READ consumers. */
     while (itest_term_read(drain, sizeof drain) > 0)

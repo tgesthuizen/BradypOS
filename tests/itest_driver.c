@@ -96,6 +96,7 @@ static L4_thread_id wait_for_service(const char *svc)
 static bool term_write(const char *buf, size_t size)
 {
     unsigned zero_replies = 0;
+    unsigned long stall_start = 0;
     while (size)
     {
         L4_load_mr(
@@ -125,10 +126,13 @@ static bool term_write(const char *buf, size_t size)
         if (written == 0)
         {
             /* 0-byte reply is transient (TX FIFO still full -- the
-             * server's TX path is non-blocking): yield and retry, bounded
-             * by TERM_WRITE_ZERO_RETRY_LIMIT, instead of dropping output.
-             * See include/term.h. */
-            if (++zero_replies > TERM_WRITE_ZERO_RETRY_LIMIT)
+             * server's TX path is non-blocking): yield and retry within
+             * the time-based budget of include/term.h instead of
+             * dropping output. */
+            if (zero_replies == 0)
+                stall_start = (unsigned long)L4_system_clock().raw;
+            ++zero_replies;
+            if (term_write_retry_exhausted(zero_replies, stall_start))
             {
                 return false;
             }
