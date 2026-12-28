@@ -1,0 +1,22 @@
+# Float printf/scanf investigation distribution: kernel + init + the pl011
+# terminal driver + the floattest program (usr/floattest), spawned via
+# /etc/inittab.
+#
+# Thread budget: 4 system threads + pl011 + floattest = 6 of
+# THREAD_MAX_COUNT=16.
+#
+# Inherits the default spec's sbin components (kern, root), genromfs
+# flags and /etc files; the bin and init lists REPLACE the inherited
+# lists (see the inheritance semantics in tools/mkdist.py).
+#
+# Assemble with:
+#   python3 tools/mkdist.py --build build --spec tests/dist/floattest.yaml \
+#       -o build/floattest.bin --hex
+base: ../../dist/default.yaml
+components:
+  bin:
+    - pl011
+    - floattest
+init:
+  - pl011
+  - floattest

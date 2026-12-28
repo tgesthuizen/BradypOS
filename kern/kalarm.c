@@ -90,9 +90,14 @@ static void unpause_thread(unsigned data)
         panic("Processing unpause event for non-existent thread %#08x\n",
               (unsigned)target);
     }
-    disable_interrupts();
+    /* SysTick-ISR context: nestable PRIMASK save/restore (safe by
+     * priority anyway -- SysTick priority 2 cannot be preempted by
+     * PendSV priority 3 or the external IRQs priority 2 -- but wrapped
+     * uniformly with all other heap-mutation sites; see the concurrency
+     * note in kern/include/kern/irq.h). */
+    const unsigned primask = save_and_disable_interrupts();
     set_thread_state(target, TS_RUNNABLE);
-    enable_interrupts();
+    restore_interrupts(primask);
     request_reschedule(NULL);
 }
 

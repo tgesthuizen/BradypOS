@@ -177,10 +177,10 @@ int main()
         switch (msg_tag.label)
         {
         case ROOT_ALLOC_MEM:
-            handle_ipc_alloc(msg_tag);
+            handle_ipc_alloc(msg_tag, from);
             break;
         case ROOT_FREE_MEM:
-            handle_ipc_free(msg_tag);
+            handle_ipc_free(msg_tag, from);
             break;
         case ROOT_SPAWN:
             handle_ipc_spawn(msg_tag, from);
@@ -190,6 +190,20 @@ int main()
             unsigned exit_code;
             L4_thread_id requester =
                 handle_ipc_exit_notify(msg_tag, from, &exit_code);
+            /* Reclaim the exiting thread: delete it (it parks forever
+             * after its EXIT_NOTIFY send, so the delete cannot race with
+             * its execution; the delete fails cleanly if the thread
+             * already deleted itself) and return all pages root handed
+             * out for it -- its load_executable() RW segments and its
+             * outstanding ROOT_ALLOC_MEM grants -- to the page
+             * allocator. Previously both leaked until the SRAM heap was
+             * exhausted. Never delete ourselves. */
+            if (from != my_thread_id)
+            {
+                L4_thread_control(from, L4_NILTHREAD, L4_NILTHREAD,
+                                  L4_NILTHREAD, (void *)-1);
+                mem_reclaim_owner(from);
+            }
             if (requester != L4_NILTHREAD)
             {
                 /* Forward exit code to the original spawn requester

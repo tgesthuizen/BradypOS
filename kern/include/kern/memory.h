@@ -110,7 +110,22 @@ unsigned as_rights_on(const struct as_t *as, unsigned base, unsigned size_log2);
 void as_revoke_all(unsigned base, unsigned size_log2, unsigned revoke,
                    const struct as_t *skip);
 
-/* Free an address space whose last thread was deleted. */
+/* --- AS thread sibling list --------------------------------------------- */
+
+/* Link `tcb` into `as`'s thread sibling list (the list walked by
+ * AS-wide operations such as the local/anylocal IPC partner searches),
+ * appended at the tail so the relative order of the threads already in
+ * the list is preserved. `tcb->as` must already be `as`. */
+void as_add_thread(struct as_t *as, struct tcb_t *tcb);
+
+/* Unlink `tcb` from `as`'s thread sibling list, fixing up as->first_thread
+ * when `tcb` is the head, and clear `tcb`'s sibling pointers. `tcb->as`
+ * must still be `as`. */
+void as_remove_thread(struct as_t *as, struct tcb_t *tcb);
+
+/* Recycle an address-space slot whose last thread has been deleted
+ * (ref_count dropped to 0 in delete_thread); also drops its mapping
+ * list (MPU region budget). */
 void free_as(struct as_t *as);
 
 #endif

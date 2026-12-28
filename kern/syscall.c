@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/interrupts.h>
+#include <kern/irq.h>
 #include <kern/kalarm.h>
 #include <kern/platform.h>
 #include <kern/softirq.h>
@@ -30,13 +31,15 @@ static const char *const syscall_names[] = {
     "SYS_SCHEDULE",
 };
 
-static __attribute__((used)) void __isr_svcall()
+/* The syscall number arrives as the first argument: the naked ISR wrapper
+ * (DECLARE_ISR_R7_ARG) captures the interrupted context's r7 in
+ * hand-written asm and passes it in r0. Reading r7 here through a register
+ * asm variable instead is miscompiled by GCC at -O3+LTO (the prologue
+ * clobbers r7 before the read is scheduled), which made the ISR switch on
+ * garbage and defer SYS_THREAD_SWITCH/SYS_SYSTEM_CLOCK to the kernel
+ * thread, where softirq_svc() panics. See interrupts.h. */
+static __attribute__((used)) void __isr_svcall(unsigned syscall_number)
 {
-    // BUG: GCC has generated code before that has overwritten the value in r7,
-    // meaning that this little stunt is not guaranteed to preserve the pre-call
-    // r7 value.
-    register unsigned rsyscall_number asm("r7");
-    unsigned syscall_number = rsyscall_number;
     dbg_log(DBG_INTERRUPT, "Executing SVCall\n");
     unsigned *const psp = get_psp();
     struct tcb_t *const current_thread = get_current_thread();
@@ -63,6 +66,17 @@ static __attribute__((used)) void __isr_svcall()
     }
     break;
     default:
+        /* The set_thread_state/softirq_schedule below run in SVC
+         * context and are safe by priority, not by PRIMASK: SVCall runs
+         * at priority 1 (SHPR2) and cannot be preempted by SysTick or
+         * the external IRQs (priority 2, configured in interrupts_init)
+         * or PendSV (priority 3), and no svc instruction executes in
+         * handler mode, so no other context can run mid-op.
+         * (NMI/HardFault can preempt anything but are fatal anyway.)
+         * All thread-mode heap mutations (the syscall handlers that
+         * softirq_svc() dispatches to on the kernel thread) are
+         * PRIMASK-wrapped at their mutation sites -- see the
+         * concurrency note in kern/include/kern/irq.h. */
         caller = current_thread;
         set_thread_state(current_thread, TS_SVC_BLOCKED);
         softirq_schedule(SIRQ_SVC_CALL);
@@ -71,13 +85,16 @@ static __attribute__((used)) void __isr_svcall()
     }
 }
 
-DECLARE_ISR(isr_svcall, __isr_svcall)
+DECLARE_ISR_R7_ARG(isr_svcall, __isr_svcall)
 
 static void unblock_svc_caller()
 {
-    disable_interrupts();
+    /* Runs on the kernel thread (thread mode) via softirq_svc():
+     * nestable PRIMASK save/restore, see the concurrency note in
+     * kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     set_thread_state(caller, TS_RUNNABLE);
-    enable_interrupts();
+    restore_interrupts(primask);
 }
 
 void softirq_svc()
@@ -123,6 +140,9 @@ void softirq_svc()
         unblock_svc_caller();
         break;
     case SYS_PROCESSOR_CONTROL:
+        /* IRQ attach/detach/unmask (include/l4/irq.h). */
+        syscall_processor_control();
+        break;
     case SYS_MEMORY_CONTROL:
     case SYS_LIPC:
     case SYS_EXCHANGE_REGISTERS:
