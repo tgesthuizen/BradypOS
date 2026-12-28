@@ -34,6 +34,20 @@ void syscall_space_control()
         caller->utcb->error = L4_error_invalid_space;
         return;
     }
+    /* A kernel thread (thread number below L4_USER_THREAD_START) has no
+     * address space and can never be a space specifier: create_as() on
+     * it and the sibling-list surgery below would corrupt kernel state.
+     * Reject it for ALL caller classes -- the privileged path (root) has
+     * no other guard, and the unprivileged self-service path must not
+     * see it either. Root itself is user-numbered (thread no ==
+     * L4_USER_THREAD_START) and assigns itself an AS at boot through
+     * this syscall, so it is not affected. */
+    if (L4_thread_no(target_thread->global_id) < L4_USER_THREAD_START)
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_invalid_space;
+        return;
+    }
     if (kip_area.raw != kip_fpage.raw)
     {
         sp[THREAD_CTX_STACK_R0] = 0;

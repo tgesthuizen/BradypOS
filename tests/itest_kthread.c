@@ -82,9 +82,25 @@
  *   The ROM-write trigger from the task description is deliberately NOT
  *   attempted: in rp2040js it cannot fault and would only corrupt the
  *   emulated boot ROM.
+ * - space_control_kthread (kern/syscall/space_control.c kernel-thread
+ *   guard): the old code looked the space specifier up purely by global
+ *   id, so a KERNEL THREAD (thread number below L4_USER_THREAD_START,
+ *   as == NULL) could be named as the target -- on the privileged path
+ *   that ran create_as() on the kernel thread and did sibling-list
+ *   surgery on a thread with no address space (undefined state), and
+ *   on the unprivileged path it mis-reported the attempt as
+ *   L4_error_no_privilege. The case attempts space_control on both
+ *   boot-time kernel-thread ids (the kernel thread and the idle
+ *   thread) and expects L4_error_invalid_space, then verifies the
+ *   kernel is unaffected (clock advances, a child can still be
+ *   spawned, pinged and retired). Root itself is user-numbered
+ *   (thread no == L4_USER_THREAD_START) and assigns itself an AS at
+ *   boot through this same syscall, so it must keep working -- every
+ *   suite in the distribution depends on that boot path.
  * - stack_canary (issue #59, kern/stack_canary.c + kern/start.s +
- *   kern/systhread.c): the kernel fills both 512-byte kernel stacks with
- *   a canary pattern at boot and scans them on every systick, publishing
+ *   kern/systhread.c): the kernel fills both kernel stacks (512-byte exception
+ *   stack region, 1024-byte kernel thread stack) with a canary
+ *   pattern at boot and scans them on every systick, publishing
  *   the high-water marks in the KIP (include/l4/kip.h). The case reads
  *   the marks via L4_kernel_interface(), drives deferred syscalls with an
  *   echo-child ping round trip, waits a few ticks and re-reads: both
@@ -908,12 +924,69 @@ static void case_hardfault_kill(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Case: space_control_kthread -- kernel-thread space specifiers rejected     */
+/* ------------------------------------------------------------------------- */
+
+/* Regression test for the kernel-thread guard in syscall_space_control
+ * (kern/syscall/space_control.c). Kernel threads (thread number below
+ * L4_USER_THREAD_START, as == NULL) have no address space, so naming one
+ * as the space specifier is undefined state. The fixed kernel rejects
+ * such targets with L4_error_invalid_space for EVERY caller class; this
+ * suite's main thread is unprivileged (root assigned it its own AS at
+ * spawn), so the case exercises the unprivileged path directly, where
+ * the unfixed kernel mis-reported the attempt as L4_error_no_privilege.
+ * The KIP area must be the kernel's own KIP fpage, otherwise the call
+ * fails with L4_error_kip_area before reaching the target checks. */
+static void case_space_control_kthread(void)
+{
+    const unsigned kip_addr = (unsigned)L4_kernel_interface(NULL, NULL, NULL);
+    const L4_fpage_t kip_area =
+        L4_fpage_add_rights(L4_fpage_log2(kip_addr, 10), L4_readable);
+    const L4_fpage_t utcb_area = L4_fpage_add_rights(
+        L4_fpage_log2((unsigned)L4_my_utcb(), 9), L4_readable | L4_writable);
+    unsigned old_control = 0;
+
+    /* The two kernel threads that exist at boot: the kernel thread
+     * itself (kern_id) and the idle thread. */
+    static const unsigned kthread_nos[] = {L4_SYSTEM_THREAD_START,
+                                           L4_SYSTEM_THREAD_START + 1};
+    for (unsigned i = 0; i < sizeof(kthread_nos) / sizeof(kthread_nos[0]); ++i)
+    {
+        const unsigned ret =
+            L4_space_control(L4_global_id(kthread_nos[i], 1), 0, kip_area,
+                             utcb_area, L4_NILTHREAD, &old_control);
+        ITEST_CHECK_MSG(ret == 0,
+                        "space_control_kthread: kernel-thread target accepted");
+        ITEST_CHECK_MSG(L4_error_code() == L4_error_invalid_space,
+                        "space_control_kthread: wrong error code");
+    }
+
+    /* The kernel must be unaffected: the clock still advances and a
+     * child can still be spawned, pinged and retired. */
+    ITEST_CHECK_MSG(clock_advances(), "space_control_kthread: clock stuck");
+    const L4_thread_id me = L4_my_global_id();
+    const L4_thread_id c1 = itest_thread_spawn(1, echo_child_fn, (void *)me);
+    ITEST_CHECK_MSG(c1 != L4_NILTHREAD,
+                    "space_control_kthread: spawn after attack failed");
+    if (c1 != L4_NILTHREAD)
+    {
+        ITEST_CHECK_MSG(ping_echo_child(c1, 91),
+                        "space_control_kthread: ping after attack failed");
+        ITEST_CHECK_MSG(cleanup_echo_child(1, c1),
+                        "space_control_kthread: cleanup after attack failed");
+    }
+    ITEST_CHECK_MSG(child_ipc_error == 0,
+                    "space_control_kthread: child protocol error");
+}
+
+/* ------------------------------------------------------------------------- */
 /* Case: stack_canary -- kernel stack high-water monitoring (issue #59)       */
 /* ------------------------------------------------------------------------- */
 
-/* The kernel fills both 512-byte kernel stacks with a canary pattern at
- * boot (the exception stack at KERN_STACK_REGION_BASE in kern/start.s,
- * the kernel thread's process stack kern_stack in kern/systhread.c) and
+/* The kernel fills both kernel stacks with a canary pattern at boot
+ * (the 512-byte exception stack at KERN_STACK_REGION_BASE in
+ * kern/start.s, the 1024-byte kernel thread process stack kern_stack
+ * in kern/include/kern/systhread.h) and
  * scans them on every systick tick (stack_canary_check, called from
  * __isr_systick in kern/kalarm.c), publishing the high-water marks in
  * bytes in the KIP words kern_stack_high_water /
@@ -1913,6 +1986,7 @@ void itest_suite_main(void)
         {"create_delete_churn", case_create_delete_churn},
         {"hardfault_kill", case_hardfault_kill},
         {"spawn_frame_write", case_spawn_frame_write},
+        {"space_control_kthread", case_space_control_kthread},
         /* stack_canary runs last: it spawns/pings/deletes a slot1 child
          * of its own and only reads KIP words otherwise, so it does not
          * disturb the ordering-sensitive cases above. */
