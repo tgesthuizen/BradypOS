@@ -82,7 +82,7 @@ bool term_write(L4_thread_id term_service, const unsigned char *buf,
         L4_thread_id from;
         L4_msg_tag_t answer_tag = L4_ipc(
             term_service, term_service, L4_timeouts(L4_never, L4_never), &from);
-        if (L4_ipc_failed(answer_tag) && answer_tag.label != TERM_WRITE_RET)
+        if (L4_ipc_failed(answer_tag) || answer_tag.label != TERM_WRITE_RET)
         {
             return false;
         }
