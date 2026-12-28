@@ -1,5 +1,6 @@
 #include <kern/debug.h>
 #include <kern/memory.h>
+#include <kern/platform.h>
 #include <kern/syscall.h>
 #include <kern/systhread.h>
 #include <kern/thread.h>
@@ -17,15 +18,27 @@
 bool fpage_contains_object(L4_fpage_t page, void *object_base,
                            size_t object_size)
 {
+    /* Overflow-safe containment check: the object must lie entirely
+     * inside the fpage. A nil fpage contains nothing, and fpages whose
+     * size exceeds the address space (size_log2 > 31, where L4_size's
+     * shift would be undefined -- note L4_complete_address_space
+     * encodes s = 0x3F) never contain anything; fail closed. Written
+     * without ever forming page_base + page_size or obj_base +
+     * object_size, so a wraparound cannot make an out-of-range object
+     * pass. */
+    if (L4_is_nil_fpage(page))
+        return false;
     const unsigned size_log2 = L4_size_log2(page);
     if (size_log2 > 31)
         return false;
-    const unsigned long long page_start = L4_address(page);
-    const unsigned long long page_end = page_start + (1ULL << size_log2);
-    const unsigned long long obj_start =
-        (unsigned long long)(unsigned)object_base;
-    const unsigned long long obj_end = obj_start + object_size;
-    return page_start <= obj_start && obj_end <= page_end;
+    const unsigned page_base = L4_address(page);
+    const unsigned page_size = 1u << size_log2;
+    const unsigned obj_base = (unsigned)object_base;
+    if (obj_base < page_base)
+        return false;
+    if (object_size > page_size)
+        return false;
+    return obj_base - page_base <= page_size - object_size;
 }
 
 /* Privilege check for thread_control operations. Kernel threads
@@ -71,7 +84,20 @@ static void syscall_thread_control_delete(unsigned *sp, struct tcb_t *dest_tcb)
     {
         panic("The root thread exited!\n");
     }
+    /* Thread-mode heap mutation (kernel-thread context): delete_thread()
+     * unlinks kalarm events, the scheduler heap, the thread list and the
+     * sibling list -- a multi-op sequence that must be atomic as a unit
+     * against PendSV/SysTick preemption. Wrapped like the sites in
+     * kern/syscall/ipc.c set_thread_state_threadmode(); see the concurrency
+     * note there and in kern/include/kern/irq.h. (The other
+     * delete_thread() caller, the HardFault handler in kern/fault.c,
+     * needs no wrap: HardFault is synchronous to the faulting context,
+     * so it only ever suspends the faulting thread itself -- userspace
+     * code, never a half-finished kernel heap op -- and a fault inside
+     * kernel context panics instead of deleting.) */
+    const unsigned primask = save_and_disable_interrupts();
     delete_thread(dest_tcb);
+    restore_interrupts(primask);
     sp[THREAD_CTX_STACK_R0] = 1;
     // Only unblock caller if they haven't deleted themself right now
     if (dest_tcb != caller)
@@ -123,10 +149,17 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
         }
     }
 
-    // Make sure to check whether the UTCB location is valid in the potentially
-    // new address space, not in the current one
-    L4_fpage_t utcb_fpage = space_specifier_tcb->as->utcb_page;
-    if (!fpage_contains_object(utcb_fpage, utcb_location, L4_UTCB_SIZE))
+    /* utcb_location == (void *)-1 means "keep the current UTCB"; any
+     * other value must be a writable, word-aligned address inside the
+     * (possibly new) address space's UTCB area. Without an MMU these are
+     * the only checks that are sound: alignment (the kernel writes word
+     * fields through the pointer), non-NULL, and containment in the UTCB
+     * fpage. Anything beyond that (actual writability, aliasing) cannot
+     * be validated on this platform. */
+    if ((unsigned)utcb_location != (unsigned)-1 &&
+        (((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0 ||
+         !fpage_contains_object(space_specifier_tcb->as->utcb_page,
+                                utcb_location, L4_UTCB_SIZE)))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;
@@ -144,12 +177,25 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     dest_tcb->global_id = dest;
     if (dest_tcb->as != space_specifier_tcb->as)
     {
-        /* Address-space change: move the address-space reference. */
-        if (dest_tcb->as != NULL && --dest_tcb->as->ref_count == 0)
-            free_as(dest_tcb->as);
+        /* Address-space change: move the address-space reference AND
+         * the sibling-list membership. The thread must be unlinked
+         * from the old AS's list before the reference is dropped (the
+         * old list -- and possibly its head pointer -- must not retain
+         * a thread that has left, and free_as must not run while the
+         * thread is still linked), then linked into the new AS's list
+         * so AS-wide operations (local/anylocal IPC searches) find it. */
+        if (dest_tcb->as != NULL)
+        {
+            as_remove_thread(dest_tcb->as, dest_tcb);
+            if (--dest_tcb->as->ref_count == 0)
+                free_as(dest_tcb->as);
+        }
         dest_tcb->as = space_specifier_tcb->as;
         if (dest_tcb->as != NULL)
+        {
             ++dest_tcb->as->ref_count;
+            as_add_thread(dest_tcb->as, dest_tcb);
+        }
     }
     if (scheduler_tcb)
         dest_tcb->scheduler = scheduler;
@@ -174,7 +220,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         caller->utcb->error = L4_error_invalid_space;
         return;
     }
-    if (space_control_tcb != NULL && space_control_tcb->as == NULL)
+    if (space_control_tcb && space_control_tcb->as == NULL)
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_invalid_space;
@@ -200,18 +246,45 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
             return;
         }
     }
+    /* UTCB location validation. Without an MMU the sound checks are:
+     * non-NULL, word alignment (the kernel writes word fields through
+     * the pointer), and -- when the space specifier names an existing
+     * thread whose address space already has a UTCB area -- containment
+     * in that fpage. When dest == space_specifier (a new address space
+     * is being created) no UTCB area exists yet; containment is then
+     * validated by syscall_space_control() before it calls
+     * write_utcb(), so no kernel write through an unvalidated pointer
+     * can happen in between (the thread stays TS_INACTIVE until then and
+     * TS_INACTIVE threads are never IPC partners). */
+    if (utcb_location == NULL ||
+        ((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0)
+    {
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_utcb_area;
+        return;
+    }
     if (space_control_tcb &&
         !fpage_contains_object(space_control_tcb->as->utcb_page, utcb_location,
                                L4_UTCB_SIZE))
     {
         sp[THREAD_CTX_STACK_R0] = 0;
-        caller->utcb->error = L4_error_kip_area;
+        caller->utcb->error = L4_error_utcb_area;
         return;
     }
 
+    /* Thread-mode heap mutation (kernel-thread context): create_thread()
+     * inserts into the thread list, which the SysTick ISR reads
+     * (find_thread_by_global_id() in the kalarm event handlers), so the
+     * insert must be atomic against preemption. The whole
+     * create+initialize sequence is wrapped as one unit so that no
+     * context ever observes a half-initialized thread. Wrapped like the
+     * sites in kern/syscall/ipc.c set_thread_state_threadmode(); see the
+     * concurrency note there and in kern/include/kern/irq.h. */
+    const unsigned primask = save_and_disable_interrupts();
     struct tcb_t *tcb = create_thread(dest);
     if (tcb == NULL)
     {
+        restore_interrupts(primask);
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_no_memory;
         return;
@@ -226,6 +299,11 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     {
         tcb->as = space_control_tcb->as;
         ++tcb->as->ref_count;
+        /* Link into the AS sibling list right after the space
+         * specifier, preserving the historical list order (the IPC
+         * partner walks in kern/syscall/ipc.c take the first viable
+         * match, so order is observable -- see as_add_thread in
+         * kern/memory.c). create_thread initialized the links. */
         tcb->next_sibling = space_control_tcb->next_sibling;
         tcb->prev_sibling = space_control_tcb;
         if (tcb->next_sibling)
@@ -234,6 +312,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
     }
     tcb->pager = pager;
     tcb->scheduler = scheduler;
+    restore_interrupts(primask);
 
     sp[THREAD_CTX_STACK_R0] = 1;
 }

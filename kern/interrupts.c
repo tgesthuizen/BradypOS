@@ -62,3 +62,11 @@ void nvic_set_pending(unsigned interrupt, bool pends)
         (volatile unsigned *)(pends ? NVIC_ISPR : NVIC_ICPR);
     *target = 1 << interrupt;
 }
+
+void pend_pendsv()
+{
+    /* ICSR (PPB + 0xED04), PENDSVSET = bit 28 (ARMv6-M). Deliberately
+     * a raw register write: request_reschedule() would also overwrite
+     * the scheduler's schedule_target, which an ISR must not do. */
+    *(volatile unsigned *)(PPB_BASE + ICSR_OFFSET) = 1u << 28;
+}

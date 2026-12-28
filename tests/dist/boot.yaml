@@ -1,0 +1,30 @@
+# BradypOS boot configuration, YAML edition.
+#
+# Models what root's init configuration could look like if root parsed
+# YAML instead of the current custom /etc/inittab format ("spawn:<path>"
+# lines, see usr/root/config.c parse_init_config), and mirrors the
+# structure of the host-side dist specs (dist/default.yaml) that
+# tools/mkdist.py parses with python3 on the HOST.
+#
+# This file ships in the romfs as /etc/boot.yaml (see
+# tests/dist/yaml.yaml) and is parsed on-device by tests/itest_yaml.c
+# with the libyaml event API.
+version: 1
+system:
+  clock_hz: 125000000
+  debug: false
+  motd: "Welcome to BradypOS"
+services:
+  - name: pl011
+    path: /bin/pl011
+    priority: 31
+  - name: bsh
+    path: /bin/bsh
+    priority: 32
+init:
+  - spawn: /bin/pl011
+  - spawn: /bin/bsh
+parameters:
+  heap_pages: 64
+  term_buffer: 256
+  tags: [beta, rp2040, l4]

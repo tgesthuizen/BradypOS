@@ -1,0 +1,33 @@
+# libyaml integration test distribution: kernel + init + the pl011
+# terminal driver + the standard C (newlib) libyaml suite
+# (tests/itest_yaml.c), spawned via /etc/inittab.
+#
+# Thread budget: 4 system threads + pl011 + itest_yaml = 6 of
+# THREAD_MAX_COUNT=16.
+#
+# Inherits the default spec's sbin components (kern, root), genromfs
+# flags and /etc files (version, motd.txt); the bin and init lists
+# REPLACE the inherited lists (see the inheritance semantics in
+# tools/mkdist.py). Additionally ships the representative boot
+# configuration as /etc/boot.yaml (tests/dist/boot.yaml), which the
+# suite parses with the libyaml event API.
+#
+# Assemble and run with:
+#   python3 tools/mkdist.py --build build --spec tests/dist/yaml.yaml \
+#       -o build/yaml.bin --hex --emit-suite-manifest build/yaml.suites
+#   (then tests/emulator/run-integration-tests.ts, or
+#    tests/run-integration-tests.sh with a matching mode)
+base: ../../dist/default.yaml
+components:
+  bin:
+    - pl011
+  libexec/tests:
+    - itest_yaml
+init:
+  - pl011
+  - itest_yaml
+suites:
+  - itest_yaml
+etc:
+  extra:
+    boot.yaml: boot.yaml
