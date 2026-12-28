@@ -73,15 +73,26 @@ struct as_t
     unsigned ref_count;
     L4_fpage_t utcb_page;
     struct tcb_t *first_thread;
-    /* Privileged address spaces (the root task's AS) run with
-     * CONTROL.nPRIV=0 and keep full hardware access via the MPU
-     * background region; their mappings are not tracked (they need no
-     * regions). All other address spaces run unprivileged and are
-     * restricted to the regions programmed from this list. */
-    bool privileged;
     struct as_mapping mappings[AS_MAX_MAPPINGS];
     unsigned mapping_count;
 };
+
+/* L4 X.2 p.7 (Notation, "Privileged Threads"): "Any thread belonging to
+ * the same address space as one of the initial threads created by the
+ * kernel upon boot-time are treated as privileged." In BradypOS the
+ * initial threads are the kernel threads (as == NULL) and the root
+ * task; the root task's address space is recorded via as_set_initial()
+ * when space_control first assigns it. Privileged address spaces run
+ * with CONTROL.nPRIV=0 and keep full hardware access via the MPU
+ * background region; their mappings are not tracked (they need no
+ * regions). All other address spaces run unprivileged and are
+ * restricted to the regions programmed from their mapping list. This
+ * predicate replaces the former per-AS `privileged` flag with the
+ * spec's definition (issue #52). */
+bool as_is_privileged(const struct as_t *as);
+/* Records the initial boot-time address space (the root task's AS).
+ * Called from space_control when the root task's AS is created. */
+void as_set_initial(struct as_t *as);
 
 void init_memory();
 /* Creates an address space owned by `owner`, or NULL when the

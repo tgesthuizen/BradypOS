@@ -250,8 +250,7 @@ static __attribute__((used)) void __isr_hardfault(unsigned exc_return,
              * is a kernel bug, not a protectable user fault. Without an
              * MPU there are no protectable faults either: keep the
              * pre-MPU kill behavior. */
-            if (mpu_present() && current_thread->as != NULL &&
-                !current_thread->as->privileged)
+            if (mpu_present() && !as_is_privileged(current_thread->as))
             {
                 struct tcb_t *const pager =
                     find_thread_by_global_id(current_thread->pager);

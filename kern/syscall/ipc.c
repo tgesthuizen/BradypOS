@@ -78,7 +78,7 @@ map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
         return L4_ipc_error_none;
     /* Privileged receivers keep full hardware access via the MPU
      * background region; their mappings are not tracked. */
-    if (to->as == NULL || to->as->privileged)
+    if (as_is_privileged(to->as))
         return L4_ipc_error_none;
 
     /* Reject fpages that cannot form a valid MPU region (naturally

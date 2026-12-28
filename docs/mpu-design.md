@@ -204,15 +204,23 @@ a global scan (issue #60).
   and all threads in the root task's AS run **privileged**
   (CONTROL.nPRIV=0). The root thread also runs privileged during the
   boot window before its first space_control call (it starts without
-  an AS and assigns itself one immediately).
+  an AS and assigns itself one immediately). Privilege follows the
+  L4 X.2 p.7 definition — threads belonging to the initial boot-time
+  address space are privileged; BradypOS records the root task's AS as
+  that initial AS (`as_is_privileged()` in kern/memory.c, replacing
+  the former per-AS `privileged` flag; issue #52).
 - All other address spaces run **unprivileged** (nPRIV=1).
 - The root task is the trusted init (sigma0 role): it must write freshly
   allocated heap pages before mapping them into children, which cannot
   be expressed with a static region set — hence privileged root.
   Documented trust decision.
-- **Authorization (added with the MPU, since ASes are now protection
-  domains)**: L4 X.2 specifies no authorization for ThreadControl /
-  SpaceControl, but unprivileged callers must not be able to join or
+- **Authorization (partially implemented; strict-spec enforcement
+  planned under issue #52)**: L4 X.2 marks ThreadControl, SpaceControl,
+  ProcessorControl and MemoryControl **[Privileged Systemcall]**
+  (§2.4 p.23, §2.5, §6.3, §6.4) and defines privileged threads as
+  those belonging to the initial boot-time address space (p.7).
+  BradypOS currently enforces this only partially — unprivileged
+  callers must not be able to join or
   leave privileged address spaces or reconfigure them:
   - `space_control` requires a privileged caller (kernel threads and
     root; root is the only legitimate caller -- it configures every AS

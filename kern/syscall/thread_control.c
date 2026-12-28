@@ -41,20 +41,19 @@ bool fpage_contains_object(L4_fpage_t page, void *object_base,
     return obj_base - page_base <= page_size - object_size;
 }
 
-/* Privilege check for thread_control operations. Kernel threads
- * (as == NULL) and threads of privileged address spaces (the root
- * task) are trusted; every other caller is unprivileged. Unprivileged
+/* Privilege check for thread_control operations, per the L4 X.2 p.7
+ * definition (as_is_privileged): kernel threads (as == NULL) and
+ * threads of the initial boot-time address space (the root task's)
+ * are privileged; every other caller is unprivileged. Unprivileged
  * callers must not be able to move threads into or out of privileged
  * address spaces or delete privileged threads: with the MPU, a
  * privileged address space means full hardware access (PRIVDEFENA
  * background region), so joining root's AS would be a trivial
- * privilege escalation. (L4 X.2 specifies no authorization for
- * ThreadControl; BradypOS adds this boundary because address spaces
- * are now protection domains.) */
-static bool caller_is_privileged(void)
-{
-    return caller->as == NULL || caller->as->privileged;
-}
+ * privilege escalation. (L4 X.2 §2.4 p.23 marks ThreadControl
+ * [Privileged Systemcall]; the full privileged-only enforcement lands
+ * with the syscall gates -- issue #52. This predicate implements the
+ * spec's privilege model, replacing the former per-AS flag.) */
+static bool caller_is_privileged(void) { return as_is_privileged(caller->as); }
 
 /* Privilege class of a thread: threads of privileged address spaces
  * and genuine kernel threads (as == NULL with a low thread number)
@@ -65,7 +64,7 @@ static bool caller_is_privileged(void)
 static bool thread_is_privileged(const struct tcb_t *tcb)
 {
     if (tcb->as != NULL)
-        return tcb->as->privileged;
+        return as_is_privileged(tcb->as);
     return L4_thread_no(tcb->global_id) < L4_USER_THREAD_START;
 }
 
@@ -127,8 +126,8 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
         caller->utcb->error = L4_error_invalid_space;
         return;
     }
-    if (!caller_is_privileged() &&
-        (space_specifier_tcb->as->privileged || thread_is_privileged(dest_tcb)))
+    if (!caller_is_privileged() && (as_is_privileged(space_specifier_tcb->as) ||
+                                    thread_is_privileged(dest_tcb)))
     {
         /* Unprivileged callers may not move threads into or out of
          * privileged address spaces (privilege escalation / DoS on the
@@ -227,7 +226,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         return;
     }
     if (!caller_is_privileged() && space_control_tcb != NULL &&
-        space_control_tcb->as->privileged)
+        as_is_privileged(space_control_tcb->as))
     {
         /* Unprivileged callers may not create threads directly in a
          * privileged address space (privilege escalation). */

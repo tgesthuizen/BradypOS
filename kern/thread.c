@@ -468,7 +468,7 @@ switch_context(struct thread_context_t *current_context)
      * access. */
     const bool next_privileged =
         next->as != NULL
-            ? next->as->privileged
+            ? as_is_privileged(next->as)
             : (L4_thread_no(next->global_id) < L4_USER_THREAD_START ||
                next == get_root_tcb());
     if (mpu_present() && !next_privileged && next->as == NULL)
