@@ -13,16 +13,13 @@
  *      printf it, free it.
  *   4. The standard C FILE API (fopen/fgets) on /etc/version.
  *
- * IMPORTANT -- known kernel conformance gap: phases 3 and 4 need
- * malloc. newlib allocates stdio buffers and FILE structures with
- * malloc, and BradypOS' malloc maps memory from root with a spec-
- * correct grant-item reply (L4 X.2 §5.3) -- which the current kernel's
- * copy_payload (kern/syscall/ipc.c) does not deliver (the grant case is
- * unimplemented; the item is skipped). Phase 1 and 2 are therefore
- * deliberately malloc-free (stdout gets a user-provided static buffer
- * via setvbuf; the file is read with open/read instead of fopen), so
- * they work today; phase 3 fails cleanly at the grant-item delivery.
- * See lib/newlib-bradypos/memory.c and AGENTS.md.
+ * NOTE on memory: malloc works on BradypOS (root's ROOT_ALLOC_MEM
+ * grant-item reply is delivered by the kernel's copy_payload as two MR
+ * words; no MMU, so item-word delivery is the entire implementable
+ * semantics -- see lib/newlib-bradypos/memory.c and AGENTS.md). Phases 1
+ * and 2 nevertheless demonstrate the malloc-free low-level APIs
+ * (setvbuf with a static buffer, open/read instead of fopen); phases 3
+ * and 4 exercise malloc and the stdio FILE API directly.
  */
 
 #include <_newlib_version.h>
@@ -62,8 +59,8 @@ int main(void)
         close(fd);
     }
 
-    /* Phase 3: dynamic memory via mmap + malloc. Expected to reach the
-     * known kernel grant-item gap today (see the header comment). */
+    /* Phase 3: dynamic memory via mmap + malloc (works: grant items are
+     * delivered; see the header comment). */
     printf("hello: requesting memory from root (ROOT_ALLOC_MEM grant)...\n");
     fflush(stdout);
     char *const dynamic = malloc(64);
@@ -80,9 +77,8 @@ int main(void)
     }
 
     /* Phase 4: standard C FILE API. fopen() allocates a FILE structure
-     * (newlib sfmoreglue -> _malloc_r), so this reaches the same kernel
-     * grant-item gap as phase 3 and is not reached while that gap
-     * exists. */
+     * (newlib sfmoreglue -> _malloc_r), which works now that grant items
+     * are delivered (see the header comment). */
     FILE *const version = fopen("/etc/version", "r");
     if (version == NULL)
     {

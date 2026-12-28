@@ -56,7 +56,14 @@ void *root_got;
 
 void create_sys_threads()
 {
-    register unsigned kern_got asm("r9");
+    /* The bootloader passes the kernel GOT base in r9 and _start saves it
+     * at KERN_STACK_REGION_BASE before calling main (the ISR wrappers
+     * restore r9 from the same slot). Read it from there instead of
+     * through a register asm variable: GCC may clobber r9 in this
+     * function's prologue before the register read is scheduled - the same
+     * latent miscompile class that broke the SVC syscall-number read under
+     * -O3+LTO (see DECLARE_ISR_R7_ARG in kern/interrupts.h). */
+    unsigned kern_got = *(volatile unsigned *)KERN_STACK_REGION_BASE;
 
     kern_id = L4_global_id(L4_SYSTEM_THREAD_START, 1);
     kern_tcb = create_thread(kern_id);
