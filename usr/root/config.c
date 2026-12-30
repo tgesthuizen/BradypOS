@@ -9,7 +9,7 @@
 
 void kill_root_thread();
 
-/* ----- privileged program list (/etc/privileged, issue #52) --------------
+/* ----- privileged program list (/etc/privileged) --------------------------
  *
  * Programs listed here are spawned inside root's own address space (L4
  * X.2 p.7 privileged threads) instead of a fresh unprivileged one. The

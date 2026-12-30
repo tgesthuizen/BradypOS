@@ -223,7 +223,7 @@ L4_thread_id handle_ipc_exit_notify(L4_msg_tag_t msg_tag, L4_thread_id from,
     return requester;
 }
 
-/* ----- raw thread lifecycle ops (issue #52 strict-spec migration) -------
+/* ----- raw thread lifecycle ops -----------------------------------------
  *
  * Unprivileged threads may not invoke ThreadControl/SpaceControl
  * themselves (L4 X.2 §2.4/§2.5: both [Privileged Systemcall]), so the

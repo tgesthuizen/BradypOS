@@ -502,7 +502,7 @@ def run_mkdist(args):
                               for e in init_entries)
             with open(os.path.join(rootfs, "etc", "inittab"), "w") as f:
                 f.write(inittab)
-        # /etc/privileged (issue #52): romfs file names of the components
+        # /etc/privileged: romfs file names of the components
         # whose CMake target sets PRIVILEGED_MAIN, spawned by root inside
         # its own address space (L4 X.2 p.7 privileged threads). Only
         # written when non-empty so images without privileged programs

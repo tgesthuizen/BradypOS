@@ -8,7 +8,7 @@
  * Returns the new thread's global ID, or L4_NILTHREAD on failure.
  * `path` is the program's romfs path (used for driver-specific MMIO
  * mappings). When `privileged` is set, the thread is created inside
- * root's own address space (L4 X.2 p.7 privileged thread, issue #52). */
+ * root's own address space (L4 X.2 p.7 privileged thread). */
 L4_thread_id load_executable(unsigned char *elf_base, const char *path,
                              bool privileged);
 

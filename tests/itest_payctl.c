@@ -605,8 +605,8 @@ extern char atom_probe_store_ip[];
 
 static void atom_delete_child(L4_thread_id child)
 {
-    /* Issue #52: unprivileged callers may not invoke ThreadControl
-     * themselves; root deletes threads it created for us. */
+    /* Unprivileged callers may not invoke ThreadControl themselves;
+     * root deletes threads it created for us. */
     itest_root_thread_delete(child);
 }
 
@@ -630,7 +630,7 @@ static L4_msg_tag_t atom_send_items(L4_thread_id child,
 
 /* Create a child thread in a FRESH address space with this suite as
  * pager and scheduler, and map its stack, code and result pages into
- * that AS. Issue #52: the create + AS configuration go through root
+ * that AS. The create + AS configuration goes through root
  * (unprivileged callers may not invoke ThreadControl/SpaceControl
  * themselves); root picks the UTCB area from its own pool -- the child
  * never touches its UTCB (naked stub, no acceptor manipulation), so the

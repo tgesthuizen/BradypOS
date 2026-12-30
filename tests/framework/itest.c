@@ -29,8 +29,8 @@
  * Must match ROOT_EXIT_NOTIFY in usr/root/include/root.h. */
 #define ITEST_ROOT_EXIT_NOTIFY 0x50u
 
-/* Root protocol: raw thread lifecycle ops (issue #52 strict-spec
- * migration). Unprivileged suite mains may not invoke
+/* Root protocol: raw thread lifecycle ops. Unprivileged suite mains
+ * may not invoke
  * ThreadControl/SpaceControl themselves (L4 X.2 §2.4/§2.5), so the
  * framework asks root to perform the narrow create/delete operations.
  * Must match usr/root/include/root.h. */
@@ -373,12 +373,12 @@ static struct itest_slot *find_slot_by_sp(void)
  * uses the UTCB address root passed as the r0 word of the pager start
  * protocol at entry (captured in main_utcb_addr below). For ordinary
  * spawns that is this binary's __utcb symbol; for privileged spawns
- * (issue #52, main runs inside root's own address space) it is root's
+ * (main runs inside root's own address space) it is root's
  * UTCB-area slot, which lies outside this binary's image. */
 static unsigned main_utcb_addr;
 
 /* True when this suite main runs as a privileged thread inside root's
- * own address space (issue #52): root passed a UTCB address that is not
+ * own address space: root passed a UTCB address that is not
  * this binary's __utcb symbol. Detected at runtime so one framework
  * binary serves both spawn modes. */
 static bool running_privileged(void)
@@ -496,7 +496,7 @@ void itest_thread_exit(int code)
     itest_thread_finish(slot, code);
 }
 
-/* ----- root protocol client helpers (issue #52) --------------------------- */
+/* ----- root protocol client helpers -------------------------------------- */
 
 /* Call-style request/reply to root: send + receive in one IPC (like
  * fetch_term_service), so root's zero-timeout reply is delivered while
@@ -550,7 +550,7 @@ static bool root_thread_delete(L4_thread_id dest)
 }
 
 /* Public wrappers for suites that need a child in a FRESH address space
- * (pager-resolve and payload-atomicity cases, issue #52): root creates
+ * (pager-resolve and payload-atomicity cases): root creates
  * the thread, picks the UTCB area from its own pool, sets the caller as
  * pager and scheduler, and configures the AS (pinned KIP + UTCB area).
  * The caller then maps the child's code/stack pages itself through the
@@ -566,7 +566,7 @@ bool itest_root_thread_delete(L4_thread_id dest)
     return root_thread_delete(dest);
 }
 
-/* Create the child thread (issue #52). Unprivileged mains ask root to
+/* Create the child thread. Unprivileged mains ask root to
  * create it in this binary's address space (root performs the
  * privileged ThreadControl; the kernel validates the UTCB location
  * against this AS's UTCB area). Privileged mains create it directly in
@@ -597,7 +597,7 @@ static bool spawn_create(L4_thread_id child_id, struct itest_slot *s)
     return true;
 }
 
-/* Delete a child thread (issue #52): privileged mains delete directly;
+/* Delete a child thread: privileged mains delete directly;
  * unprivileged mains ask root (which only honors threads it created for
  * this requester). */
 static bool spawn_delete(L4_thread_id child_id)
@@ -628,7 +628,7 @@ L4_thread_id itest_thread_spawn(unsigned slot, itest_thread_fn fn, void *arg)
     s->parent_id = my_id;
     /* Child UTCB = our own UTCB + stride * slot. For unprivileged mains
      * our UTCB is this binary's __utcb (slot 0 of its UTCB area); for
-     * privileged mains (issue #52) it is root's UTCB-area slot, and the
+     * privileged mains it is root's UTCB-area slot, and the
      * child slots above ours in root's 1024-byte area (+576/+768) are
      * free -- all 64-byte aligned, hence valid local IDs, and inside
      * the AS's UTCB-area fpage, which the kernel validates. */
@@ -639,7 +639,7 @@ L4_thread_id itest_thread_spawn(unsigned slot, itest_thread_fn fn, void *arg)
     s->tid = child_id;
     s->state = SLOT_STARTING;
 
-    /* Create the child thread (issue #52): privileged mains create it
+    /* Create the child thread: privileged mains create it
      * directly in a fresh self-configured address space; unprivileged
      * mains ask root to create it in this address space with us as
      * scheduler and pager. */
@@ -876,7 +876,7 @@ void itest_run(const char *suite, const struct itest_case *cases,
  * SP pointing at {utcb, got} (see usr/root/exec.c). r1 holds the GOT base,
  * which PIE code keeps in r9; r0 holds the UTCB address root chose for
  * this thread (this binary's __utcb for ordinary spawns, root's UTCB-area
- * slot for privileged spawns, issue #52) -- captured here so L4_my_utcb()
+ * slot for privileged spawns) -- captured here so L4_my_utcb()
  * can return the true UTCB address. */
 static void itest_crt0_start(unsigned utcb_addr) __attribute__((noreturn));
 static void itest_crt0_start(unsigned utcb_addr)

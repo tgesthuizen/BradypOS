@@ -235,7 +235,7 @@ int main()
                                   L4_NILTHREAD, (void *)-1);
                 mem_reclaim_owner(from);
                 /* A privileged main (spawned inside root's own address
-                 * space, issue #52) frees root's UTCB-area slot for the
+                 * space) frees root's UTCB-area slot for the
                  * next privileged spawn. */
                 root_privileged_slot_release(from);
             }

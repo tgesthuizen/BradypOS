@@ -157,7 +157,7 @@ bool itest_thread_delete(unsigned slot);
  * given exit code (instead of returning from its function). */
 __attribute__((noreturn)) void itest_thread_exit(int code);
 
-/* --- root-mediated raw thread ops (issue #52) ---------------------------- */
+/* --- root-mediated raw thread ops ----------------------------------------- */
 
 /* Asks root to create `dest` in a FRESH address space with the caller as
  * pager and scheduler (unprivileged callers may not invoke

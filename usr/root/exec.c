@@ -11,7 +11,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-/* ----- privileged-spawn slot (issue #52) ---------------------------------
+/* ----- privileged-spawn slot ---------------------------------------------
  *
  * A program on root's privileged list (/etc/privileged) is started as a
  * thread inside ROOT's own address space -- per L4 X.2 p.7 its threads
@@ -219,8 +219,8 @@ static int send_map_item(L4_thread_id program_id, struct L4_map_item item)
  * `path` is the program's romfs path, used to select driver-specific
  * MMIO mappings.
  *
- * When `privileged` is set (program on root's /etc/privileged list, issue
- * #52), the thread is created inside ROOT's own address space instead of
+ * When `privileged` is set (program on root's /etc/privileged list), the
+ * thread is created inside ROOT's own address space instead of
  * a fresh one: per L4 X.2 p.7 it is then a privileged thread. No
  * space_control and no map items are needed -- map/grant items to a
  * privileged receiver are spec no-ops and the MPU background region (or

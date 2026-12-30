@@ -96,7 +96,7 @@ foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()
 
-# Issue #52 strict-spec migration: these two suites exercise
+# Strict-spec migration: these two suites exercise
 # ThreadControl/SpaceControl semantics directly, which L4 X.2 reserves
 # for privileged threads (§2.4/§2.5). They therefore run as privileged
 # mains inside root's own address space (spec p.7: threads of the

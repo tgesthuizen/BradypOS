@@ -208,14 +208,14 @@ a global scan (issue #60).
   L4 X.2 p.7 definition — threads belonging to the initial boot-time
   address space are privileged; BradypOS records the root task's AS as
   that initial AS (`as_is_privileged()` in kern/memory.c, replacing
-  the former per-AS `privileged` flag; issue #52).
+  the former per-AS `privileged` flag).
 - All other address spaces run **unprivileged** (nPRIV=1).
 - The root task is the trusted init (sigma0 role): it must write freshly
   allocated heap pages before mapping them into children, which cannot
   be expressed with a static region set — hence privileged root.
   Documented trust decision.
-- **Authorization (partially implemented; strict-spec enforcement
-  planned under issue #52)**: L4 X.2 marks ThreadControl, SpaceControl,
+- **Authorization (partially implemented; full strict-spec enforcement
+  is planned)**: L4 X.2 marks ThreadControl, SpaceControl,
   ProcessorControl and MemoryControl **[Privileged Systemcall]**
   (§2.4 p.23, §2.5, §6.3, §6.4) and defines privileged threads as
   those belonging to the initial boot-time address space (p.7).

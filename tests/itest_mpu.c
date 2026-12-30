@@ -325,8 +325,8 @@ static volatile unsigned resolve_target_page[128] __attribute__((aligned(512)));
  *   [SP+0]  value to store       -> r0
  *   [SP+4]  target address        -> r1
  *   [SP+8]  result page address   -> r2
- *   [SP+12] own UTCB address      -> r3 (issue #52: root's pool page;
- *                                   the child nils its own acceptor)
+ *   [SP+12] own UTCB address      -> r3 (root's pool page; the child
+ *                                   nils its own acceptor)
  *
  * The store at mpu_resolve_store_ip is the faulting instruction: the
  * target page is unmapped in the child's AS until the pager's map-item
@@ -399,8 +399,8 @@ struct resolve_child_params
 };
 
 /* Delete a resolve child, freeing its TCB slot and its address space
- * (the AS refcount drops to zero when its last thread dies). Issue #52:
- * unprivileged callers may not invoke ThreadControl themselves; root
+ * (the AS refcount drops to zero when its last thread dies).
+ * Unprivileged callers may not invoke ThreadControl themselves; root
  * deletes threads it created for us. */
 static void delete_resolve_child(L4_thread_id child)
 {
@@ -409,8 +409,8 @@ static void delete_resolve_child(L4_thread_id child)
 
 /* Create a child in a FRESH address space with this suite as pager and
  * scheduler, map its stack, code and result pages into that AS, and
- * start it at `entry` via the pager start protocol. Issue #52: the
- * create + AS configuration go through root (unprivileged callers may
+ * start it at `entry` via the pager start protocol. The create + AS
+ * configuration goes through root (unprivileged callers may
  * not invoke ThreadControl/SpaceControl themselves, L4 X.2 §2.4/§2.5);
  * root picks the UTCB area from its own pool, so the child nils its own
  * acceptor as its first action (the parent can no longer write the
@@ -478,7 +478,7 @@ static L4_thread_id spawn_resolve_child(unsigned entry,
      * mappings above were sent while the kernel-initialized acceptor
      * was still in place.) The parent cannot nil it directly anymore:
      * the UTCB now lies in root's pool page, which this AS does not
-     * map (issue #52). */
+     * map. */
 
     /* Pager start protocol: u=2, label=0, mr[1] = entry, mr[2] = SP.
      * The kernel places the exception frame below mr[2]; after the
@@ -550,7 +550,7 @@ static void case_no_as_escalation(void)
  * with L4_error_no_privilege -- on ourselves, on a thread with a
  * different pager, and with a UTCB area outside the caller's own R|W
  * memory (the privilege gate fires before any area validation; the
- * former self-service exception, issue #61, is removed -- unprivileged
+ * former self-service exception is removed -- unprivileged
  * pagers get fresh address spaces configured by root via
  * ROOT_THREAD_CREATE instead). The positive path is exercised by the
  * pager_resolve_* cases, where root configures the child's AS. */
@@ -594,7 +594,7 @@ static void case_space_control_denied(void)
     /* Boundary 2: a UTCB area over a range the caller has no rights on
      * must not be mappable either -- the privilege gate rejects the
      * call before any area validation (the former self-service
-     * rights-bound check, issue #61, is gone). */
+     * rights-bound check is gone). */
     const L4_thread_id own = L4_global_id(
         L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
     if (L4_thread_control(own, own, my_id, my_id, (void *)resolve_utcb_page) ==

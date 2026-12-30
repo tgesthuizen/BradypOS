@@ -13,7 +13,7 @@ enum root_thread_ops
  * requested the spawn via ROOT_SPAWN. */
 #define ROOT_EXIT_NOTIFY 0x50
 
-/* Raw thread lifecycle ops (issue #52 strict-spec migration): unprivileged
+/* Raw thread lifecycle ops: unprivileged
  * threads may not invoke ThreadControl/SpaceControl themselves (L4 X.2
  * §2.4/§2.5 mark both [Privileged Systemcall]), so the test framework and
  * the suites that need raw children ask root -- which is privileged -- to

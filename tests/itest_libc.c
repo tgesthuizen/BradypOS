@@ -594,8 +594,8 @@ static int name_in(char names[][MAXNAMLEN + 1], unsigned n, const char *name)
 }
 
 /* /etc always holds version, inittab and motd.txt plus the genromfs "."
- * and ".." entries; images that contain privileged-main suites (issue
- * #52) additionally hold "privileged" (mkdist generates it from the
+ * and ".." entries; images that contain privileged-main suites
+ * additionally hold "privileged" (mkdist generates it from the
  * CMake PRIVILEGED_MAIN properties of the components in the image).
  * Returns 1 when the listing is exactly the expected set plus any
  * number of "privileged" entries (a directory cannot list the same name
