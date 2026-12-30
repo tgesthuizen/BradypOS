@@ -124,7 +124,27 @@ static unsigned thread_list_find(L4_thread_id global_id)
     return low;
 }
 
+/* Find a thread by full global ID, including version bits.
+ * L4 X.2 p.14: "The microkernel checks version fields whenever a
+ * thread is accessed through its global thread ID." A stale ID with
+ * the right thread number but wrong version bits must not match. */
 static unsigned thread_map_find(L4_thread_id global_id)
+{
+    unsigned idx = thread_list_find(global_id);
+    if (idx >= thread_count ||
+        tcb_store[thread_list[idx]].global_id != global_id)
+        return THREAD_IDX_INVALID;
+    return thread_list[idx];
+}
+
+/* Find a thread by thread number only, ignoring version bits.
+ * L4 X.2 p.23 (ThreadControl): "Only the thread number is effectively
+ * used to address the thread. If a thread with the specified thread
+ * number exists, its version bits are overwritten by the version bits
+ * of dest id." ThreadControl is the one operation that deliberately
+ * ignores version bits when addressing; every other access path uses
+ * find_thread_by_global_id() which checks them. */
+static unsigned thread_map_find_by_no(L4_thread_id global_id)
 {
     unsigned idx = thread_list_find(global_id);
     if (idx >= thread_count ||
@@ -136,6 +156,14 @@ static unsigned thread_map_find(L4_thread_id global_id)
 struct tcb_t *find_thread_by_global_id(L4_thread_id global_id)
 {
     const unsigned idx = thread_map_find(global_id);
+    if (idx == THREAD_IDX_INVALID)
+        return NULL;
+    return &tcb_store[idx];
+}
+
+struct tcb_t *find_thread_by_thread_no(L4_thread_id global_id)
+{
+    const unsigned idx = thread_map_find_by_no(global_id);
     if (idx == THREAD_IDX_INVALID)
         return NULL;
     return &tcb_store[idx];

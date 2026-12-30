@@ -25,11 +25,13 @@
  * issue #60: a broad fpage no single mapping covers cannot revoke
  * anything anywhere.
  *
+ * The kernel-interface page can not be unmapped (L4 X.2 §2 p.4):
+ * fpages overlapping the KIP are skipped.
+ *
  * Deviations (documented in docs/mpu-design.md): the R/W/X status bits
- * are always reported as 0 (ARMv6-M has no accessed/dirty bits), and
- * partially overlapping mappings have the revoked bits cleared on the
- * whole entry. Invalid fpages (nilpage excepted, which is a no-op per
- * spec) are skipped. */
+ * are always reported as 0 (ARMv6-M has no accessed/dirty bits).
+ * Invalid fpages (nilpage excepted, which is a no-op per spec) are
+ * skipped. */
 void syscall_unmap()
 {
     unsigned *const sp = (unsigned *)caller->ctx.sp;
@@ -63,6 +65,10 @@ void syscall_unmap()
         const unsigned base = L4_address(fpage);
         if (base + (1u << size_log2) < base)
             continue; /* wraps the address space */
+
+        /* L4 X.2 §2 (p.4): the KIP "can not be unmapped". */
+        if (memory_range_overlaps_kip(base, size_log2))
+            continue;
 
         /* Possession gate (see header comment). */
         if ((as_rights_on(caller->as, base, size_log2) & revoke) == 0)
