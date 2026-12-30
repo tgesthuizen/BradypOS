@@ -932,11 +932,12 @@ static void case_hardfault_kill(void)
  * L4_USER_THREAD_START, as == NULL) have no address space, so naming one
  * as the space specifier is undefined state. The fixed kernel rejects
  * such targets with L4_error_invalid_space for EVERY caller class; this
- * suite's main thread is unprivileged (root assigned it its own AS at
- * spawn), so the case exercises the unprivileged path directly, where
- * the unfixed kernel mis-reported the attempt as L4_error_no_privilege.
- * The KIP area must be the kernel's own KIP fpage, otherwise the call
- * fails with L4_error_kip_area before reaching the target checks. */
+ * suite's main thread is privileged (it runs inside
+ * root's initial AS), so the case exercises the privileged path, where
+ * the kernel-thread guard must still fire before any privilege
+ * consideration. The KIP area must be the kernel's own KIP fpage,
+ * otherwise the call fails with L4_error_kip_area before reaching the
+ * target checks. */
 static void case_space_control_kthread(void)
 {
     const unsigned kip_addr = (unsigned)L4_kernel_interface(NULL, NULL, NULL);
@@ -1017,8 +1018,12 @@ static void case_stack_canary(void)
     /* Layout sanity: utcb_info sits immediately after the reserved area
      * that holds the two high-water words; if the KIP offsets ever
      * drifted between kern/kip.s and include/l4/kip.h, this catches it
-     * before the high-water reads below are trusted. */
-    ITEST_CHECK_MSG(kip->utcb_info == ((9u << 16) | (3u << 10) | (140 / 4)),
+     * before the high-water reads below are trusted. The alignment
+     * field must match L4_UTCB_ALIGN_LOG2 (include/l4/thread.h): a
+     * thread's local ID is its UTCB address and spec p.14 encodes local
+     * IDs with the 6 lowermost bits 0. */
+    ITEST_CHECK_MSG(kip->utcb_info ==
+                        ((9u << 16) | (L4_UTCB_ALIGN_LOG2 << 10) | (140 / 4)),
                     "stack_canary: KIP layout mismatch");
 
     const unsigned exc_before = kip->kern_stack_high_water;
@@ -1089,14 +1094,19 @@ static void case_stack_canary(void)
 #define PROBE_STACK_SIZE 1024
 static unsigned char probe_stack[PROBE_STACK_SIZE] __attribute__((aligned(16)));
 
-/* UTCBs for the probe threads, carved out of this binary's 512-byte
- * __utcb page at the same 160-byte-stride offsets the framework uses for
- * its child slots (sizeof(L4_utcb_t) = 140 <= 160). This case uses no
- * framework children, so both slot areas are free; cases run
- * sequentially and every other case deletes its children. */
-extern L4_utcb_t __utcb;
-#define PROBE_UTCB_1 ((L4_utcb_t *)((unsigned char *)&__utcb + 160))
-#define PROBE_UTCB_2 ((L4_utcb_t *)((unsigned char *)&__utcb + 320))
+/* UTCBs for the probe threads: the free slots above our own in our
+ * address space's UTCB area, at the framework's slot stride
+ * (ITEST_UTCB_STRIDE; sizeof(L4_utcb_t) = 140 <= 192). This suite runs
+ * privileged inside root's initial AS, so our UTCB is a slot
+ * in root's 1024-byte UTCB area and the slots above ours are free and
+ * inside the AS's UTCB-area fpage, which the kernel validates on
+ * create. This case uses no framework children, so both slot areas are
+ * free; cases run sequentially and every other case deletes its
+ * children. */
+#define PROBE_UTCB_1                                                           \
+    ((L4_utcb_t *)((unsigned char *)L4_my_utcb() + ITEST_UTCB_STRIDE))
+#define PROBE_UTCB_2                                                           \
+    ((L4_utcb_t *)((unsigned char *)L4_my_utcb() + 2 * ITEST_UTCB_STRIDE))
 
 /* Probe thread numbers, far above any framework child number
  * (main_no + 0x40 * slot with slot <= 2) so they cannot collide with a
@@ -1340,8 +1350,10 @@ static void case_spawn_frame_write(void)
  * mapped code is a single page, so their entry and body share the
  * dedicated .text.aslist_peer subsection, which the linker keeps
  * consecutive and 1024-byte aligned. sizeof(L4_utcb_t) == 140, so one
- * 512-byte page holds three UTCBs at offsets 0/160/320 (the framework
- * uses the same 160-byte stride inside the binary's __utcb page).
+ * 1024-byte page holds three UTCBs at offsets 0/192/384 (the framework
+ * uses the same ITEST_UTCB_STRIDE inside its UTCB area; 192 = 3*64
+ * keeps every slot 64-byte aligned, hence a valid local ID per
+ * L4 X.2 p.14 and acceptable to the kernel's L4_UTCB_ALIGN check).
  *
  * Fail-before modes on the unfixed kernel (verified separately):
  * as_move_relink and sibling_head_delete fail with clean IPC timeouts;
@@ -1357,18 +1369,13 @@ static void case_spawn_frame_write(void)
 #define LABEL_ASLIST_PEER 0xE5u
 #define LABEL_ASLIST_PEER_MAGIC 0x42u
 
-/* UTCB stride inside a 512-byte UTCB page (matches ITEST_UTCB_STRIDE in
- * tests/framework/itest.c). */
-#define ASLIST_UTCB_STRIDE 160u
-
-extern L4_utcb_t __utcb;
-
-/* UTCB pages for the foreign address spaces: 512-byte aligned static
+/* UTCB pages for the foreign address spaces: 1024-byte aligned static
  * buffers inside this binary's rw segment, so the suite main holds R|W
- * on them (required by the self-service space_control rights bound and
- * by the map items below). */
-static unsigned char aslist_utcb_b[512] __attribute__((aligned(512)));
-static unsigned char aslist_utcb_c[512] __attribute__((aligned(512)));
+ * on them (required by the map items below; the main is privileged,
+ * so no self-service rights bound applies). Three
+ * UTCB slots at ITEST_UTCB_STRIDE fit (384 + 140 <= 1024). */
+static unsigned char aslist_utcb_b[1024] __attribute__((aligned(1024)));
+static unsigned char aslist_utcb_c[1024] __attribute__((aligned(1024)));
 
 /* Stack for the as_move_relink thread (it runs in OUR address space
  * after the move, so no map items are needed for it). */
@@ -1544,17 +1551,17 @@ static L4_thread_id aslist_create_unassigned(unsigned thread_no, void *utcb)
 }
 
 /* Assign a first address space to the unassigned thread `owner` (which
- * must have us as pager) through the unprivileged self-service
- * space_control path (kern/syscall/space_control.c). `utcb_page` must
- * be a 512-byte aligned buffer inside our rw segment. Returns true on
- * success. */
+ * must have us as pager) through SpaceControl (privileged syscall,
+ * L4 X.2 p.47 -- this suite main is privileged, running
+ * inside root's initial AS). `utcb_page` must be a 1024-byte aligned
+ * buffer inside our rw segment. Returns true on success. */
 static bool aslist_make_as(L4_thread_id owner, unsigned char *utcb_page)
 {
     const unsigned kip = (unsigned)L4_kernel_interface(NULL, NULL, NULL);
     const L4_fpage_t kip_area =
         L4_fpage_add_rights(L4_fpage_log2(kip, 10), L4_readable);
     const L4_fpage_t utcb_area = L4_fpage_add_rights(
-        L4_fpage_log2((unsigned)utcb_page, 9), L4_readable | L4_writable);
+        L4_fpage_log2((unsigned)utcb_page, 10), L4_readable | L4_writable);
     unsigned old_ctrl = 0;
     return L4_space_control(owner, 0, kip_area, utcb_area, L4_NILTHREAD,
                             &old_ctrl) == 1;
@@ -1584,8 +1591,8 @@ static void case_as_move_relink(void)
     const L4_thread_id me = L4_my_global_id();
     const unsigned my_no = L4_thread_no(me);
 
-    /* B owns a fresh address space (AS2), created through the
-     * self-service space_control. B never runs. */
+    /* B owns a fresh address space (AS2), created through SpaceControl
+     * (we are privileged). B never runs. */
     const L4_thread_id b_id =
         aslist_create_unassigned(my_no + 0x140, aslist_utcb_b);
     ITEST_CHECK_MSG(b_id != L4_NILTHREAD, "as_move_relink: create B failed");
@@ -1601,7 +1608,8 @@ static void case_as_move_relink(void)
     /* X is created IN AS2 (space specifier B, UTCB inside AS2's UTCB
      * page) ... */
     const L4_thread_id x_id = L4_global_id(my_no + 0x180, 1);
-    if (L4_thread_control(x_id, b_id, me, me, aslist_utcb_b + 160) != 1)
+    if (L4_thread_control(x_id, b_id, me, me,
+                          aslist_utcb_b + ITEST_UTCB_STRIDE) != 1)
     {
         ITEST_CHECK_MSG(false, "as_move_relink: create X in AS2 failed");
         raw_delete(b_id);
@@ -1610,11 +1618,12 @@ static void case_as_move_relink(void)
     /* ... then moved into OUR address space (space specifier us). The
      * modify path must unlink X from AS2's sibling list and link it
      * into ours; the old code moved only the AS reference. The UTCB
-     * moves to the framework slot-1 UTCB address inside our AS's UTCB
-     * fpage (no framework child is alive in this case, so the address
-     * is free). */
+     * moves to the free slot above ours in our AS's UTCB area (root's
+     * own area; no framework child is alive in this case,
+     * so the address is free). */
     if (L4_thread_control(x_id, me, me, me,
-                          (unsigned char *)&__utcb + ASLIST_UTCB_STRIDE) != 1)
+                          (unsigned char *)L4_my_utcb() + ITEST_UTCB_STRIDE) !=
+        1)
     {
         ITEST_CHECK_MSG(false, "as_move_relink: move X into our AS failed");
         raw_delete(x_id);
@@ -1627,7 +1636,7 @@ static void case_as_move_relink(void)
      * UTCB address, target global id, GOT base. */
     unsigned *const x_sp =
         (unsigned *)(aslist_x_stack + sizeof aslist_x_stack) - 8;
-    x_sp[0] = (unsigned)((unsigned char *)&__utcb + ASLIST_UTCB_STRIDE);
+    x_sp[0] = (unsigned)((unsigned char *)L4_my_utcb() + ITEST_UTCB_STRIDE);
     x_sp[1] = (unsigned)me;
     x_sp[2] = probe_get_got();
     ITEST_CHECK_MSG(aslist_start_thread(x_id, &aslist_announce_entry, x_sp),
@@ -1657,7 +1666,8 @@ static void case_as_move_relink(void)
         /* Same-AS senders are reported by their local id, which the
          * kernel sets to the create-time UTCB address (the modify path
          * moves tcb->utcb but not tcb->local_id). */
-        ITEST_CHECK_MSG(from == (L4_thread_id)(aslist_utcb_b + 160),
+        ITEST_CHECK_MSG(from ==
+                            (L4_thread_id)(aslist_utcb_b + ITEST_UTCB_STRIDE),
                         "as_move_relink: probe from wrong sender");
     }
 
@@ -1788,8 +1798,8 @@ static void case_sibling_head_delete(void)
     static L4_thread_id fillers[24];
     unsigned n_fillers = 0;
 
-    /* C owns a fresh address space (AS3) via the self-service
-     * space_control. C never runs. */
+    /* C owns a fresh address space (AS3) via SpaceControl (we are
+     * privileged). C never runs. */
     c_id = aslist_create_unassigned(my_no + 0x200, aslist_utcb_c);
     ITEST_CHECK_MSG(c_id != L4_NILTHREAD,
                     "sibling_head_delete: create C failed");
@@ -1806,8 +1816,10 @@ static void case_sibling_head_delete(void)
      * after the space specifier C). */
     r1_id = L4_global_id(my_no + 0x240, 1);
     r2_id = L4_global_id(my_no + 0x280, 1);
-    if (L4_thread_control(r1_id, c_id, me, me, aslist_utcb_c + 160) != 1 ||
-        L4_thread_control(r2_id, c_id, me, me, aslist_utcb_c + 320) != 1)
+    if (L4_thread_control(r1_id, c_id, me, me,
+                          aslist_utcb_c + ITEST_UTCB_STRIDE) != 1 ||
+        L4_thread_control(r2_id, c_id, me, me,
+                          aslist_utcb_c + 2 * ITEST_UTCB_STRIDE) != 1)
     {
         ITEST_CHECK_MSG(false, "sibling_head_delete: create runners failed");
         goto out;
@@ -1817,8 +1829,10 @@ static void case_sibling_head_delete(void)
      * -- the modify path calls write_utcb, which also installs the
      * kernel's complete-address-space acceptor that the map items
      * below need. */
-    if (L4_thread_control(r1_id, c_id, me, me, aslist_utcb_c + 160) != 1 ||
-        L4_thread_control(r2_id, c_id, me, me, aslist_utcb_c + 320) != 1)
+    if (L4_thread_control(r1_id, c_id, me, me,
+                          aslist_utcb_c + ITEST_UTCB_STRIDE) != 1 ||
+        L4_thread_control(r2_id, c_id, me, me,
+                          aslist_utcb_c + 2 * ITEST_UTCB_STRIDE) != 1)
     {
         ITEST_CHECK_MSG(false, "sibling_head_delete: init runner UTCBs failed");
         goto out;
@@ -1895,8 +1909,8 @@ static void case_sibling_head_delete(void)
      * is properly linked into our AS, so AS3 is unaffected. */
     d_id = L4_global_id(my_no + 0x2C0, 1);
     if (L4_thread_control(d_id, me, me, me,
-                          (unsigned char *)&__utcb + 2 * ASLIST_UTCB_STRIDE) !=
-        1)
+                          (unsigned char *)L4_my_utcb() +
+                              2 * ITEST_UTCB_STRIDE) != 1)
         ITEST_CHECK_MSG(false, "sibling_head_delete: create D failed");
 
     for (unsigned i = 0; i < n_fillers; ++i)
@@ -1910,8 +1924,8 @@ static void case_sibling_head_delete(void)
     aslist_result[1] = 0;
     unsigned *const sp2 =
         (unsigned *)(aslist_stack2 + sizeof aslist_stack2) - 8;
-    sp2[0] = (unsigned)(aslist_utcb_c + 320); /* R2's UTCB */
-    sp2[1] = 2;                               /* role: receiver */
+    sp2[0] = (unsigned)(aslist_utcb_c + 2 * ITEST_UTCB_STRIDE); /* R2's UTCB */
+    sp2[1] = 2; /* role: receiver */
     sp2[2] = (unsigned)aslist_result;
     sp2[3] = probe_get_got(); /* GOT base (r9) */
     ITEST_CHECK_MSG(aslist_start_thread(r2_id, &aslist_peer_entry, sp2),
@@ -1921,8 +1935,8 @@ static void case_sibling_head_delete(void)
 
     unsigned *const sp1 =
         (unsigned *)(aslist_stack1 + sizeof aslist_stack1) - 8;
-    sp1[0] = (unsigned)(aslist_utcb_c + 160); /* R1's UTCB */
-    sp1[1] = 1;                               /* role: sender */
+    sp1[0] = (unsigned)(aslist_utcb_c + ITEST_UTCB_STRIDE); /* R1's UTCB */
+    sp1[1] = 1;                                             /* role: sender */
     sp1[2] = (unsigned)aslist_result;
     sp1[3] = probe_get_got(); /* GOT base (r9) */
     ITEST_CHECK_MSG(aslist_start_thread(r1_id, &aslist_peer_entry, sp1),

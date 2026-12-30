@@ -96,6 +96,20 @@ foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()
 
+# Strict-spec migration: these two suites exercise
+# ThreadControl/SpaceControl semantics directly, which L4 X.2 reserves
+# for privileged threads (§2.4/§2.5). They therefore run as privileged
+# mains inside root's own address space (spec p.7: threads of the
+# initial boot-time AS are privileged); mkdist gives their inittab
+# entries the `privload` action, and the sequential driver requests
+# them via ROOT_PRIVLOAD (root honors that only from privload-started
+# requesters). All other suites keep unprivileged mains (itest_mpu
+# tests its own AS's enforcement, itest_payctl/itest_pgrant need an
+# unprivileged sender for rights-intersection and grant-revocation
+# semantics).
+set_target_properties(itest_kthread itest_thread
+  PROPERTIES PRIVILEGED_MAIN TRUE)
+
 # libc-integration suite: a STANDARD C program built through
 # bradypos_add_standard_program() (like usr/hello), NOT through
 # add_itest_binary -- the native itest framework links the l4/libstring
@@ -169,6 +183,11 @@ set_target_properties(
   OUTPUT_NAME itest_driver
   LINK_DEPENDS "${BRADYPOS_USER_LINKER_SCRIPT};${BRADYPOS_USER_VERSION_SCRIPT}"
   INIT_TASK spawn
+  # The driver runs privileged (privload inittab action) so it may
+  # delegate privileged spawns to the suites that need them (see
+  # PRIVILEGED_MAIN below): root honors ROOT_PRIVLOAD requests only from
+  # requesters it started via a privload itself.
+  PRIVILEGED_MAIN TRUE
 )
 bradypos_register_dist_component(itest_driver bin)
 

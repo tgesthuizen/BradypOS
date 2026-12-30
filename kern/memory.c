@@ -21,6 +21,19 @@ enum
 static struct as_t as_pool[MAX_ADDRESS_SPACES];
 static unsigned as_allocated;
 
+/* The initial boot-time address space (the root task's AS), recorded
+ * by as_set_initial() when space_control creates it. See the
+ * as_is_privileged() declaration in kern/include/kern/memory.h for the
+ * L4 X.2 p.7 citation. */
+static struct as_t *initial_as;
+
+void as_set_initial(struct as_t *as) { initial_as = as; }
+
+bool as_is_privileged(const struct as_t *as)
+{
+    return as == NULL || as == initial_as;
+}
+
 void init_memory()
 {
     kip_fpage =
@@ -53,14 +66,14 @@ static unsigned alloc_as()
  * and the back-links consistent. A thread with tcb->as == NULL is in
  * no list and must carry NULL sibling pointers.
  *
- * The list order is observable: the IPC partner walks take the FIRST
- * viable match, and find_ipc_partner_local matches local ids coarsely
- * (L4_same_threads compares thread numbers, i.e. id >> 14, so UTCB
- * addresses within one 16 KiB block collide). Insertion therefore
+ * The list order is observable: the any/anylocal IPC partner walks take
+ * the FIRST viable match. (find_ipc_partner_local formerly matched local
+ * ids coarsely via L4_same_threads -- thread number, id >> 14, so UTCB
+ * addresses within one 16 KiB block collided; it now matches the UTCB
+ * address exactly, see kern/syscall/ipc.c.) Insertion therefore still
  * preserves the relative order of the threads already in the list:
  * as_add_thread appends at the tail, and the thread_control create
- * path keeps its historical insert-after-the-space-specifier position.
- * (Fixing the coarse local-id match itself is out of scope here.) */
+ * path keeps its historical insert-after-the-space-specifier position. */
 
 void as_add_thread(struct as_t *as, struct tcb_t *tcb)
 {
@@ -108,7 +121,6 @@ struct as_t *create_as(struct tcb_t *owner)
     result->first_thread = owner;
     result->utcb_page = L4_nilpage;
     result->ref_count = 1;
-    result->privileged = false;
     result->mapping_count = 0;
     /* The owner heads the new AS's sibling list; it must not carry
      * stale links from a previous life in another list. */
@@ -146,6 +158,14 @@ void free_as(struct as_t *as)
     as->mapping_count = 0;
     as->first_thread = NULL;
     as->utcb_page = L4_nilpage;
+    /* The initial-AS record must not dangle into a reusable pool slot:
+     * unlike the former per-AS flag (which lived inside the struct and
+     * was reset on reuse), initial_as is a separate pointer. If the
+     * root task's AS is ever freed, clear the record so a reallocated
+     * slot is not mistaken for the privileged AS; a recreated root AS
+     * re-records itself via as_set_initial() in space_control. */
+    if (initial_as == as)
+        initial_as = NULL;
 }
 
 /* --- mapping list operations ------------------------------------------- */
@@ -168,7 +188,7 @@ static bool range_contains(unsigned outer_base, unsigned outer_size_log2,
 int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights,
            struct as_t *mapper_as, unsigned snd_base)
 {
-    if (as == NULL || as->privileged)
+    if (as_is_privileged(as))
         return 0; /* privileged address spaces are not tracked */
     rights &= L4_readable | L4_writable | L4_executable;
     if (rights == 0)
@@ -242,7 +262,7 @@ int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights,
 void as_revoke(struct as_t *as, unsigned base, unsigned size_log2,
                unsigned revoke)
 {
-    if (as == NULL || as->privileged)
+    if (as_is_privileged(as))
         return;
     revoke &= L4_readable | L4_writable | L4_executable;
     for (unsigned i = 0; i < as->mapping_count;)
@@ -283,7 +303,7 @@ const struct as_mapping *as_find_mapping(const struct as_t *as, unsigned addr)
 
 unsigned as_rights_on(const struct as_t *as, unsigned base, unsigned size_log2)
 {
-    if (as == NULL || as->privileged)
+    if (as_is_privileged(as))
         return L4_fully_accessible;
     for (unsigned i = 0; i < as->mapping_count; ++i)
     {
@@ -353,7 +373,7 @@ void as_unmap_recursive(struct as_t *source, unsigned base, unsigned size_log2,
             if (!(as_allocated & (1u << i)))
                 continue;
             struct as_t *const as = &as_pool[i];
-            if (as->privileged)
+            if (as_is_privileged(as))
                 continue; /* untracked */
             if (!include_self && as == source)
                 continue; /* f=0: the current AS remains unchanged */

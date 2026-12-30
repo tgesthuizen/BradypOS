@@ -3,9 +3,11 @@
  *
  * Instead of spawning all test suites at boot (which requires the sum of
  * all suites' threads to fit in THREAD_MAX_COUNT), this driver is the only
- * init entry. It auto-discovers test binaries by listing the libexec/tests
- * directory via the VFS (romfs) service, then spawns each one via the
- * ROOT_SPAWN protocol (usr/root/spawn.c), waits for the suite to finish
+ * init entry (via the inittab's `privload` action, so it may delegate
+ * privileged spawns to the suites that need them). It auto-discovers
+ * test binaries by listing the libexec/tests directory via the VFS
+ * (romfs) service, then spawns each one via the ROOT_SPAWN/ROOT_PRIVLOAD
+ * protocol (usr/root/spawn.c), waits for the suite to finish
  * (ROOT_EXIT_NOTIFY forwarded by root), then spawns the next suite.
  *
  * Thread budget becomes: system threads + driver (1) + max suite threads,
@@ -36,6 +38,7 @@
 #include <l4/utcb.h>
 #include <root.h>
 #include <service.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #include <term.h>
@@ -48,12 +51,26 @@
 
 extern L4_utcb_t __utcb;
 
+/* The UTCB address root chose for this thread, captured from the r0
+ * word of the pager start protocol at entry (crt0 below). Ordinary
+ * spawns pass this binary's own __utcb; privileged spawns (the driver
+ * runs via the inittab's `privload` action so it may delegate
+ * privileged suite spawns) relocate the UTCB into root's UTCB area --
+ * every UTCB access must then go through L4_my_utcb(), never through
+ * the linked __utcb symbol. */
+static unsigned driver_utcb_addr;
+
+L4_utcb_t *L4_my_utcb(void)
+{
+    return driver_utcb_addr != 0 ? (L4_utcb_t *)driver_utcb_addr : &__utcb;
+}
+
 static L4_thread_id term_service;
 static L4_thread_id romfs_service;
 
 static L4_thread_id fetch_service(const char *svc)
 {
-    const L4_thread_id root_thread = __utcb.t_pager;
+    const L4_thread_id root_thread = L4_my_utcb()->t_pager;
     union
     {
         char c[4];
@@ -174,20 +191,43 @@ static void term_put_uint(unsigned v)
 /* Driver logic                                                         */
 /* ------------------------------------------------------------------ */
 
-/* Spawn a suite by path via ROOT_SPAWN and wait for it to exit.
- * Returns the suite's exit code, or -1 on spawn failure. */
-static int run_suite(const char *path, size_t path_len)
-{
-    const L4_thread_id root = __utcb.t_pager;
+/* Suites whose main must run privileged (inside root's own address
+ * space): they exercise ThreadControl/SpaceControl semantics directly,
+ * which L4 X.2 reserves for privileged threads (§2.4/§2.5). Keep this
+ * list in sync with the PRIVILEGED_MAIN target properties in
+ * tests/CMakeLists.txt -- mkdist derives the inittab `privload`
+ * actions from the same properties. The driver itself runs privileged
+ * (privload inittab entry), which is what entitles it to request
+ * privileged spawns: root honors ROOT_PRIVLOAD only from requesters it
+ * started via a privload itself. */
+static const char *const privileged_suites[] = {"itest_kthread",
+                                                "itest_thread"};
 
-    /* Send ROOT_SPAWN with path as untyped words.  The word count must
-     * include the NUL terminator: when path_len is a multiple of 4 the
-     * terminator would otherwise fall outside the last word and root
-     * would read a truncated, non-terminated path. */
+static bool suite_needs_privileged(const char *name)
+{
+    for (unsigned i = 0;
+         i < sizeof(privileged_suites) / sizeof(privileged_suites[0]); ++i)
+        if (strcmp(name, privileged_suites[i]) == 0)
+            return true;
+    return false;
+}
+
+/* Spawn a suite by path via ROOT_SPAWN/ROOT_PRIVLOAD and wait for it to
+ * exit.  Returns the suite's exit code, or -1 on spawn failure. */
+static int run_suite(const char *path, size_t path_len, bool privileged)
+{
+    const L4_thread_id root = L4_my_utcb()->t_pager;
+
+    /* Send the spawn request with the path as untyped words.  The word
+     * count must include the NUL terminator: when path_len is a
+     * multiple of 4 the terminator would otherwise fall outside the
+     * last word and root would read a truncated, non-terminated path. */
     const unsigned num_words =
         (path_len + 1 + sizeof(unsigned) - 1) / sizeof(unsigned);
-    L4_msg_tag_t tag = {
-        .u = num_words, .t = 0, .flags = 0, .label = ROOT_SPAWN};
+    L4_msg_tag_t tag = {.u = num_words,
+                        .t = 0,
+                        .flags = 0,
+                        .label = privileged ? ROOT_PRIVLOAD : ROOT_SPAWN};
     L4_load_mr(0, tag.raw);
 
     char path_buf[VFS_PATH_MAX];
@@ -389,7 +429,8 @@ static void driver_main(void)
         memcpy(path + prefix_len, suite_names[i], name_len + 1);
         const size_t path_len = prefix_len + name_len;
 
-        const int code = run_suite(path, path_len);
+        const int code =
+            run_suite(path, path_len, suite_needs_privileged(suite_names[i]));
         ++total_run;
 
         /* Emit the complete TEST line atomically. Leading \n ensures
@@ -433,7 +474,7 @@ done:
      * (usr/root/root.c handles ROOT_EXIT_NOTIFY).  Blocking send: the
      * exit code must not be silently dropped.  We must not delete
      * ourselves -- root frees our stack pages as part of the reclaim. */
-    const L4_thread_id pager = __utcb.t_pager;
+    const L4_thread_id pager = L4_my_utcb()->t_pager;
     if (pager != L4_NILTHREAD)
     {
         L4_set_msg_tag((L4_msg_tag_t){
@@ -452,14 +493,27 @@ done:
     }
 }
 
-/* Program entry point, same ABI as bsh: SP points at {utcb, got}. */
+/* Program entry point, same ABI as bsh and the itest framework: SP
+ * points at {utcb, got}. r1 holds the GOT base (kept in r9 by PIE
+ * code); r0 holds the UTCB address root chose for this thread -- this
+ * binary's __utcb for ordinary spawns, root's UTCB-area block slot for
+ * privileged spawns -- and is passed to driver_crt0_start, which
+ * captures it so L4_my_utcb() returns the true UTCB address. */
+static void driver_crt0_start(unsigned utcb_addr) __attribute__((noreturn));
+static void driver_crt0_start(unsigned utcb_addr)
+{
+    driver_utcb_addr = utcb_addr;
+    driver_main();
+    __builtin_unreachable();
+}
+
 __attribute__((naked)) void _start(void)
 {
     asm volatile("pop {r0, r1}\n\t"
                  "movs r9, r1\n\t"
                  "movs r2, #0\n\t"
                  "movs lr, r2\n\t"
-                 "bl %c[main]\n\t"
+                 "bl %c[start]\n\t"
                  :
-                 : [main] ""(driver_main));
+                 : [start] ""(driver_crt0_start));
 }

@@ -687,12 +687,12 @@ __attribute__((noreturn)) void _exit(int status)
      * to the thread that spawned us (e.g. bsh via ROOT_SPAWN).  The pager
      * TID is stored in our UTCB by the kernel at thread creation time. */
     const L4_thread_id pager = L4_my_utcb()->t_pager;
+    L4_thread_id from;
     if (pager != L4_NILTHREAD)
     {
         L4_set_msg_tag((L4_msg_tag_t){
             .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY});
         L4_load_mr(1, (unsigned)status);
-        L4_thread_id from;
         /* Blocking send: the exit code MUST reach root so it can forward
          * it to the spawn requester.  A non-blocking send could silently
          * fail, losing the exit code and hanging the requester. */
@@ -707,13 +707,15 @@ __attribute__((noreturn)) void _exit(int status)
             L4_ipc(L4_NILTHREAD, L4_my_global_id(),
                    L4_timeouts(L4_never, L4_never), &from);
     }
-    /* No pager to notify: no one else will delete us, so delete our own
-     * thread (L4_my_global_id() is valid here -- the pager start
-     * protocol no longer clobbers the UTCB global_id word). */
-    L4_thread_control(L4_my_global_id(), L4_NILTHREAD, (L4_thread_id)-1,
-                      (L4_thread_id)-1, (void *)-1);
+    /* No pager to notify: nobody will delete us or reclaim our pages.
+     * Park forever without burning CPU (blocked receive from ourselves;
+     * nobody ever sends to us). The former self-delete fallback is
+     * removed: ThreadControl is a privileged syscall (L4 X.2 p.23), so
+     * an unprivileged program could not delete itself anyway, and every
+     * in-tree program is spawned by root with root as pager. */
     while (1)
-        L4_yield();
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &from);
 }
 
 int _kill(int pid, int sig)

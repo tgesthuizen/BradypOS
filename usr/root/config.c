@@ -3,6 +3,7 @@
 #include <l4/ipc.h>
 #include <l4/schedule.h>
 #include <l4/space.h>
+#include <stdbool.h>
 #include <string.h>
 #include <vfs/client.h>
 
@@ -37,6 +38,7 @@ static void parse(L4_thread_id romfs_server, const char *str_start,
         parse_end,
         parse_error,
     } parser_state = parse_mode;
+    bool privileged = false;
     int dir_fd = OTHER_FD_START;
     int file_fd = OTHER_FD_START + 1;
     const char *pos = str_start;
@@ -52,9 +54,22 @@ static void parse(L4_thread_id romfs_server, const char *str_start,
             }
             if (*pos == ':')
             {
+                /* Inittab actions: `spawn` starts the program in a fresh
+                 * unprivileged address space, `privload` starts it inside
+                 * root's own address space (L4 X.2 p.7 privileged
+                 * thread). The action travels with the line, so the
+                 * privilege decision cannot race the list population. */
+                const size_t mode_len = (size_t)(pos - str_start);
                 static const char spawn_str[] = "spawn";
-                if (pos - str_start != sizeof(spawn_str) - 1 ||
-                    memcmp(spawn_str, str_start, sizeof(spawn_str) - 1) != 0)
+                static const char privload_str[] = "privload";
+                if (mode_len == sizeof(spawn_str) - 1 &&
+                    memcmp(spawn_str, str_start, sizeof(spawn_str) - 1) == 0)
+                    privileged = false;
+                else if (mode_len == sizeof(privload_str) - 1 &&
+                         memcmp(privload_str, str_start,
+                                sizeof(privload_str) - 1) == 0)
+                    privileged = true;
+                else
                 {
                     parser_state = parse_error;
                     break;
@@ -98,7 +113,7 @@ static void parse(L4_thread_id romfs_server, const char *str_start,
                             name_len = sizeof(name_buf) - 1;
                         memcpy(name_buf, str_start, name_len);
                         name_buf[name_len] = '\0';
-                        load_executable(exe_mapping.addr, name_buf);
+                        load_executable(exe_mapping.addr, name_buf, privileged);
                     }
                 }
                 if (dir_fd != ROOT_FD)

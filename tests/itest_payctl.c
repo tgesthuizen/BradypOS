@@ -553,7 +553,6 @@ static void case_string_scatter_buffer_unsupported(void)
  * Each page is 512-byte aligned so it forms exactly one naturally
  * aligned fpage/MPU region and lies inside this binary's segments, so
  * the suite holds rights on it and can map it into the child's AS. */
-static unsigned char atom_utcb_page[512] __attribute__((aligned(512)));
 static unsigned char atom_stack_page[512] __attribute__((aligned(512)));
 static volatile unsigned atom_result_page[128] __attribute__((aligned(512)));
 static unsigned char atom_target_page[512] __attribute__((aligned(512)));
@@ -567,10 +566,6 @@ static unsigned char atom_v3_page[512] __attribute__((aligned(512)));
 static unsigned char atom_w1_page[512] __attribute__((aligned(512)));
 static unsigned char atom_w2_page[512] __attribute__((aligned(512)));
 static unsigned char atom_w3_page[512] __attribute__((aligned(512)));
-
-/* KIP address, resolved once at suite start via SYS_KERNEL_INTERFACE
- * (space_control pins the KIP area to the kernel's own KIP fpage). */
-static unsigned atom_kip_addr;
 
 /* Finite relative IPC timeout of 200 systick ticks (same encoding as
  * itest_mpu/itest_kthread) so a missing pagefault fails the case
@@ -610,8 +605,9 @@ extern char atom_probe_store_ip[];
 
 static void atom_delete_child(L4_thread_id child)
 {
-    L4_thread_control(child, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
-                      (void *)-1);
+    /* Unprivileged callers may not invoke ThreadControl themselves;
+     * root deletes threads it created for us. */
+    itest_root_thread_delete(child);
 }
 
 /* Send `count` map items (two MR words each) to the fresh-AS child
@@ -634,39 +630,24 @@ static L4_msg_tag_t atom_send_items(L4_thread_id child,
 
 /* Create a child thread in a FRESH address space with this suite as
  * pager and scheduler, and map its stack, code and result pages into
- * that AS. On failure returns L4_NILTHREAD, sets *stage to a static
- * diagnostic string and *err to the L4 error code. */
+ * that AS. The create + AS configuration goes through root
+ * (unprivileged callers may not invoke ThreadControl/SpaceControl
+ * themselves); root picks the UTCB area from its own pool -- the child
+ * never touches its UTCB (naked stub, no acceptor manipulation), so the
+ * pool address needs no further handling here. On failure returns
+ * L4_NILTHREAD, sets *stage to a static diagnostic string and *err to
+ * the L4 error code. */
 static L4_thread_id atom_spawn_child(const char **stage, unsigned *err)
 {
     const L4_thread_id my_id = L4_my_global_id();
     const L4_thread_id child_id = L4_global_id(
         L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * ATOMIC_THREAD_SLOT, 1);
-    const unsigned child_utcb = (unsigned)atom_utcb_page;
 
-    /* Create the thread UNASSIGNED (dest == space_specifier): no address
-     * space yet, TS_INACTIVE. Us as scheduler and pager. */
-    if (L4_thread_control(child_id, child_id, my_id, my_id,
-                          (void *)child_utcb) != 1)
+    unsigned child_utcb;
+    if (!itest_root_thread_create_fresh(child_id, &child_utcb))
     {
-        *stage = "atomic: thread_control create failed";
+        *stage = "atomic: root thread create failed";
         *err = L4_error_code();
-        return L4_NILTHREAD;
-    }
-
-    /* Assign a first address space: the kernel maps the pinned KIP
-     * fpage (ro) and the UTCB area (fixed rw) into it and activates the
-     * thread. The UTCB area lies inside memory this suite holds R|W on. */
-    const L4_fpage_t kip_area =
-        L4_fpage_add_rights(L4_fpage_log2(atom_kip_addr, 10), L4_readable);
-    const L4_fpage_t utcb_area = L4_fpage_add_rights(
-        L4_fpage_log2(child_utcb, 9), L4_readable | L4_writable);
-    unsigned old_control = 0;
-    if (L4_space_control(child_id, 0, kip_area, utcb_area, L4_NILTHREAD,
-                         &old_control) == 0)
-    {
-        *stage = "atomic: space_control failed";
-        *err = L4_error_code();
-        atom_delete_child(child_id);
         return L4_NILTHREAD;
     }
 
@@ -916,8 +897,6 @@ static void case_atomic_budget_item(void)
 
 void itest_suite_main(void)
 {
-    atom_kip_addr = (unsigned)L4_kernel_interface(NULL, NULL, NULL);
-
     /* Fill in the spec-table words that need runtime addresses. Message
      * order must match the send order of the cases above. */
     const L4_acceptor_t map_acc = L4_map_grant_items(test_fpage());

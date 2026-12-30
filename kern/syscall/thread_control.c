@@ -41,20 +41,19 @@ bool fpage_contains_object(L4_fpage_t page, void *object_base,
     return obj_base - page_base <= page_size - object_size;
 }
 
-/* Privilege check for thread_control operations. Kernel threads
- * (as == NULL) and threads of privileged address spaces (the root
- * task) are trusted; every other caller is unprivileged. Unprivileged
+/* Privilege check for thread_control operations, per the L4 X.2 p.7
+ * definition (as_is_privileged): kernel threads (as == NULL) and
+ * threads of the initial boot-time address space (the root task's)
+ * are privileged; every other caller is unprivileged. Unprivileged
  * callers must not be able to move threads into or out of privileged
  * address spaces or delete privileged threads: with the MPU, a
  * privileged address space means full hardware access (PRIVDEFENA
  * background region), so joining root's AS would be a trivial
- * privilege escalation. (L4 X.2 specifies no authorization for
- * ThreadControl; BradypOS adds this boundary because address spaces
- * are now protection domains.) */
-static bool caller_is_privileged(void)
-{
-    return caller->as == NULL || caller->as->privileged;
-}
+ * privilege escalation. (L4 X.2 §2.4 p.23 marks ThreadControl
+ * [Privileged Systemcall]; the full privileged-only enforcement lands
+ * with the syscall gates. This predicate implements the
+ * spec's privilege model, replacing the former per-AS flag.) */
+static bool caller_is_privileged(void) { return as_is_privileged(caller->as); }
 
 /* Privilege class of a thread: threads of privileged address spaces
  * and genuine kernel threads (as == NULL with a low thread number)
@@ -65,7 +64,7 @@ static bool caller_is_privileged(void)
 static bool thread_is_privileged(const struct tcb_t *tcb)
 {
     if (tcb->as != NULL)
-        return tcb->as->privileged;
+        return as_is_privileged(tcb->as);
     return L4_thread_no(tcb->global_id) < L4_USER_THREAD_START;
 }
 
@@ -127,8 +126,8 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
         caller->utcb->error = L4_error_invalid_space;
         return;
     }
-    if (!caller_is_privileged() &&
-        (space_specifier_tcb->as->privileged || thread_is_privileged(dest_tcb)))
+    if (!caller_is_privileged() && (as_is_privileged(space_specifier_tcb->as) ||
+                                    thread_is_privileged(dest_tcb)))
     {
         /* Unprivileged callers may not move threads into or out of
          * privileged address spaces (privilege escalation / DoS on the
@@ -150,14 +149,17 @@ static void syscall_thread_control_modify(unsigned *sp, struct tcb_t *dest_tcb,
     }
 
     /* utcb_location == (void *)-1 means "keep the current UTCB"; any
-     * other value must be a writable, word-aligned address inside the
-     * (possibly new) address space's UTCB area. Without an MMU these are
-     * the only checks that are sound: alignment (the kernel writes word
-     * fields through the pointer), non-NULL, and containment in the UTCB
-     * fpage. Anything beyond that (actual writability, aliasing) cannot
-     * be validated on this platform. */
+     * other value must be a writable, suitably aligned address inside
+     * the (possibly new) address space's UTCB area. Without an MMU these
+     * are the only checks that are sound: alignment (the kernel writes
+     * word fields through the pointer, and the address is the thread's
+     * local ID, which the spec encodes with the 6 lowermost bits 0 --
+     * hence the 64-byte alignment published in the KIP UtcbInfo field),
+     * non-NULL, and containment in the UTCB fpage. Anything beyond that
+     * (actual writability, aliasing) cannot be validated on this
+     * platform. */
     if ((unsigned)utcb_location != (unsigned)-1 &&
-        (((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0 ||
+        (((unsigned)utcb_location & (L4_UTCB_ALIGN - 1)) != 0 ||
          !fpage_contains_object(space_specifier_tcb->as->utcb_page,
                                 utcb_location, L4_UTCB_SIZE)))
     {
@@ -227,7 +229,7 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         return;
     }
     if (!caller_is_privileged() && space_control_tcb != NULL &&
-        space_control_tcb->as->privileged)
+        as_is_privileged(space_control_tcb->as))
     {
         /* Unprivileged callers may not create threads directly in a
          * privileged address space (privilege escalation). */
@@ -247,17 +249,19 @@ static void syscall_thread_control_create(unsigned *sp, L4_thread_id dest,
         }
     }
     /* UTCB location validation. Without an MMU the sound checks are:
-     * non-NULL, word alignment (the kernel writes word fields through
-     * the pointer), and -- when the space specifier names an existing
-     * thread whose address space already has a UTCB area -- containment
-     * in that fpage. When dest == space_specifier (a new address space
-     * is being created) no UTCB area exists yet; containment is then
-     * validated by syscall_space_control() before it calls
-     * write_utcb(), so no kernel write through an unvalidated pointer
-     * can happen in between (the thread stays TS_INACTIVE until then and
-     * TS_INACTIVE threads are never IPC partners). */
+     * non-NULL, 64-byte alignment (L4_UTCB_ALIGN -- the address is the
+     * thread's local ID, which spec p.14 encodes with the 6 lowermost
+     * bits 0; same bound as the modify path below), and -- when the
+     * space specifier names an existing thread whose address space
+     * already has a UTCB area -- containment in that fpage. When
+     * dest == space_specifier (a new address space is being created) no
+     * UTCB area exists yet; containment is then validated by
+     * syscall_space_control() before it calls write_utcb(), so no
+     * kernel write through an unvalidated pointer can happen in
+     * between (the thread stays TS_INACTIVE until then and TS_INACTIVE
+     * threads are never IPC partners). */
     if (utcb_location == NULL ||
-        ((unsigned)utcb_location & (sizeof(unsigned) - 1)) != 0)
+        ((unsigned)utcb_location & (L4_UTCB_ALIGN - 1)) != 0)
     {
         sp[THREAD_CTX_STACK_R0] = 0;
         caller->utcb->error = L4_error_utcb_area;
