@@ -192,11 +192,11 @@ void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from)
     return;
 
 error:
-{
-    L4_msg_tag_t reply = {.u = 1, .t = 0, .flags = 0, .label = ROOT_ERROR};
-    L4_load_mr(0, reply.raw);
-    L4_load_mr(1, ENOENT);
-}
+    {
+        L4_msg_tag_t reply = {.u = 1, .t = 0, .flags = 0, .label = ROOT_ERROR};
+        L4_load_mr(0, reply.raw);
+        L4_load_mr(1, ENOENT);
+    }
 }
 
 /* Handle a ROOT_EXIT_NOTIFY from an exiting child.  MR1 carries the exit
