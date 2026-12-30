@@ -62,21 +62,44 @@ consequences.
 While a lot of the basic functionality is in place, there are still
 many features missing from the kernel and the user space is lacking
 functionality.
-For the next release the following features should be implemented:
+For the next release the following features should be implemented
+(status verified against `main` at `788435b2f`):
 
 ## Kernel
 
-- [ ] Tracking of address spaces
-- [ ] Enforcing of address spaces through MPU
-- [ ] Implement all typed IPC items
-- [ ] Implement IRQ threads
-- [ ] Un-implement pause state from threads and rework scheduling
+- [x] Tracking of address spaces (per-AS mapping lists with mapper
+  provenance and recursive unmap per L4 X.2 §4.2, `kern/memory.c`)
+- [x] Enforcing of address spaces through MPU (PMSAv6 detection and
+  region programming in `kern/mpu.c`, fault classification and
+  pagefault IPC in `kern/fault.c`; the `itest_mpu` suite runs in CI on
+  every push, see `docs/mpu-design.md`)
+- [x] Implement all typed IPC items (map/grant items, simple and
+  compound string items with any cacheability hint, ctrl-xfer
+  accept/reject per the acceptor c bit, reserved-type rejection,
+  receiver-side C-bit regeneration and atomic multi-item IPCs, all in
+  `kern/syscall/ipc.c`; covered by the `itest_payctl`, `itest_pcomp`,
+  `itest_pshint`, `itest_pctrl`, `itest_presvd` and `itest_pgrant`
+  suites. Scatter-on-receive -- compound receiver buffer descriptors --
+  still returns a clean error instead of scattering)
+- [x] Implement IRQ threads (IRQs delivered as IPC, `kern/irq.c`;
+  the pl011 driver is purely IRQ-driven; covered by the `itest_irq`
+  suite)
+- [x] Un-implement pause state from threads and rework scheduling
+  (`TS_PAUSED` / `pause_thread()` / `KALARM_UNPAUSE` removed;
+  `L4_thread_switch` / `L4_yield` now only round-robin the scheduler
+  per L4 X.2, with no timed suspension; covered by
+  `itest_kipc.thread_switch_semantics`)
 
 ## User space
 
-- [ ] Add basic commands to shell
-- [x] Implement a driver for the serial port
-- [ ] Port newlib to support standard, hosted C programs
+- [x] Add basic commands to shell (`bsh` builtins: `cd`, `pwd`, `ls`,
+  `exec`)
+- [x] Implement a driver for the serial port (pl011 on UART0,
+  IRQ-driven)
+- [x] Port newlib to support standard, hosted C programs (pure-CMake
+  newlib 4.4.0 in `lib/newlib` with the `lib/newlib-bradypos` syscall
+  layer; see `usr/hello` for an example and `tests/itest_libc.c` for
+  the conformance suite)
 
 # Acknowledgments
 
