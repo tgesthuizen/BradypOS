@@ -1,5 +1,4 @@
 #include "spawn.h"
-#include "config.h"
 #include "exec.h"
 #include "memory.h"
 #include "variables.h"
@@ -78,19 +77,36 @@ void init_spawn_tracking(void)
     }
 }
 
-/* Handle a ROOT_SPAWN request.  The requester sends the program path as
- * untyped words in MR1..MRu (NUL-terminated, max VFS_PATH_MAX bytes).
- * We resolve the path via the romfs server, load the executable, record
- * the requester for exit forwarding, and reply with the child TID.
+/* Handle a ROOT_SPAWN/ROOT_PRIVLOAD request.  The requester sends the
+ * program path as untyped words in MR1..MRu (NUL-terminated, max
+ * VFS_PATH_MAX bytes).  We resolve the path via the romfs server, load
+ * the executable, record the requester for exit forwarding, and reply
+ * with the child TID.
+ *
+ * ROOT_SPAWN loads the program into a fresh unprivileged address space;
+ * ROOT_PRIVLOAD loads it into root's own address space (privileged
+ * thread, L4 X.2 p.7).  A privileged spawn is only honored when the
+ * requester is itself a thread root started via a privload -- privilege
+ * delegations flow from the inittab's privload lines as a capability,
+ * so an unprivileged requester cannot elevate itself or others.
  *
  * Path format: "bin/hello", "/bin/hello", or nested paths like
  * "libexec/tests/itest_thread" (arbitrary depth supported).
  */
-void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from)
+void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from, bool privileged)
 {
     char path[VFS_PATH_MAX];
     unsigned path_len = 0;
 
+    if (privileged && !root_thread_is_privileged(from))
+    {
+        L4_msg_tag_t reply = {.u = 1, .t = 0, .flags = 0, .label = ROOT_ERROR};
+        L4_load_mr(0, reply.raw);
+        L4_load_mr(1, EPERM);
+        return;
+    }
+
+    path[0] = '\0';
     /* Read path from untyped words MR1..MRu */
     for (unsigned i = 1; i <= msg_tag.u && path_len < VFS_PATH_MAX - 1; ++i)
     {
@@ -174,9 +190,7 @@ void handle_ipc_spawn(L4_msg_tag_t msg_tag, L4_thread_id from)
         goto error;
     }
 
-    L4_thread_id child =
-        load_executable(exe_mapping.addr, path,
-                        root_program_is_privileged(path_basename(path)));
+    L4_thread_id child = load_executable(exe_mapping.addr, path, privileged);
     if (child == L4_NILTHREAD)
     {
         goto error;

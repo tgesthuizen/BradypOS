@@ -6,11 +6,22 @@ enum root_thread_ops
     ROOT_ALLOC_MEM = 0x40,
     ROOT_FREE_MEM,
     ROOT_SPAWN,
+    ROOT_PRIVLOAD,
 };
+
+/* Spawn requests: ROOT_SPAWN starts the program in a fresh unprivileged
+ * address space, ROOT_PRIVLOAD starts it inside root's own address space
+ * (L4 X.2 p.7 privileged thread) -- the IPC counterpart of the
+ * inittab's `spawn`/`privload` actions. Both carry the program path as
+ * untyped words in MR1..MRu (NUL-terminated, max VFS_PATH_MAX bytes)
+ * and reply with the child TID in MR1 (label ROOT_SPAWN_RET) or
+ * ROOT_ERROR with an errno in MR1. ROOT_PRIVLOAD is only honored from
+ * requesters root itself started via a privload (privilege delegations
+ * flow from the inittab as a capability); anyone else gets EPERM. */
 
 /* Exit notification: sent by an exiting thread to its pager (root).
  * MR1 carries the exit code. Root forwards it to the thread that
- * requested the spawn via ROOT_SPAWN. */
+ * requested the spawn via ROOT_SPAWN/ROOT_PRIVLOAD. */
 #define ROOT_EXIT_NOTIFY 0x50
 
 /* Raw thread lifecycle ops: unprivileged

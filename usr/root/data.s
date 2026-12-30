@@ -12,15 +12,17 @@ __stack:
 __sp:
 	.size __stack,.-__stack
 
-	/* 1024-byte aligned and 1024 bytes in size: the area holds three
-	 * UTCB slots (root +0, romfs server +192, privileged-suite main
-	 * +384; stride 192 = 3*64 keeps every slot 64-byte aligned so each
-	 * UTCB address is a valid local thread ID per L4 X.2 p.14). The
-	 * .align 10 also raises the rw PT_LOAD p_align to 1024, which makes
-	 * the boot loader place the segment 1024-aligned at runtime. */
-	.align 10
+	/* 2048-byte aligned and 2048 bytes in size: the area holds root's
+	 * own UTCB (+0), the romfs server's (+192) and two privileged-spawn
+	 * blocks at +384/+960 (usr/root/exec.c); each block reserves three
+	 * 192-byte slots (main + the framework's +192/+384 child slots).
+	 * Stride 192 = 3*64 keeps every slot 64-byte aligned so each UTCB
+	 * address is a valid local thread ID per L4 X.2 p.14. The .align 11
+	 * also raises the rw PT_LOAD p_align to 2048, which makes the boot
+	 * loader place the segment 2048-aligned at runtime. */
+	.align 11
 	.global __utcb
 	.type __utcb, %object
 __utcb:
-	.space 1024
+	.space 2048
 	.size __utcb,.-__utcb

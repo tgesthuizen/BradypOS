@@ -12,12 +12,17 @@
 L4_thread_id load_executable(unsigned char *elf_base, const char *path,
                              bool privileged);
 
-/* Release the privileged-spawn UTCB slot when the privileged main
+/* Release the privileged-spawn UTCB block when the privileged main
  * exits (called on ROOT_EXIT_NOTIFY). */
 void root_privileged_slot_release(L4_thread_id tid);
 
-/* Last path component of a romfs path (driver-MMIO and privileged-list
- * matching use file names). */
+/* True when `tid` is a still-alive thread root started via a privload
+ * (inittab line or ROOT_PRIVLOAD request). Root honors ROOT_PRIVLOAD
+ * requests only from such requesters. */
+bool root_thread_is_privileged(L4_thread_id tid);
+
+/* Last path component of a romfs path (driver-MMIO matching uses file
+ * names). */
 const char *path_basename(const char *path);
 
 #endif

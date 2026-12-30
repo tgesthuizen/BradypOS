@@ -50,6 +50,7 @@
  */
 
 #include "itest.h"
+#include <errno.h>
 #include <l4/errors.h>
 #include <l4/ipc.h>
 #include <l4/kip.h>
@@ -58,6 +59,7 @@
 #include <l4/thread.h>
 #include <l4/time.h>
 #include <stddef.h>
+#include <string.h>
 
 /* Must match ITEST_LABEL_THREAD_DONE in tests/framework/itest.c -- the
  * label children use for their completion message to the parent. */
@@ -629,6 +631,43 @@ static void case_delete_root_denied(void)
                     "delete-root: wrong error code");
 }
 
+/* Attack: unprivileged ROOT_PRIVLOAD. Root honors privileged spawn
+ * requests only from requesters it started via a privload itself --
+ * privilege delegations flow from the inittab's privload lines as a
+ * capability -- so this suite's unprivileged main must be rejected with
+ * EPERM. Otherwise any unprivileged program could elevate itself or
+ * others by asking root for a privileged spawn. Labels must match
+ * usr/root/include/root.h (ROOT_PRIVLOAD, ROOT_ERROR). */
+#define MPU_ROOT_PRIVLOAD 0x43u
+#define MPU_ROOT_ERROR 2u
+static void case_privload_denied(void)
+{
+    static const char path[] = "libexec/tests/itest_mpu";
+    enum
+    {
+        PATH_WORDS = (sizeof(path) + sizeof(unsigned) - 1) / sizeof(unsigned)
+    };
+    unsigned words[PATH_WORDS] = {0};
+    memcpy(words, path, sizeof(path));
+    L4_load_mr(0, (L4_msg_tag_t){.u = PATH_WORDS,
+                                 .t = 0,
+                                 .flags = 0,
+                                 .label = MPU_ROOT_PRIVLOAD}
+                      .raw);
+    for (unsigned i = 0; i < PATH_WORDS; ++i)
+        L4_load_mr(1 + i, words[i]);
+    L4_thread_id from;
+    const L4_msg_tag_t reply =
+        L4_ipc(MPU_ROOT_THREAD, MPU_ROOT_THREAD,
+               L4_timeouts(IPC_TIMEOUT, IPC_TIMEOUT), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(reply), "privload-denied: IPC failed");
+    ITEST_CHECK_MSG(reply.label == MPU_ROOT_ERROR,
+                    "privload-denied: request not rejected");
+    unsigned err = 0;
+    L4_store_mr(1, &err);
+    ITEST_CHECK_MSG(err == EPERM, "privload-denied: wrong errno");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Cases                                                                     */
 /* ------------------------------------------------------------------------- */
@@ -1065,6 +1104,7 @@ void itest_suite_main(void)
         {"no_as_escalation", case_no_as_escalation},
         {"space_control_denied", case_space_control_denied},
         {"delete_root_denied", case_delete_root_denied},
+        {"privload_denied", case_privload_denied},
         {"survive_reuse", case_survive_reuse},
     };
     itest_run("itest_mpu", cases, sizeof(cases) / sizeof(cases[0]));
