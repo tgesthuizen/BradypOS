@@ -932,7 +932,7 @@ static void case_hardfault_kill(void)
  * L4_USER_THREAD_START, as == NULL) have no address space, so naming one
  * as the space specifier is undefined state. The fixed kernel rejects
  * such targets with L4_error_invalid_space for EVERY caller class; this
- * suite's main thread is privileged under issue #52 (it runs inside
+ * suite's main thread is privileged (it runs inside
  * root's initial AS), so the case exercises the privileged path, where
  * the kernel-thread guard must still fire before any privilege
  * consideration. The KIP area must be the kernel's own KIP fpage,
@@ -1019,7 +1019,7 @@ static void case_stack_canary(void)
      * that holds the two high-water words; if the KIP offsets ever
      * drifted between kern/kip.s and include/l4/kip.h, this catches it
      * before the high-water reads below are trusted. The alignment
-     * field must match L4_UTCB_ALIGN_LOG2 (include/l4/utcb.h): a
+     * field must match L4_UTCB_ALIGN_LOG2 (include/l4/thread.h): a
      * thread's local ID is its UTCB address and spec p.14 encodes local
      * IDs with the 6 lowermost bits 0. */
     ITEST_CHECK_MSG(kip->utcb_info ==
@@ -1097,7 +1097,7 @@ static unsigned char probe_stack[PROBE_STACK_SIZE] __attribute__((aligned(16)));
 /* UTCBs for the probe threads: the free slots above our own in our
  * address space's UTCB area, at the framework's slot stride
  * (ITEST_UTCB_STRIDE; sizeof(L4_utcb_t) = 140 <= 192). This suite runs
- * privileged inside root's initial AS (issue #52), so our UTCB is a slot
+ * privileged inside root's initial AS, so our UTCB is a slot
  * in root's 1024-byte UTCB area and the slots above ours are free and
  * inside the AS's UTCB-area fpage, which the kernel validates on
  * create. This case uses no framework children, so both slot areas are
@@ -1371,8 +1371,8 @@ static void case_spawn_frame_write(void)
 
 /* UTCB pages for the foreign address spaces: 1024-byte aligned static
  * buffers inside this binary's rw segment, so the suite main holds R|W
- * on them (required by the map items below; the main is privileged
- * under issue #52, so no self-service rights bound applies). Three
+ * on them (required by the map items below; the main is privileged,
+ * so no self-service rights bound applies). Three
  * UTCB slots at ITEST_UTCB_STRIDE fit (384 + 140 <= 1024). */
 static unsigned char aslist_utcb_b[1024] __attribute__((aligned(1024)));
 static unsigned char aslist_utcb_c[1024] __attribute__((aligned(1024)));
@@ -1552,7 +1552,7 @@ static L4_thread_id aslist_create_unassigned(unsigned thread_no, void *utcb)
 
 /* Assign a first address space to the unassigned thread `owner` (which
  * must have us as pager) through SpaceControl (privileged syscall,
- * L4 X.2 p.47 -- this suite main is privileged under issue #52, running
+ * L4 X.2 p.47 -- this suite main is privileged, running
  * inside root's initial AS). `utcb_page` must be a 1024-byte aligned
  * buffer inside our rw segment. Returns true on success. */
 static bool aslist_make_as(L4_thread_id owner, unsigned char *utcb_page)
@@ -1592,7 +1592,7 @@ static void case_as_move_relink(void)
     const unsigned my_no = L4_thread_no(me);
 
     /* B owns a fresh address space (AS2), created through SpaceControl
-     * (we are privileged under issue #52). B never runs. */
+     * (we are privileged). B never runs. */
     const L4_thread_id b_id =
         aslist_create_unassigned(my_no + 0x140, aslist_utcb_b);
     ITEST_CHECK_MSG(b_id != L4_NILTHREAD, "as_move_relink: create B failed");
@@ -1619,7 +1619,7 @@ static void case_as_move_relink(void)
      * modify path must unlink X from AS2's sibling list and link it
      * into ours; the old code moved only the AS reference. The UTCB
      * moves to the free slot above ours in our AS's UTCB area (root's
-     * area under issue #52; no framework child is alive in this case,
+     * own area; no framework child is alive in this case,
      * so the address is free). */
     if (L4_thread_control(x_id, me, me, me,
                           (unsigned char *)L4_my_utcb() + ITEST_UTCB_STRIDE) !=
@@ -1798,8 +1798,8 @@ static void case_sibling_head_delete(void)
     static L4_thread_id fillers[24];
     unsigned n_fillers = 0;
 
-    /* C owns a fresh address space (AS3) via SpaceControl (privileged
-     * under issue #52). C never runs. */
+    /* C owns a fresh address space (AS3) via SpaceControl (we are
+     * privileged). C never runs. */
     c_id = aslist_create_unassigned(my_no + 0x200, aslist_utcb_c);
     ITEST_CHECK_MSG(c_id != L4_NILTHREAD,
                     "sibling_head_delete: create C failed");

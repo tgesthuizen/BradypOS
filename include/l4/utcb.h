@@ -10,14 +10,11 @@ enum
     L4_BR_COUNT = 8,
 };
 
-/* Required UTCB location alignment, published in the KIP UtcbInfo field
- * (alignment log2, kern/kip.s) and enforced by ThreadControl
- * (kern/syscall/thread_control.c). Must be at least 6: a thread's local
- * ID is its UTCB address (L4 X.2 p.14 identifies local IDs by the 6
- * lowermost bits being 0), so every UTCB address must be 64-byte aligned
- * to be a valid local ID. */
-#define L4_UTCB_ALIGN_LOG2 6
-#define L4_UTCB_ALIGN (1u << L4_UTCB_ALIGN_LOG2)
+/* Required UTCB location alignment: L4_UTCB_ALIGN_LOG2 / L4_UTCB_ALIGN
+ * are defined in include/l4/thread.h (this header includes it), together
+ * with the local/global ID classification that relies on the same mask;
+ * the alignment is published in the KIP UtcbInfo field (kern/kip.s) and
+ * enforced by ThreadControl (kern/syscall/thread_control.c). */
 
 struct L4_utcb
 {

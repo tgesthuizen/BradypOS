@@ -11,33 +11,65 @@
 #include <stdbool.h>
 #include <string.h>
 
-/* ----- privileged-spawn slot (issue #52) ---------------------------------
+/* ----- privileged-spawn UTCB blocks -------------------------------------
  *
- * A program on root's privileged list (/etc/privileged) is started as a
- * thread inside ROOT's own address space -- per L4 X.2 p.7 its threads
- * are then privileged, which is what lets trusted test suites invoke
- * ThreadControl/SpaceControl directly. Its UTCB must lie inside root's
- * UTCB area: root's 1024-byte area (usr/root/data.s) holds root (+0),
- * the romfs server (+192) and exactly one free slot (+384), which is
- * handed to the privileged main. The 192-byte stride keeps every slot
- * 64-byte aligned so each UTCB address is a valid local thread ID
- * (L4 X.2 p.14) and passes the kernel's L4_UTCB_ALIGN validation.
- * Suites run one at a time, so a single slot suffices; a second
- * concurrent privileged spawn is refused cleanly. */
-#define ROOT_PRIV_UTCB_OFFSET 384u
+ * A program started via a `privload` inittab line or a ROOT_PRIVLOAD
+ * request runs as a thread inside ROOT's own address space -- per L4
+ * X.2 p.7 its threads are then privileged, which is what lets trusted
+ * test suites invoke ThreadControl/SpaceControl directly. Its UTCB must
+ * lie inside root's UTCB area: root's 2048-byte area (usr/root/data.s)
+ * holds root (+0), the romfs server (+192) and two privileged-spawn
+ * blocks at +384 and +960. Each block reserves three 192-byte slots
+ * (stride 192 = 3*64 keeps every slot 64-byte aligned so each UTCB
+ * address is a valid local thread ID per L4 X.2 p.14 and passes the
+ * kernel's L4_UTCB_ALIGN validation): the main's UTCB plus the +192/+384
+ * child slots the test framework derives from the main's relocated UTCB
+ * address (ITEST_UTCB_STRIDE, ITEST_MAX_THREADS = 3 in
+ * tests/framework/). Two blocks cover the in-tree images (the
+ * sequential test driver holds one block for its whole lifetime and
+ * runs one suite at a time); a privileged spawn beyond that is refused
+ * cleanly. */
+#define ROOT_PRIV_BLOCK_OFFSET 384u
+#define ROOT_PRIV_BLOCK_STRIDE 576u /* 3 slots * 192 bytes */
+#define ROOT_PRIV_BLOCK_COUNT 2
 
-static bool priv_slot_used;
-static L4_thread_id priv_slot_tid;
+static L4_thread_id priv_block_tid[ROOT_PRIV_BLOCK_COUNT];
 
-/* Release the privileged-spawn slot when the privileged main exits
+/* Find a free privileged-spawn block, or -1 when all are in use. The
+ * block is only committed to the table once the thread has started:
+ * load_executable runs on root's single thread, so no concurrent
+ * allocation can race the scan, and a failed load simply leaves the
+ * block free. */
+static int priv_block_find_free(void)
+{
+    for (unsigned i = 0; i < ROOT_PRIV_BLOCK_COUNT; ++i)
+        if (priv_block_tid[i] == L4_NILTHREAD)
+            return (int)i;
+    return -1;
+}
+
+/* Release the privileged-spawn block when the privileged main exits
  * (called from root.c on ROOT_EXIT_NOTIFY). */
 void root_privileged_slot_release(L4_thread_id tid)
 {
-    if (priv_slot_used && priv_slot_tid == tid)
-    {
-        priv_slot_used = false;
-        priv_slot_tid = L4_NILTHREAD;
-    }
+    for (unsigned i = 0; i < ROOT_PRIV_BLOCK_COUNT; ++i)
+        if (priv_block_tid[i] == tid)
+        {
+            priv_block_tid[i] = L4_NILTHREAD;
+            return;
+        }
+}
+
+/* True when `tid` is a thread root started via a privload (inittab line
+ * or ROOT_PRIVLOAD request) that is still alive. Root honors
+ * ROOT_PRIVLOAD requests only from such requesters: privilege
+ * delegations flow from the inittab's privload lines as a capability. */
+bool root_thread_is_privileged(L4_thread_id tid)
+{
+    for (unsigned i = 0; i < ROOT_PRIV_BLOCK_COUNT; ++i)
+        if (priv_block_tid[i] == tid)
+            return true;
+    return false;
 }
 
 struct root_elf_load_state
@@ -219,13 +251,14 @@ static int send_map_item(L4_thread_id program_id, struct L4_map_item item)
  * `path` is the program's romfs path, used to select driver-specific
  * MMIO mappings.
  *
- * When `privileged` is set (program on root's /etc/privileged list, issue
- * #52), the thread is created inside ROOT's own address space instead of
+ * When `privileged` is set (privload inittab line or ROOT_PRIVLOAD
+ * request), the thread is created inside ROOT's own address space instead of
  * a fresh one: per L4 X.2 p.7 it is then a privileged thread. No
  * space_control and no map items are needed -- map/grant items to a
  * privileged receiver are spec no-ops and the MPU background region (or
  * full access without an MPU) covers the loaded image. The thread's UTCB
- * is root's free UTCB-area slot, passed to the program as the r0 word of
+ * is the main slot of a free privileged-spawn block in root's UTCB area,
+ * passed to the program as the r0 word of
  * the pager start protocol.
  *
  * All pages allocated for the program (RW segment pages via
@@ -235,8 +268,13 @@ static int send_map_item(L4_thread_id program_id, struct L4_map_item item)
 L4_thread_id load_executable(unsigned char *elf_base, const char *path,
                              bool privileged)
 {
-    if (privileged && priv_slot_used)
-        return L4_NILTHREAD;
+    int priv_block = -1;
+    if (privileged)
+    {
+        priv_block = priv_block_find_free();
+        if (priv_block < 0)
+            return L4_NILTHREAD;
+    }
     const L4_thread_id program_id = L4_global_id(next_thread_no++, 1);
     // Load ELF file
     enum
@@ -277,12 +315,13 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path,
     }
 
     /* Privileged spawns run inside root's own address space, so their
-     * UTCB must lie inside root's UTCB area: use the free slot at
-     * offset 384 (root at +0, romfs server at +192). The address is
-     * handed to the program as the r0 word of the pager start protocol
-     * below. */
+     * UTCB must lie inside root's UTCB area: use the main slot of the
+     * free privileged-spawn block (root at +0, romfs server at +192;
+     * block layout above). The address is handed to the program as the
+     * r0 word of the pager start protocol below. */
     if (privileged)
-        utcb = (unsigned)&__utcb + ROOT_PRIV_UTCB_OFFSET;
+        utcb = (unsigned)&__utcb + ROOT_PRIV_BLOCK_OFFSET +
+               (unsigned)priv_block * ROOT_PRIV_BLOCK_STRIDE;
 
     /* UTCB area fpage size for the new address space: multi-slot
      * binaries (the test framework) declare a 1024-byte aligned __utcb
@@ -436,9 +475,6 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path,
         return L4_NILTHREAD;
     }
     if (privileged)
-    {
-        priv_slot_used = true;
-        priv_slot_tid = program_id;
-    }
+        priv_block_tid[priv_block] = program_id;
     return program_id;
 }

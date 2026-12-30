@@ -51,7 +51,7 @@ bool fpage_contains_object(L4_fpage_t page, void *object_base,
  * background region), so joining root's AS would be a trivial
  * privilege escalation. (L4 X.2 §2.4 p.23 marks ThreadControl
  * [Privileged Systemcall]; the full privileged-only enforcement lands
- * with the syscall gates -- issue #52. This predicate implements the
+ * with the syscall gates. This predicate implements the
  * spec's privilege model, replacing the former per-AS flag.) */
 static bool caller_is_privileged(void) { return as_is_privileged(caller->as); }
 

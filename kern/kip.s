@@ -38,7 +38,7 @@ the_kip:
 	.word 0 /* kern_thread_stack_high_water (kernel thread stack) */
 	.zero 0x48
 	// Minimal UTCB area size is 512 bytes, UTCBs are 2^6 = 64 byte
-	// aligned (L4_UTCB_ALIGN_LOG2 in include/l4/utcb.h: a thread's local
+	// aligned (L4_UTCB_ALIGN_LOG2 in include/l4/thread.h: a thread's local
 	// ID is its UTCB address and spec p.14 encodes local IDs with the 6
 	// lowermost bits 0) and are sizeof(L4_utcb_t) = 140 bytes large
 	.word (9 << 16) | (6 << 10) | (140 / 4)

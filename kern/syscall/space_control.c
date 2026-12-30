@@ -58,8 +58,8 @@ void syscall_space_control()
     /* L4 X.2 p.47 marks SpaceControl [Privileged Systemcall]: only
      * privileged threads -- members of an initial thread's address
      * space (spec p.7) -- may configure address spaces. The former
-     * unprivileged self-service exception (issue #61, a documented
-     * deviation) is removed: unprivileged pagers get their children's
+     * unprivileged self-service exception (a documented deviation)
+     * is removed: unprivileged pagers get their children's
      * fresh address spaces configured by root through the
      * ROOT_THREAD_CREATE protocol (usr/root/spawn.c) instead. */
     if (!as_is_privileged(caller->as))

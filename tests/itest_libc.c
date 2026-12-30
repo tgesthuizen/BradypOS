@@ -594,30 +594,16 @@ static int name_in(char names[][MAXNAMLEN + 1], unsigned n, const char *name)
 }
 
 /* /etc always holds version, inittab and motd.txt plus the genromfs "."
- * and ".." entries; images that contain privileged-main suites (issue
- * #52) additionally hold "privileged" (mkdist generates it from the
- * CMake PRIVILEGED_MAIN properties of the components in the image).
- * Returns 1 when the listing is exactly the expected set plus any
- * number of "privileged" entries (a directory cannot list the same name
- * twice, so that means at most one). */
+ * and ".." entries. Returns 1 when the listing is exactly that set. */
 static int etc_listing_ok(char names[][MAXNAMLEN + 1], unsigned n)
 {
     static const char *const expected[] = {".", "..", "version", "inittab",
                                            "motd.txt"};
+    if (n != 5)
+        return 0;
     for (unsigned i = 0; i < 5; ++i)
         if (!name_in(names, n, expected[i]))
             return 0;
-    for (unsigned i = 0; i < n; ++i)
-    {
-        int known = 0;
-        for (unsigned e = 0; e < 5; ++e)
-            if (strcmp(names[i], expected[e]) == 0)
-                known = 1;
-        if (known)
-            continue;
-        if (strcmp(names[i], "privileged") != 0)
-            return 0; /* unexpected entry */
-    }
     return 1;
 }
 

@@ -208,14 +208,27 @@ a global scan (issue #60).
   L4 X.2 p.7 definition — threads belonging to the initial boot-time
   address space are privileged; BradypOS records the root task's AS as
   that initial AS (`as_is_privileged()` in kern/memory.c, replacing
-  the former per-AS `privileged` flag; issue #52).
+  the former per-AS `privileged` flag).
 - All other address spaces run **unprivileged** (nPRIV=1).
 - The root task is the trusted init (sigma0 role): it must write freshly
   allocated heap pages before mapping them into children, which cannot
   be expressed with a static region set — hence privileged root.
   Documented trust decision.
-- **Authorization (partially implemented; strict-spec enforcement
-  planned under issue #52)**: L4 X.2 marks ThreadControl, SpaceControl,
+- **Becoming privileged** (who may run inside the root task's AS): root
+  starts a program in its own AS only when the boot configuration says
+  so — the inittab action `privload` (vs `spawn`) marks privileged
+  programs, and mkdist emits it for components whose CMake target sets
+  PRIVILEGED_MAIN. At runtime root honors ROOT_PRIVLOAD spawn requests
+  only from requesters it itself started via a privload (the sequential
+  test driver), so privilege delegations flow from the inittab as a
+  capability and no unprivileged requester can elevate itself or
+  others. A privileged main takes its UTCB from root's UTCB area
+  (usr/root/data.s, 2048 bytes: root +0, romfs server +192, two
+  privileged-spawn blocks at +384/+960, each reserving the main slot
+  plus the test framework's +192/+384 child slots); the pool is bounded
+  and further privileged spawns are refused cleanly.
+- **Authorization (partially implemented; full strict-spec enforcement
+  is planned)**: L4 X.2 marks ThreadControl, SpaceControl,
   ProcessorControl and MemoryControl **[Privileged Systemcall]**
   (§2.4 p.23, §2.5, §6.3, §6.4) and defines privileged threads as
   those belonging to the initial boot-time address space (p.7).

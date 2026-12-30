@@ -38,12 +38,12 @@ void kill_root_thread()
 
 enum
 {
-    /* UTCB slot stride within root's 1024-byte area (usr/root/data.s):
+    /* UTCB slot stride within root's 2048-byte area (usr/root/data.s):
      * 192 = 3*64 keeps every slot 64-byte aligned, so each slot address
      * is a valid local thread ID (L4 X.2 p.14: low 6 bits 0) and passes
      * the kernel's L4_UTCB_ALIGN validation. Slots: root +0, romfs
-     * server +UTCB_ALIGN, privileged-suite main +2*UTCB_ALIGN
-     * (ROOT_PRIV_UTCB_OFFSET in exec.c). */
+     * server +UTCB_ALIGN, privileged-spawn blocks at +384/+960
+     * (usr/root/exec.c). */
     UTCB_ALIGN = 192,
     ROMFS_SERVER_STACK_SIZE = 512,
 };
@@ -108,14 +108,18 @@ int main()
     register_service_from_name(my_thread_id, "serv");
     // The kernel has cheated a bit when it created us.
     // Add the necessary pages and address space information now in the
-    // aftermath. The UTCB area is 1024 bytes when &__utcb is runtime
-    // 1024-aligned (guaranteed: usr/root/data.s .align 10 raises the rw
+    // aftermath. The UTCB area is 2048 bytes when &__utcb is runtime
+    // 2048-aligned (guaranteed: usr/root/data.s .align 11 raises the rw
     // PT_LOAD p_align, and the boot loader preserves vaddr mod p_align);
     // derive the fpage size from the runtime address so a layout
     // regression degrades to a clean containment failure at the first
-    // slot-2 spawn instead of silent corruption.
-    const unsigned root_utcb_area_log2 =
-        (((unsigned)L4_my_utcb() & 0x3FFu) == 0) ? 10 : 9;
+    // privileged spawn instead of silent corruption.
+    const unsigned root_utcb_addr = (unsigned)L4_my_utcb();
+    unsigned root_utcb_area_log2 = 9;
+    if ((root_utcb_addr & 0x3FFu) == 0)
+        root_utcb_area_log2 = 10;
+    if ((root_utcb_addr & 0x7FFu) == 0)
+        root_utcb_area_log2 = 11;
     if (L4_space_control(
             my_thread_id, 0,
             L4_fpage_add_rights(L4_fpage_log2((unsigned)the_kip, 10),
@@ -208,7 +212,10 @@ int main()
             handle_ipc_free(msg_tag, from);
             break;
         case ROOT_SPAWN:
-            handle_ipc_spawn(msg_tag, from);
+            handle_ipc_spawn(msg_tag, from, false);
+            break;
+        case ROOT_PRIVLOAD:
+            handle_ipc_spawn(msg_tag, from, true);
             break;
         case ROOT_THREAD_CREATE:
             handle_ipc_thread_create(msg_tag, from);
@@ -235,8 +242,8 @@ int main()
                                   L4_NILTHREAD, (void *)-1);
                 mem_reclaim_owner(from);
                 /* A privileged main (spawned inside root's own address
-                 * space, issue #52) frees root's UTCB-area slot for the
-                 * next privileged spawn. */
+                 * space via a privload) frees its UTCB-area block for
+                 * the next privileged spawn. */
                 root_privileged_slot_release(from);
             }
             if (requester != L4_NILTHREAD)

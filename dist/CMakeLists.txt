@@ -55,9 +55,9 @@ foreach(_entry ${_dist_components})
   if(_init_task)
     set(_init_json "\"${_init_task}\"")
   endif()
-  # Privileged spawns (issue #52): components whose target sets
+  # Privileged spawns: components whose target sets
   # PRIVILEGED_MAIN are started inside root's own address space; mkdist
-  # lists them in /etc/privileged.
+  # gives their inittab entries the `privload` action.
   get_target_property(_privileged_main ${_target} PRIVILEGED_MAIN)
   set(_priv_json "false")
   if(_privileged_main)

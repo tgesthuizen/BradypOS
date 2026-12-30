@@ -50,6 +50,7 @@
  */
 
 #include "itest.h"
+#include <errno.h>
 #include <l4/errors.h>
 #include <l4/ipc.h>
 #include <l4/kip.h>
@@ -58,6 +59,7 @@
 #include <l4/thread.h>
 #include <l4/time.h>
 #include <stddef.h>
+#include <string.h>
 
 /* Must match ITEST_LABEL_THREAD_DONE in tests/framework/itest.c -- the
  * label children use for their completion message to the parent. */
@@ -325,8 +327,8 @@ static volatile unsigned resolve_target_page[128] __attribute__((aligned(512)));
  *   [SP+0]  value to store       -> r0
  *   [SP+4]  target address        -> r1
  *   [SP+8]  result page address   -> r2
- *   [SP+12] own UTCB address      -> r3 (issue #52: root's pool page;
- *                                   the child nils its own acceptor)
+ *   [SP+12] own UTCB address      -> r3 (root's pool page; the child
+ *                                   nils its own acceptor)
  *
  * The store at mpu_resolve_store_ip is the faulting instruction: the
  * target page is unmapped in the child's AS until the pager's map-item
@@ -399,8 +401,8 @@ struct resolve_child_params
 };
 
 /* Delete a resolve child, freeing its TCB slot and its address space
- * (the AS refcount drops to zero when its last thread dies). Issue #52:
- * unprivileged callers may not invoke ThreadControl themselves; root
+ * (the AS refcount drops to zero when its last thread dies).
+ * Unprivileged callers may not invoke ThreadControl themselves; root
  * deletes threads it created for us. */
 static void delete_resolve_child(L4_thread_id child)
 {
@@ -409,8 +411,8 @@ static void delete_resolve_child(L4_thread_id child)
 
 /* Create a child in a FRESH address space with this suite as pager and
  * scheduler, map its stack, code and result pages into that AS, and
- * start it at `entry` via the pager start protocol. Issue #52: the
- * create + AS configuration go through root (unprivileged callers may
+ * start it at `entry` via the pager start protocol. The create + AS
+ * configuration goes through root (unprivileged callers may
  * not invoke ThreadControl/SpaceControl themselves, L4 X.2 §2.4/§2.5);
  * root picks the UTCB area from its own pool, so the child nils its own
  * acceptor as its first action (the parent can no longer write the
@@ -478,7 +480,7 @@ static L4_thread_id spawn_resolve_child(unsigned entry,
      * mappings above were sent while the kernel-initialized acceptor
      * was still in place.) The parent cannot nil it directly anymore:
      * the UTCB now lies in root's pool page, which this AS does not
-     * map (issue #52). */
+     * map. */
 
     /* Pager start protocol: u=2, label=0, mr[1] = entry, mr[2] = SP.
      * The kernel places the exception frame below mr[2]; after the
@@ -550,7 +552,7 @@ static void case_no_as_escalation(void)
  * with L4_error_no_privilege -- on ourselves, on a thread with a
  * different pager, and with a UTCB area outside the caller's own R|W
  * memory (the privilege gate fires before any area validation; the
- * former self-service exception, issue #61, is removed -- unprivileged
+ * former self-service exception is removed -- unprivileged
  * pagers get fresh address spaces configured by root via
  * ROOT_THREAD_CREATE instead). The positive path is exercised by the
  * pager_resolve_* cases, where root configures the child's AS. */
@@ -594,7 +596,7 @@ static void case_space_control_denied(void)
     /* Boundary 2: a UTCB area over a range the caller has no rights on
      * must not be mappable either -- the privilege gate rejects the
      * call before any area validation (the former self-service
-     * rights-bound check, issue #61, is gone). */
+     * rights-bound check is gone). */
     const L4_thread_id own = L4_global_id(
         L4_thread_no(my_id) + ITEST_THREAD_NO_STRIDE * RESOLVE_THREAD_SLOT, 1);
     if (L4_thread_control(own, own, my_id, my_id, (void *)resolve_utcb_page) ==
@@ -627,6 +629,43 @@ static void case_delete_root_denied(void)
     ITEST_CHECK_MSG(ret == 0, "delete-root: delete accepted");
     ITEST_CHECK_MSG(L4_error_code() == L4_error_no_privilege,
                     "delete-root: wrong error code");
+}
+
+/* Attack: unprivileged ROOT_PRIVLOAD. Root honors privileged spawn
+ * requests only from requesters it started via a privload itself --
+ * privilege delegations flow from the inittab's privload lines as a
+ * capability -- so this suite's unprivileged main must be rejected with
+ * EPERM. Otherwise any unprivileged program could elevate itself or
+ * others by asking root for a privileged spawn. Labels must match
+ * usr/root/include/root.h (ROOT_PRIVLOAD, ROOT_ERROR). */
+#define MPU_ROOT_PRIVLOAD 0x43u
+#define MPU_ROOT_ERROR 2u
+static void case_privload_denied(void)
+{
+    static const char path[] = "libexec/tests/itest_mpu";
+    enum
+    {
+        PATH_WORDS = (sizeof(path) + sizeof(unsigned) - 1) / sizeof(unsigned)
+    };
+    unsigned words[PATH_WORDS] = {0};
+    memcpy(words, path, sizeof(path));
+    L4_load_mr(0, (L4_msg_tag_t){.u = PATH_WORDS,
+                                 .t = 0,
+                                 .flags = 0,
+                                 .label = MPU_ROOT_PRIVLOAD}
+                      .raw);
+    for (unsigned i = 0; i < PATH_WORDS; ++i)
+        L4_load_mr(1 + i, words[i]);
+    L4_thread_id from;
+    const L4_msg_tag_t reply =
+        L4_ipc(MPU_ROOT_THREAD, MPU_ROOT_THREAD,
+               L4_timeouts(IPC_TIMEOUT, IPC_TIMEOUT), &from);
+    ITEST_CHECK_MSG(!L4_ipc_failed(reply), "privload-denied: IPC failed");
+    ITEST_CHECK_MSG(reply.label == MPU_ROOT_ERROR,
+                    "privload-denied: request not rejected");
+    unsigned err = 0;
+    L4_store_mr(1, &err);
+    ITEST_CHECK_MSG(err == EPERM, "privload-denied: wrong errno");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1048,6 +1087,7 @@ void itest_suite_main(void)
         {"no_as_escalation", case_no_as_escalation},
         {"space_control_denied", case_space_control_denied},
         {"delete_root_denied", case_delete_root_denied},
+        {"privload_denied", case_privload_denied},
         {"survive_reuse", case_survive_reuse},
     };
     itest_run("itest_mpu", cases, sizeof(cases) / sizeof(cases[0]));

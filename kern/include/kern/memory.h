@@ -88,7 +88,7 @@ struct as_t
  * regions). All other address spaces run unprivileged and are
  * restricted to the regions programmed from their mapping list. This
  * predicate replaces the former per-AS `privileged` flag with the
- * spec's definition (issue #52). */
+ * spec's definition. */
 bool as_is_privileged(const struct as_t *as);
 /* Records the initial boot-time address space (the root task's AS).
  * Called from space_control when the root task's AS is created. */
