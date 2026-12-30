@@ -18,7 +18,8 @@ enum
 {
     L4_NILTHREAD = 0,
     L4_ANYTHREAD = 0xFFFFFFFF,
-    L4_ANYLOCALTHREAD = 0xFFFFFFB0,
+    /* L4 X.2 p.14: anylocalthread is -1 with the 6 lowermost bits 0. */
+    L4_ANYLOCALTHREAD = 0xFFFFFFC0,
 };
 
 inline L4_thread_id L4_global_id(unsigned number, unsigned version)
@@ -32,13 +33,29 @@ inline bool L4_same_threads(L4_thread_id lhs, L4_thread_id rhs)
     return L4_thread_no(lhs) == L4_thread_no(rhs);
 }
 inline bool L4_is_nil_thread(L4_thread_id tid) { return tid == L4_NILTHREAD; }
+/* Required UTCB location alignment, published in the KIP UtcbInfo field
+ * (alignment log2, kern/kip.s) and enforced by ThreadControl
+ * (kern/syscall/thread_control.c). A thread's local ID is its UTCB
+ * address (L4 X.2 p.14 identifies local IDs by the lowermost
+ * L4_UTCB_ALIGN_LOG2 bits being 0), so every UTCB address must be
+ * L4_UTCB_ALIGN-byte aligned to be a valid local ID; the same mask
+ * classifies local vs global IDs below. Defined here (not in utcb.h,
+ * which includes this header) so the classifiers can use it. */
+#define L4_UTCB_ALIGN_LOG2 6
+#define L4_UTCB_ALIGN (1u << L4_UTCB_ALIGN_LOG2)
+/* L4 X.2 p.14: local thread IDs are identified by the lowermost
+ * L4_UTCB_ALIGN_LOG2 bits being 0; a global ID must have at least one of
+ * those version bits set. (The kernel formerly tested 7 bits, which
+ * misclassified aligned UTCB addresses -- valid local IDs -- as global
+ * IDs and made every same-address-space IPC reply to them fail with
+ * nonexistent_partner.) */
 inline bool L4_is_local_id(L4_thread_id tid)
 {
-    return (tid & ((1 << 7) - 1)) == 0;
+    return (tid & (L4_UTCB_ALIGN - 1)) == 0;
 }
 inline bool L4_is_global_id(L4_thread_id tid)
 {
-    return (tid & ((1 << 7) - 1)) != 0;
+    return (tid & (L4_UTCB_ALIGN - 1)) != 0;
 }
 L4_thread_id L4_local_id_of(L4_thread_id tid);
 L4_thread_id L4_global_id_of(L4_thread_id tid);

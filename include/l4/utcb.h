@@ -10,6 +10,12 @@ enum
     L4_BR_COUNT = 8,
 };
 
+/* Required UTCB location alignment: L4_UTCB_ALIGN_LOG2 / L4_UTCB_ALIGN
+ * are defined in include/l4/thread.h (this header includes it), together
+ * with the local/global ID classification that relies on the same mask;
+ * the alignment is published in the KIP UtcbInfo field (kern/kip.s) and
+ * enforced by ThreadControl (kern/syscall/thread_control.c). */
+
 struct L4_utcb
 {
     L4_thread_id global_id;

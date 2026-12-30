@@ -78,7 +78,7 @@ map_item_effect(struct tcb_t *from, struct tcb_t *to, L4_acceptor_t to_acceptor,
         return L4_ipc_error_none;
     /* Privileged receivers keep full hardware access via the MPU
      * background region; their mappings are not tracked. */
-    if (to->as == NULL || to->as->privileged)
+    if (as_is_privileged(to->as))
         return L4_ipc_error_none;
 
     /* Reject fpages that cannot form a valid MPU region (naturally
@@ -556,22 +556,27 @@ find_ipc_partner_local(struct tcb_t *target, L4_thread_id who, bool sending,
     for (struct tcb_t *local_thread = first_local_thread; local_thread;
          local_thread = local_thread->next_sibling)
     {
+        /* A local thread ID is the thread's UTCB address (spec p.14:
+         * low 6 bits 0; thread_control.c sets local_id = utcb_location),
+         * so the match must be exact address equality. The former
+         * L4_same_threads() compare (thread number, id >> 14) collided
+         * for every UTCB address within one 16 KiB block -- all threads
+         * of an address space typically share it -- and could deliver a
+         * message to the wrong sibling. */
+        if (local_thread->local_id != who)
+            continue;
+        /* The thread exists: mirror the global-id path in
+         * find_ipc_partner() -- notready (with the tcb) when it is not
+         * in the required state or not a viable partner; only an ID
+         * matching no thread in the address space is nonexistent. */
         if (local_thread->state == target_state &&
-            L4_same_threads(local_thread->local_id, who))
+            is_viable_ipc_partner(target, local_thread))
         {
-            if (is_viable_ipc_partner(target, local_thread))
-            {
-                *tcb_out = local_thread;
-                return ipc_partner_found;
-            }
-            else
-            {
-                /* The thread exists but is not a viable partner: report
-                 * notready WITH the tcb (see find_ipc_partner). */
-                *tcb_out = local_thread;
-                return ipc_partner_notready;
-            }
+            *tcb_out = local_thread;
+            return ipc_partner_found;
         }
+        *tcb_out = local_thread;
+        return ipc_partner_notready;
     }
     return ipc_partner_nonexistent;
 }
@@ -603,9 +608,13 @@ static enum ipc_partner_search_result find_ipc_partner(struct tcb_t *target,
         *tcb_out = tcb;
         return ipc_partner_found;
     }
-    struct tcb_t *const pager_tcb = find_thread_by_global_id(tcb->pager);
-    if (sending && tcb->state == TS_ACTIVE && pager_tcb != NULL &&
-        pager_tcb->as == target->as)
+    /* L4 X.2 p.23: "The activated thread expects a start message
+     * (MsgTag and two untyped words) from its pager." Only the pager
+     * itself may send the start message -- not just any thread sharing
+     * the pager's address space. The sender's global ID must match the
+     * target's pager field exactly (the pager TCR stores a full global
+     * ID, version bits included). */
+    if (sending && tcb->state == TS_ACTIVE && target->global_id == tcb->pager)
     {
         *tcb_out = tcb;
         return ipc_partner_pager_msg;

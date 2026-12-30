@@ -89,30 +89,25 @@
  *    is timing-dependent (see the case comment and the commit
  *    report).
  *
- * Local-id finding (research result, why no case addresses children by
- * local id): tcb->local_id is set to the UTCB location at create
- * (kern/syscall/thread_control.c: local_id = utcb_location). The
- * framework passes &__utcb + 160 * slot as utcb_location
- * (tests/framework/itest.c, ITEST_UTCB_STRIDE = 160) and __utcb is
- * 512-byte aligned (tests/framework/data.s, .align 9), so the children's
- * genuine local ids are &__utcb+160 and &__utcb+320, whose low 7 bits are
- * 0x20/0x40. L4_is_local_id() (include/l4/thread.h) requires low 7 bits
- * == 0, so a child's genuine local id never dispatches to
- * find_ipc_partner_local -- find_ipc_partner falls through to the global
- * id lookup and reports nonexistent_partner, on any kernel. Moreover
- * L4_local_id_of() is declared in include/l4/thread.h but defined nowhere
- * in lib/l4, so there is no public API to derive a local id from a global
- * id; L4_my_local_id() only yields the caller's own id. The one genuine
- * local id that IS constructible from userspace (the main thread's own,
- * via L4_my_local_id()) belongs to the thread at sibling index 0
- * (as->first_thread, kern/memory.c create_as), which the old
- * double-advance loop examined first -- so it cannot regression-test the
- * double-advance fix either. Per the suite instructions no masked/fake id
- * is forced; local_id_ipc therefore exercises find_ipc_partner_anylocal
- * (L4_ANYLOCALTHREAD) with main + 2 children and the
- * find_ipc_partner_local happy path via the genuine local id the kernel
- * hands to a receiver (in the same address space the `from` out parameter
- * is the sender's UTCB address, and children reply to it).
+ * Local-id machinery (fixed per L4 X.2 p.14/p.66): tcb->local_id is the
+ * UTCB location (kern/syscall/thread_control.c: local_id = utcb_location),
+ * and local IDs are identified by the 6 lowermost bits being 0 -- so every
+ * UTCB address must be 64-byte aligned to be a valid local ID. The kernel
+ * enforces that alignment (L4_UTCB_ALIGN, published in the KIP UtcbInfo
+ * field) and the framework/root place their UTCB slots at a 192-byte
+ * stride (3*64) inside 1024-byte areas, so every in-tree UTCB address is a
+ * genuine, usable local ID. find_ipc_partner_local matches the UTCB
+ * address exactly (the former L4_same_threads >>14 compare collided for
+ * all UTCB addresses within one 16 KiB block) and reports notready -- not
+ * nonexistent -- for an existing thread in the wrong state, mirroring the
+ * global-id path. Same-address-space senders are delivered by local ID
+ * (spec p.66), so receivers can reply to the handed-over `from` directly.
+ * case_local_id_ipc verifies all of this at runtime: children report
+ * their genuine local IDs, main checks L4_is_local_id() accepts them and
+ * that a receive probe against a parked child times out (resolves) instead
+ * of failing with nonexistent_partner, then exchanges request/reply IPC
+ * via L4_ANYLOCALTHREAD where the children reply to the genuine local ID
+ * the kernel handed them.
  *
  * Finite timeout encoding (include/l4/time.h): L4_time_t is
  * { m:10, e:5, point:1 }; the kernel converts a relative timeout to
@@ -682,14 +677,15 @@ static void anylocal_peer_fn(void *arg)
                &from);
 }
 
-/* Substitute for the assigned local-id test (see the header comment for
- * the research finding): with main + 2 children (3 siblings in one
- * address space), exchange request/reply IPC via L4_ANYLOCALTHREAD
- * (find_ipc_partner_anylocal) with each child, where the children reply
- * to the genuine local id the kernel handed them (find_ipc_partner_local
- * happy path). Phase 0 documents at runtime why children cannot be
- * addressed by their genuine local ids. This case does NOT cover the
- * find_ipc_partner_local double-advance fix. */
+/* Local-id IPC case: with main + 2 children (3 siblings in one address
+ * space), phase 0 collects each child's genuine local ID (its UTCB
+ * address) and verifies it is a valid, resolvable local ID --
+ * L4_is_local_id() accepts it and a receive probe against the parked
+ * child fails with a receive-phase timeout (partner exists, not ready),
+ * not nonexistent_partner. Rounds 1+2 then exchange request/reply IPC
+ * via L4_ANYLOCALTHREAD (find_ipc_partner_anylocal) with each child,
+ * where the children reply to the genuine local ID the kernel handed
+ * them (find_ipc_partner_local happy path, exact UTCB-address match). */
 static void case_local_id_ipc(void)
 {
     peer_err[1] = 0;
@@ -713,10 +709,15 @@ static void case_local_id_ipc(void)
         return;
     }
 
-    /* Phase 0: collect each child's genuine local id and document the
-     * finding -- it is the child's UTCB address (L4_global_id_of resolves
-     * it in the shared address space) but fails L4_is_local_id(), so it
-     * cannot be used as an IPC specifier (nonexistent_partner). */
+    /* Phase 0: collect each child's genuine local id and verify the
+     * spec-conformant local-id machinery (L4 X.2 p.14/p.66): the id is
+     * the child's UTCB address, which -- at the framework's 192-byte
+     * slot stride -- is 64-byte aligned, so it IS a valid local id
+     * (low 6 bits 0) and IS usable as an IPC specifier within this
+     * address space. The receive probe below must therefore fail with a
+     * receive-phase TIMEOUT (the child is parked, not sending), not
+     * with nonexistent_partner -- the latter would mean the kernel
+     * still misclassifies or mismatches genuine local ids. */
     for (unsigned slot = 1; slot <= 2; ++slot)
     {
         const L4_thread_id child = slot == 1 ? child_a : child_b;
@@ -731,16 +732,17 @@ static void case_local_id_ipc(void)
         L4_store_mr(1, &lid);
         ITEST_CHECK_MSG(L4_global_id_of(lid) == child,
                         "reported id not sender UTCB");
-        ITEST_CHECK_MSG(!L4_is_local_id(lid),
-                        "child local id passes L4_is_local_id");
+        ITEST_CHECK_MSG(L4_is_local_id(lid),
+                        "child local id fails L4_is_local_id");
         L4_thread_id from2;
         const L4_msg_tag_t t2 = L4_ipc(
             L4_NILTHREAD, lid, L4_timeouts(L4_never, TIMEOUT_50T), &from2);
         ITEST_CHECK_MSG(L4_ipc_failed(t2),
-                        "child local id accepted as specifier");
+                        "receive from parked child unexpectedly succeeded");
         const unsigned err = L4_error_code();
-        ITEST_CHECK_MSG(((err >> 1) & 7) == L4_ipc_error_nonexistent_partner,
-                        "wrong error for child local id");
+        ITEST_CHECK_MSG((err & 1u) == 1u &&
+                            ((err >> 1) & 7u) == L4_ipc_error_timeout,
+                        "local id did not resolve (want recv timeout)");
     }
 
     /* Rounds 1+2: request/reply with each child via L4_ANYLOCALTHREAD.
