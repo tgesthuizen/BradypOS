@@ -27,7 +27,12 @@ Spec format (YAML), all keys optional except where noted:
       - bsh                   #   "<mode>:/<dir>/<output_name>". A plain
       - pl011                 #   string takes the mode from the component's
       # - {prog: bsh, mode: spawn, children: 1}   # INIT_TASK property in the
-                              #   manifest; the map form overrides it.
+                              #   manifest (components whose target sets
+                              #   PRIVILEGED_MAIN default to `privload`);
+                              #   the map form overrides it. Root starts
+                              #   `spawn` entries in a fresh unprivileged
+                              #   address space and `privload` entries inside
+                              #   its own (L4 X.2 p.7 privileged threads).
                               #   `children` is the estimated peak number of
                               #   concurrent child threads (default 0), used
                               #   only for the thread-budget check.
@@ -259,7 +264,14 @@ def resolve_init(spec, manifest, component_dirs):
             fail(f"init entry '{prog}' is not in the spec's components "
                  f"(inittab lines are '<mode>:/<dir>/<output_name>')")
         if mode is None:
-            mode = manifest_components[prog].get("init")
+            comp = manifest_components[prog]
+            if comp.get("privileged"):
+                # Components whose CMake target sets PRIVILEGED_MAIN default
+                # to the `privload` inittab action: root starts them inside
+                # its own address space (L4 X.2 p.7 privileged threads).
+                mode = "privload"
+            else:
+                mode = comp.get("init")
             if mode is None:
                 fail(f"init entry '{prog}' has no 'mode' and the component "
                      f"has no INIT_TASK property in this build")

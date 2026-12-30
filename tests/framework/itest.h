@@ -37,10 +37,13 @@
  *   single-address-space OS), so globals are shared between the main thread
  *   and its children.
  * - Each thread needs its own UTCB. The kernel only accepts UTCB locations
- *   inside the 512-byte UTCB fpage that root assigns to the binary
- *   (syscall_thread_control() checks fpage_contains_object()), so the
- *   framework carves up to ITEST_MAX_THREADS UTCBs of 160 bytes out of the
- *   binary's __utcb page (see framework/data.s).
+ *   inside the UTCB-area fpage that root assigns to the binary
+ *   (syscall_thread_control() checks fpage_contains_object()) and requires
+ *   64-byte alignment (L4_UTCB_ALIGN, so every UTCB address is a valid
+ *   local thread ID per L4 X.2 p.14), so the framework carves up to
+ *   ITEST_MAX_THREADS UTCBs at a 192-byte stride out of the binary's
+ *   1024-byte __utcb area (see framework/data.s; root derives the area
+ *   fpage size from the runtime __utcb alignment, usr/root/exec.c).
  * - Child thread numbers are derived from our own thread number:
  *   child_no = own_no + ITEST_THREAD_NO_STRIDE * slot. Root assigns program
  *   thread numbers sequentially starting at 0x42, so with the stride of 0x40
@@ -63,13 +66,23 @@
 
 enum
 {
-    /* main thread + 2 children; 3 * 160 = 480 <= 512 byte UTCB page */
+    /* main thread + 2 children; slots at stride 192 in the 1024-byte
+     * UTCB area (main +0, children +192/+384; 384+140 <= 1024) */
     ITEST_MAX_THREADS = 3,
     /* child thread number stride, see comment above */
     ITEST_THREAD_NO_STRIDE = 0x40,
     /* bytes of stack per child thread */
     ITEST_CHILD_STACK_SIZE = 1024,
 };
+
+/* UTCB slot stride inside a binary's UTCB area (framework/data.s for
+ * suite binaries, usr/root/data.s for root). 192 = 3*64 keeps every slot
+ * 64-byte aligned, so each UTCB address is a valid local thread ID
+ * (L4 X.2 p.14: low 6 bits 0) and passes the kernel's L4_UTCB_ALIGN
+ * validation. sizeof(L4_utcb_t) is 140 bytes. Exported so suites with
+ * custom threads (itest_kthread) place their UTCBs at the same
+ * 64-aligned offsets. */
+#define ITEST_UTCB_STRIDE 192u
 
 typedef void (*itest_case_fn)(void);
 
@@ -143,6 +156,23 @@ bool itest_thread_delete(unsigned slot);
 /* Called from within a child thread to finish it immediately with the
  * given exit code (instead of returning from its function). */
 __attribute__((noreturn)) void itest_thread_exit(int code);
+
+/* --- root-mediated raw thread ops ----------------------------------------- */
+
+/* Asks root to create `dest` in a FRESH address space with the caller as
+ * pager and scheduler (unprivileged callers may not invoke
+ * ThreadControl/SpaceControl themselves, L4 X.2 §2.4/§2.5). Root picks
+ * the UTCB area from its own page pool and configures the AS (pinned
+ * KIP + UTCB area); on success *utcb_out receives the child's UTCB
+ * address. The caller maps the child's code/stack pages into the AS
+ * itself (map items through the pager-message path) and starts the
+ * child with the pager start protocol. Returns true on success. */
+bool itest_root_thread_create_fresh(L4_thread_id dest, unsigned *utcb_out);
+
+/* Asks root to delete a thread it created for the caller via
+ * itest_root_thread_create_fresh (or the framework's unprivileged
+ * spawn). Returns true on success. */
+bool itest_root_thread_delete(L4_thread_id dest);
 
 /* --- timing helpers ------------------------------------------------------- */
 

@@ -73,15 +73,30 @@ struct as_t
     unsigned ref_count;
     L4_fpage_t utcb_page;
     struct tcb_t *first_thread;
-    /* Privileged address spaces (the root task's AS) run with
-     * CONTROL.nPRIV=0 and keep full hardware access via the MPU
-     * background region; their mappings are not tracked (they need no
-     * regions). All other address spaces run unprivileged and are
-     * restricted to the regions programmed from this list. */
-    bool privileged;
     struct as_mapping mappings[AS_MAX_MAPPINGS];
     unsigned mapping_count;
 };
+
+/* L4 X.2 p.7 (Notation, "Privileged Threads"): "Any thread belonging to
+ * the same address space as one of the initial threads created by the
+ * kernel upon boot-time are treated as privileged." In BradypOS the
+ * initial threads are the kernel threads (as == NULL) and the root
+ * task; the root task's address space is recorded via as_set_initial()
+ * when space_control first assigns it. Privileged address spaces run
+ * with CONTROL.nPRIV=0 and keep full hardware access via the MPU
+ * background region; their mappings are not tracked (they need no
+ * regions). All other address spaces run unprivileged and are
+ * restricted to the regions programmed from their mapping list. This
+ * predicate replaces the former per-AS `privileged` flag with the
+ * spec's definition. */
+bool as_is_privileged(const struct as_t *as);
+/* Records the initial boot-time address space (the root task's AS).
+ * Called from space_control when the root task's AS is created. */
+void as_set_initial(struct as_t *as);
+
+/* L4 X.2 §2 (p.4): the kernel-interface page "can not be unmapped".
+ * Returns true when [base, base + 2^size_log2) overlaps the KIP. */
+bool memory_range_overlaps_kip(unsigned base, unsigned size_log2);
 
 void init_memory();
 /* Creates an address space owned by `owner`, or NULL when the
@@ -106,10 +121,15 @@ struct as_t *create_as(struct tcb_t *owner);
 int as_map(struct as_t *as, unsigned base, unsigned size_log2, unsigned rights,
            struct as_t *mapper_as, unsigned snd_base);
 
-/* Revoke the rights in `revoke` (L4 rwx bits) from all mappings
- * overlapping [base, base + 2^size_log2); entries whose rights drop to
- * zero are removed. Partial overlaps revoke on the whole entry
- * (documented approximation). No-op on privileged address spaces. */
+/* Revoke the rights in `revoke` (L4 rwx bits) from the overlap of
+ * [base, base + 2^size_log2) with all mappings in `as`. Entries fully
+ * contained in the revoke range lose the rights on the whole entry;
+ * entries partially overlapped are split into power-of-two chunks so
+ * that only the overlapping chunks lose the revoked rights (L4 X.2
+ * §4.2). When a split would exceed the MPU region budget or produce
+ * a chunk below the 512-byte minimum fpage size, the entry falls back
+ * to whole-entry bit clearing (safe-direction over-revocation).
+ * No-op on privileged address spaces. */
 void as_revoke(struct as_t *as, unsigned base, unsigned size_log2,
                unsigned revoke);
 
@@ -127,12 +147,12 @@ unsigned as_rights_on(const struct as_t *as, unsigned base, unsigned size_log2);
  * from `source`'s mappings (directly or transitively through the
  * mapper_as provenance chain), instead of scanning all address spaces
  * blindly. `source`'s own entries are revoked only when include_self
- * (control bit f); with f=0 the source AS remains unchanged. The
- * cascade is range-limited to the given fpage (plus whole-entry
- * spillover from the partial-overlap approximation) and terminates
- * because every pass revokes at least one entry (bounded by the total
- * entry count). Orphaned (NULL-mapper) entries are never cascade-
- * revoked. No-op on privileged address spaces. */
+ * (control bit f); with f=0 the source AS remains unchanged. Partial
+ * overlaps are handled by splitting entries into power-of-two chunks
+ * (issue #57). The cascade is range-limited to the given fpage and
+ * terminates because every pass revokes at least one entry (bounded
+ * by the total entry count). Orphaned (NULL-mapper) entries are never
+ * cascade-revoked. No-op on privileged address spaces. */
 void as_unmap_recursive(struct as_t *source, unsigned base, unsigned size_log2,
                         unsigned rights, bool include_self);
 

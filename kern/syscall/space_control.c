@@ -55,62 +55,18 @@ void syscall_space_control()
         return;
     }
 
-    /* Space control configures address spaces (KIP/UTCB areas and,
-     * below, the mappings recorded for them). With the MPU those
-     * mappings are protection-relevant, so reconfiguring a LIVE address
-     * space stays privileged-only (root configures every AS it creates).
-     *
-     * Self-service exception (L4 X.2 specifies no authorization for
-     * SpaceControl; BradypOS adds boundaries only where the MPU makes
-     * address spaces protection domains): an unprivileged PAGER may
-     * initialize the address space of a thread it created -- either a
-     * still-unassigned thread (as == NULL, the thread_control
-     * dest==space_specifier path) or one whose AS exists but has no
-     * UTCB area yet (a retried, previously failed initialization). This
-     * is what lets a pager resolve pagefaults with map-item replies: the
-     * faulter must live in a DIFFERENT address space than the pager
-     * (a same-AS map is a spec no-op), and creating that space needs
-     * space_control. The caller gains nothing it did not already have:
-     * the fresh AS is unprivileged, the KIP area is pinned to the
-     * kernel's own KIP fpage (checked above), and the UTCB area must
-     * lie inside memory the caller could map itself (rights-bounded
-     * below). Joining, leaving or reconfiguring existing address spaces
-     * remains privileged-only. */
-    const bool privileged_caller = caller->as == NULL || caller->as->privileged;
-    if (!privileged_caller)
+    /* L4 X.2 p.47 marks SpaceControl [Privileged Systemcall]: only
+     * privileged threads -- members of an initial thread's address
+     * space (spec p.7) -- may configure address spaces. The former
+     * unprivileged self-service exception (a documented deviation)
+     * is removed: unprivileged pagers get their children's
+     * fresh address spaces configured by root through the
+     * ROOT_THREAD_CREATE protocol (usr/root/spawn.c) instead. */
+    if (!as_is_privileged(caller->as))
     {
-        const bool unassigned_or_uninitialized =
-            target_thread->as == NULL ||
-            (target_thread->as->utcb_page.raw == 0 &&
-             !target_thread->as->privileged);
-        if (!unassigned_or_uninitialized || target_thread == get_root_tcb() ||
-            L4_thread_no(target_thread->global_id) < L4_USER_THREAD_START ||
-            !L4_same_threads(target_thread->pager, caller->global_id))
-        {
-            sp[THREAD_CTX_STACK_R0] = 0;
-            caller->utcb->error = L4_error_no_privilege;
-            return;
-        }
-        /* The UTCB area is mapped with fixed R|W rights regardless of
-         * the rights bits the caller encoded (UTCBs must be writable),
-         * so bound it to memory the caller could map itself: the fpage
-         * must be well-formed (as_map re-checks) and fully covered by a
-         * single mapping of the caller's own address space carrying at
-         * least R|W. This keeps the fixed-rights mapping from becoming
-         * a backdoor for mapping peripherals or flash R|W into a fresh
-         * AS. */
-        const unsigned utcb_base = L4_address(utcb_area);
-        const unsigned utcb_size_log2 = L4_size_log2(utcb_area);
-        if (utcb_size_log2 < 9 || utcb_size_log2 > 31 ||
-            (utcb_base & ((1u << utcb_size_log2) - 1)) != 0 ||
-            utcb_base + (1u << utcb_size_log2) < utcb_base ||
-            (as_rights_on(caller->as, utcb_base, utcb_size_log2) &
-             (L4_readable | L4_writable)) != (L4_readable | L4_writable))
-        {
-            sp[THREAD_CTX_STACK_R0] = 0;
-            caller->utcb->error = L4_error_utcb_area;
-            return;
-        }
+        sp[THREAD_CTX_STACK_R0] = 0;
+        caller->utcb->error = L4_error_no_privilege;
+        return;
     }
 
     if (target_thread->as == NULL)
@@ -128,12 +84,17 @@ void syscall_space_control()
         /* create_as heads the new AS's sibling list with the target
          * thread and clears its sibling links. */
         new_as->utcb_page = L4_nilpage;
-        /* The root task's address space is privileged: its threads run
-         * with CONTROL.nPRIV=0 and keep full hardware access via the
-         * MPU background region (the root task is the trusted init and
-         * must write freshly allocated pages before mapping them into
-         * children). All other address spaces run unprivileged. */
-        new_as->privileged = target_thread == get_root_tcb();
+        /* L4 X.2 p.7: threads belonging to the initial boot-time
+         * address space are privileged. The root task is an initial
+         * thread, so its AS is recorded as the initial AS
+         * (as_is_privileged() in kern/memory.c, replacing the former
+         * per-AS flag); its threads run with CONTROL.nPRIV=0 and keep
+         * full hardware access via the MPU background region (the root
+         * task is the trusted init and must write freshly allocated
+         * pages before mapping them into children). All other address
+         * spaces run unprivileged. */
+        if (target_thread == get_root_tcb())
+            as_set_initial(new_as);
         target_thread->as = new_as;
     }
 

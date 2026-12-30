@@ -1,4 +1,5 @@
 #include "exec.h"
+#include "config.h"
 #include "memory.h"
 #include "variables.h"
 #include <l4/ipc.h>
@@ -7,7 +8,69 @@
 #include <l4/time.h>
 #include <l4/utcb.h>
 #include <libelf.h>
+#include <stdbool.h>
 #include <string.h>
+
+/* ----- privileged-spawn UTCB blocks -------------------------------------
+ *
+ * A program started via a `privload` inittab line or a ROOT_PRIVLOAD
+ * request runs as a thread inside ROOT's own address space -- per L4
+ * X.2 p.7 its threads are then privileged, which is what lets trusted
+ * test suites invoke ThreadControl/SpaceControl directly. Its UTCB must
+ * lie inside root's UTCB area: root's 2048-byte area (usr/root/data.s)
+ * holds root (+0), the romfs server (+192) and two privileged-spawn
+ * blocks at +384 and +960. Each block reserves three 192-byte slots
+ * (stride 192 = 3*64 keeps every slot 64-byte aligned so each UTCB
+ * address is a valid local thread ID per L4 X.2 p.14 and passes the
+ * kernel's L4_UTCB_ALIGN validation): the main's UTCB plus the +192/+384
+ * child slots the test framework derives from the main's relocated UTCB
+ * address (ITEST_UTCB_STRIDE, ITEST_MAX_THREADS = 3 in
+ * tests/framework/). Two blocks cover the in-tree images (the
+ * sequential test driver holds one block for its whole lifetime and
+ * runs one suite at a time); a privileged spawn beyond that is refused
+ * cleanly. */
+#define ROOT_PRIV_BLOCK_OFFSET 384u
+#define ROOT_PRIV_BLOCK_STRIDE 576u /* 3 slots * 192 bytes */
+#define ROOT_PRIV_BLOCK_COUNT 2
+
+static L4_thread_id priv_block_tid[ROOT_PRIV_BLOCK_COUNT];
+
+/* Find a free privileged-spawn block, or -1 when all are in use. The
+ * block is only committed to the table once the thread has started:
+ * load_executable runs on root's single thread, so no concurrent
+ * allocation can race the scan, and a failed load simply leaves the
+ * block free. */
+static int priv_block_find_free(void)
+{
+    for (unsigned i = 0; i < ROOT_PRIV_BLOCK_COUNT; ++i)
+        if (priv_block_tid[i] == L4_NILTHREAD)
+            return (int)i;
+    return -1;
+}
+
+/* Release the privileged-spawn block when the privileged main exits
+ * (called from root.c on ROOT_EXIT_NOTIFY). */
+void root_privileged_slot_release(L4_thread_id tid)
+{
+    for (unsigned i = 0; i < ROOT_PRIV_BLOCK_COUNT; ++i)
+        if (priv_block_tid[i] == tid)
+        {
+            priv_block_tid[i] = L4_NILTHREAD;
+            return;
+        }
+}
+
+/* True when `tid` is a thread root started via a privload (inittab line
+ * or ROOT_PRIVLOAD request) that is still alive. Root honors
+ * ROOT_PRIVLOAD requests only from such requesters: privilege
+ * delegations flow from the inittab's privload lines as a capability. */
+bool root_thread_is_privileged(L4_thread_id tid)
+{
+    for (unsigned i = 0; i < ROOT_PRIV_BLOCK_COUNT; ++i)
+        if (priv_block_tid[i] == tid)
+            return true;
+    return false;
+}
 
 struct root_elf_load_state
 {
@@ -153,7 +216,7 @@ static const struct driver_mmio driver_mmios[] = {
     {"pl011", 0x4001c000u, 14}, /* PADS_BANK0 + atomic aliases, RW + XN */
 };
 
-static const char *path_basename(const char *path)
+const char *path_basename(const char *path)
 {
     const char *base = path;
     for (const char *p = path; *p != '\0'; ++p)
@@ -188,12 +251,30 @@ static int send_map_item(L4_thread_id program_id, struct L4_map_item item)
  * `path` is the program's romfs path, used to select driver-specific
  * MMIO mappings.
  *
+ * When `privileged` is set (privload inittab line or ROOT_PRIVLOAD
+ * request), the thread is created inside ROOT's own address space instead of
+ * a fresh one: per L4 X.2 p.7 it is then a privileged thread. No
+ * space_control and no map items are needed -- map/grant items to a
+ * privileged receiver are spec no-ops and the MPU background region (or
+ * full access without an MPU) covers the loaded image. The thread's UTCB
+ * is the main slot of a free privileged-spawn block in root's UTCB area,
+ * passed to the program as the r0 word of
+ * the pager start protocol.
+ *
  * All pages allocated for the program (RW segment pages via
  * elf_alloc_rw) are recorded under the program's thread id and reclaimed
  * on every failure path below; on success they are reclaimed when the
  * program exits (root.c, ROOT_EXIT_NOTIFY). */
-L4_thread_id load_executable(unsigned char *elf_base, const char *path)
+L4_thread_id load_executable(unsigned char *elf_base, const char *path,
+                             bool privileged)
 {
+    int priv_block = -1;
+    if (privileged)
+    {
+        priv_block = priv_block_find_free();
+        if (priv_block < 0)
+            return L4_NILTHREAD;
+    }
     const L4_thread_id program_id = L4_global_id(next_thread_no++, 1);
     // Load ELF file
     enum
@@ -233,6 +314,25 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path)
         return L4_NILTHREAD;
     }
 
+    /* Privileged spawns run inside root's own address space, so their
+     * UTCB must lie inside root's UTCB area: use the main slot of the
+     * free privileged-spawn block (root at +0, romfs server at +192;
+     * block layout above). The address is handed to the program as the
+     * r0 word of the pager start protocol below. */
+    if (privileged)
+        utcb = (unsigned)&__utcb + ROOT_PRIV_BLOCK_OFFSET +
+               (unsigned)priv_block * ROOT_PRIV_BLOCK_STRIDE;
+
+    /* UTCB area fpage size for the new address space: multi-slot
+     * binaries (the test framework) declare a 1024-byte aligned __utcb
+     * area (tests/framework/data.s .align 10, which also raises the rw
+     * PT_LOAD p_align so the runtime address keeps the alignment);
+     * single-UTCB binaries are 512-aligned. Derive the fpage log2 from
+     * the runtime address -- both sizes contain a slot-0 UTCB, and the
+     * larger one is required for the framework's child slots at
+     * +192/+384 (ITEST_UTCB_STRIDE). */
+    const unsigned utcb_area_log2 = ((utcb & 0x3FFu) == 0) ? 10 : 9;
+
     /* Pager start protocol layout (must match the kernel's
      * pager_start_thread() in kern/syscall/ipc.c and the entry points):
      * the thread starts with SP = mr[2]; the kernel writes the exception
@@ -243,8 +343,12 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path)
      * words, i.e. at [&__sp - 8, &__sp) -- directly below &__sp, inside
      * the program's stack area.
      *
-     * None of those writes may overlap the program's 512-byte UTCB area
-     * [__utcb, __utcb + 512): for binaries whose __sp coincides with
+     * None of those writes may overlap the program's UTCB area
+     * [__utcb, __utcb + 512) -- the lower 512 bytes, which contain the
+     * main thread's slot-0 UTCB of every in-tree binary (child slots of
+     * the test framework live at +192/+384 and are started by the
+     * framework itself, not through load_executable): for binaries
+     * whose __sp coincides with
      * __utcb (all newlib programs via lib/newlib-bradypos/data.S, and
      * usr/pl011 / usr/bsh when their .bss lands 512-aligned) a write at
      * [&__sp] would hit the UTCB's first word -- global_id, which
@@ -265,19 +369,37 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path)
     }
 
     // Create thread
-    if (L4_thread_control(program_id, program_id, my_thread_id, my_thread_id,
-                          (void *)utcb) == 0)
+    if (privileged)
+    {
+        /* Join root's own address space (space specifier = root). The
+         * create path does not initialize the UTCB, so re-invoke
+         * thread-control on the now-existing thread: the modify path
+         * calls write_utcb() and fills in global_id, pager, ... (same
+         * two-step as the test framework's spawn). */
+        if (L4_thread_control(program_id, my_thread_id, my_thread_id,
+                              my_thread_id, (void *)utcb) == 0 ||
+            L4_thread_control(program_id, my_thread_id, my_thread_id,
+                              my_thread_id, (void *)utcb) == 0)
+        {
+            mem_reclaim_owner(program_id);
+            return L4_NILTHREAD;
+        }
+    }
+    else if (L4_thread_control(program_id, program_id, my_thread_id,
+                               my_thread_id, (void *)utcb) == 0)
     {
         mem_reclaim_owner(program_id);
         return L4_NILTHREAD;
     }
     unsigned old_ctrl;
-    if (L4_space_control(program_id, 0,
-                         L4_fpage_add_rights(
-                             L4_fpage_log2((unsigned)the_kip, 10), L4_readable),
-                         L4_fpage_add_rights(L4_fpage_log2(utcb, 9),
-                                             L4_readable | L4_writable),
-                         L4_NILTHREAD, &old_ctrl) == 0)
+    if (!privileged &&
+        L4_space_control(
+            program_id, 0,
+            L4_fpage_add_rights(L4_fpage_log2((unsigned)the_kip, 10),
+                                L4_readable),
+            L4_fpage_add_rights(L4_fpage_log2(utcb, utcb_area_log2),
+                                L4_readable | L4_writable),
+            L4_NILTHREAD, &old_ctrl) == 0)
     {
         L4_thread_control(program_id, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
                           (void *)-1);
@@ -289,43 +411,51 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path)
     // load_executable runs on the root thread, where L4_my_utcb() returns
     // &__utcb (see root.c), so these helpers address the same mr[]
     // registers as the direct __utcb accesses below.
-    const int map_item_idx = 1 + root_state.map_count * 2;
-    struct L4_map_item item;
-    L4_store_map_item(map_item_idx, &item);
-    item.c = 0;
-    L4_load_map_item(map_item_idx, &item);
-    __utcb.mr[0] =
-        (L4_msg_tag_t){
-            .u = 0, .t = root_state.map_count * 2, .flags = 0, .label = 1}
-            .raw;
     L4_thread_id from;
-    L4_msg_tag_t answer_tag =
-        L4_ipc(program_id, L4_NILTHREAD,
-               L4_timeouts(L4_zero_time, L4_zero_time), &from);
-    if (L4_ipc_failed(answer_tag))
+    L4_msg_tag_t answer_tag;
+    if (!privileged)
     {
-        L4_thread_control(program_id, L4_NILTHREAD, L4_NILTHREAD, L4_NILTHREAD,
-                          (void *)-1);
-        mem_reclaim_owner(program_id);
-        return L4_NILTHREAD;
+        const int map_item_idx = 1 + root_state.map_count * 2;
+        struct L4_map_item item;
+        L4_store_map_item(map_item_idx, &item);
+        item.c = 0;
+        L4_load_map_item(map_item_idx, &item);
+        __utcb.mr[0] =
+            (L4_msg_tag_t){
+                .u = 0, .t = root_state.map_count * 2, .flags = 0, .label = 1}
+                .raw;
+        answer_tag = L4_ipc(program_id, L4_NILTHREAD,
+                            L4_timeouts(L4_zero_time, L4_zero_time), &from);
+        if (L4_ipc_failed(answer_tag))
+        {
+            L4_thread_control(program_id, L4_NILTHREAD, L4_NILTHREAD,
+                              L4_NILTHREAD, (void *)-1);
+            mem_reclaim_owner(program_id);
+            return L4_NILTHREAD;
+        }
     }
 
     /* Map MMIO pages for known device drivers (before the thread
      * starts, so its regions are complete at the first context
-     * switch). */
-    const char *const name = path_basename(path);
-    for (unsigned i = 0; i < sizeof(driver_mmios) / sizeof(driver_mmios[0]);
-         ++i)
+     * switch). Privileged spawns need no MMIO windows: their address
+     * space is root's, which keeps full hardware access via the MPU
+     * background region. */
+    if (!privileged)
     {
-        if (strcmp(name, driver_mmios[i].name) != 0)
-            continue;
-        const struct L4_map_item mmio_item = L4_map_item(
-            L4_fpage_add_rights(
-                L4_fpage_log2(driver_mmios[i].base, driver_mmios[i].size_log2),
-                L4_readable | L4_writable),
-            driver_mmios[i].base);
-        if (send_map_item(program_id, mmio_item) != 0)
-            return L4_NILTHREAD;
+        const char *const name = path_basename(path);
+        for (unsigned i = 0; i < sizeof(driver_mmios) / sizeof(driver_mmios[0]);
+             ++i)
+        {
+            if (strcmp(name, driver_mmios[i].name) != 0)
+                continue;
+            const struct L4_map_item mmio_item = L4_map_item(
+                L4_fpage_add_rights(L4_fpage_log2(driver_mmios[i].base,
+                                                  driver_mmios[i].size_log2),
+                                    L4_readable | L4_writable),
+                driver_mmios[i].base);
+            if (send_map_item(program_id, mmio_item) != 0)
+                return L4_NILTHREAD;
+        }
     }
 
     // Pager start protocol, start the thread
@@ -344,5 +474,7 @@ L4_thread_id load_executable(unsigned char *elf_base, const char *path)
         mem_reclaim_owner(program_id);
         return L4_NILTHREAD;
     }
+    if (privileged)
+        priv_block_tid[priv_block] = program_id;
     return program_id;
 }
