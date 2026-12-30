@@ -17,6 +17,36 @@ programs.
 - `usr/root`: Source code for the init process
 - `boot`: Directory of the boot loader
 
+## Commit strategy
+
+Every commit MUST be clang-format clean before it is committed -- no
+exceptions. Mis-formatted code turns the `check-formatting` CI gate red
+on every push and pull request and blocks merging, so formatting is
+part of committing, not an optional cleanup afterwards:
+
+- Format the C sources/headers you changed, then verify the WHOLE tree
+  exactly like CI does, before every commit and every push:
+
+  ```sh
+  # one-time: the pinned formatter. CI pins clang-format 23.1.8 (pip
+  # wheel); the distro apt version formats some files differently and
+  # gives false results, so do not use it.
+  python3 -m venv /tmp/cf && /tmp/cf/bin/pip install clang-format==23.1.8
+
+  # format the files you changed
+  /tmp/cf/bin/clang-format -i <changed files...>
+
+  # verify the whole tree the way CI does -- must print "passed"
+  CLANG_FORMAT=/tmp/cf/bin/clang-format sh scripts/check-clang-format.sh
+  ```
+
+- If `scripts/check-clang-format.sh` lists any file as NOT FORMATTED,
+  the commit is not ready: run the formatter, review the diff, and only
+  then commit. Never push with a red format check.
+- Formatting fixes are whitespace-only by construction; confirm with
+  `git diff -w` (empty output means pure formatting) and keep them in
+  their own commit when they are not part of the change being made.
+
 ## MPU support (PMSAv6)
 
 The kernel enforces address-space protection with the RP2040 Cortex-M0+
