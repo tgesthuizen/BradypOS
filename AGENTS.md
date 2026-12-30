@@ -47,6 +47,18 @@ part of committing, not an optional cleanup afterwards:
   `git diff -w` (empty output means pure formatting) and keep them in
   their own commit when they are not part of the change being made.
 
+## Source comments
+
+Comments in source files must be self-contained and must NOT reference
+the development platform: no issue-tracker numbers ("issue #52"), no
+pull-request numbers, no forge or CI-system names. State the technical
+rationale directly -- what the code does, why, and which L4 X.2 section
+or hardware-manual page mandates it. History and discussion belong in
+commit messages and the tracker, not in the source. The rule applies to
+references a change newly introduces; pre-existing references in
+untouched comments are left alone (cleaning those up is a separate,
+deliberate change).
+
 ## MPU support (PMSAv6)
 
 The kernel enforces address-space protection with the RP2040 Cortex-M0+
