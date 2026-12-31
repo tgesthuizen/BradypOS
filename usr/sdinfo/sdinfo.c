@@ -21,6 +21,7 @@
 #include <l4/schedule.h>
 #include <l4/thread.h>
 #include <l4/utcb.h>
+#include <root.h>
 #include <service.h>
 #include <stddef.h>
 #include <string.h>
@@ -32,8 +33,6 @@
 /* Bounded wait for services, in yield iterations. SD card init over
  * SPI can take a second or more on real hardware. */
 #define SERVICE_WAIT_YIELDS 100000u
-
-extern L4_utcb_t __utcb;
 
 static L4_thread_id term_service;
 static L4_thread_id sd0_service;
@@ -338,14 +337,40 @@ int main(void)
     return 0;
 }
 
+/* Exit path: notify root (which forwards the exit code to the spawning
+ * shell via ROOT_EXIT_NOTIFY and reclaims our pages), then park
+ * forever. We must NOT delete ourselves -- root frees our stack pages
+ * as part of the reclaim (same pattern as tests/itest_driver.c). */
+static void program_exit(int code)
+{
+    const L4_thread_id pager = L4_my_utcb()->t_pager;
+    if (pager != L4_NILTHREAD)
+    {
+        L4_set_msg_tag((L4_msg_tag_t){
+            .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY});
+        L4_load_mr(1, (unsigned)code);
+        L4_thread_id from;
+        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time),
+               &from);
+    }
+    /* Park without burning CPU until root deletes us (blocked receive
+     * from ourselves; nobody ever sends to us). */
+    while (1)
+    {
+        L4_thread_id park_from;
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
+               L4_timeouts(L4_never, L4_never), &park_from);
+    }
+}
+
 /* Program entry point, same ABI as bsh: SP points at {utcb, got}. */
 __attribute__((naked)) void _start(void)
 {
     asm volatile("pop {r0, r1}\n\t"
                  "movs r9, r1\n\t"
-                 "movs r2, #0\n\t"
-                 "movs lr, r2\n\t"
                  "bl %c[main]\n\t"
+                 /* main's return value is in r0 — pass it to exit. */
+                 "bl %c[program_exit]\n\t"
                  :
-                 : [main] ""(main));
+                 : [main] ""(main), [program_exit] ""(program_exit));
 }
