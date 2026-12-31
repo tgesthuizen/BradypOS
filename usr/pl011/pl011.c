@@ -156,6 +156,10 @@ enum pl011_int_bits
 {
     PL011_INT_RIM = 4,  /* receive interrupt (RX FIFO at/above trigger) */
     PL011_INT_TXIM = 5, /* transmit interrupt (TX FIFO at/below half) */
+    PL011_INT_RTIM = 6, /* receive timeout (FIFO non-empty, no data for
+                          * 32-bit period) -- catches sporadic single
+                          * keystrokes that don't reach the RX trigger
+                          * level */
 };
 
 enum pl011_parity
@@ -309,9 +313,20 @@ static void uart_init(uint32_t baud)
         (1 << PL011_CR_EN) | (1 << PL011_CR_TXE) | (1 << PL011_CR_RXE);
 
     /* Clear any pending interrupt status, then unmask the RX interrupt
-     * only (see the file header for why TXIM stays masked). */
+     * and the receive timeout interrupt (see the file header for why
+     * TXIM stays masked). */
     *uart_reg(PL011_UARTICR) = 0x7ff;
-    *uart_reg(PL011_UARTIMSC) = 1 << PL011_INT_RIM;
+
+    /* Set RX FIFO trigger to the minimum (1/8 full = 2 bytes for the
+     * 16-byte FIFO). The reset default is 1/2 full (8 bytes), which
+     * means single keystrokes never reach the trigger level and sit
+     * in the FIFO until 8 accumulate. Combined with the receive
+     * timeout interrupt below, even a single character is serviced
+     * promptly. */
+    *uart_reg(PL011_UARTIFLS) = 0x00;
+
+    *uart_reg(PL011_UARTIMSC) =
+        (1 << PL011_INT_RIM) | (1 << PL011_INT_RTIM);
 }
 
 static bool uart_is_readable()
