@@ -293,11 +293,25 @@ static uint32_t spi_compute_dividers(uint32_t target_hz, uint32_t *cpsdvsr_out,
 
 /* Set the SPI clock speed. Disables the SSP, programs the clock
  * prescale register (CPSDVSR) and the serial clock rate (SCR) field
- * of CR0, then re-enables the SSP. Returns the actual frequency. */
+ * of CR0, then re-enables the SSP. Returns the actual frequency.
+ *
+ * If the computed dividers match the current register values the
+ * rate is unchanged: skip the disable/re-enable cycle entirely.
+ * Toggling SSE when nothing changed is not a no-op -- the PL022
+ * stops mid-frame on disable and resumes on re-enable, and any
+ * bytes sitting in the TX FIFO are clocked out onto the bus. After
+ * an aborted transfer those stale bytes would corrupt the card's
+ * state. */
 static uint32_t spi_set_speed(uint32_t target_hz)
 {
     uint32_t cpsdvsr, scr;
     uint32_t actual_hz = spi_compute_dividers(target_hz, &cpsdvsr, &scr);
+
+    const uint32_t cur_cpsdvsr = mmio_read32((uintptr_t)spi_reg(SSP_CPSR));
+    const uint32_t cur_scr =
+        (mmio_read32((uintptr_t)spi_reg(SSP_CR0)) >> SSP_CR0_SCR_LOW) & 0xffu;
+    if (cur_cpsdvsr == cpsdvsr && cur_scr == scr)
+        return actual_hz; /* rate unchanged -- leave the SSP alone */
 
     /* Disable SSP while changing clock configuration */
     mmio_clear32((uintptr_t)spi_reg(SSP_CR1), 1 << SSP_CR1_SSE);
@@ -397,7 +411,18 @@ static void spi_service_irq(void)
     mmio_write32((uintptr_t)spi_reg(SSP_ICR),
                  (1u << SSP_INT_RTIM) | (1u << SSP_INT_RORIM));
 
-    if (xfer.rx_pos >= xfer.len && xfer.tx_pos >= xfer.len)
+    /* Complete or abort the transfer.
+     *
+     * On a receive overrun (xfer.error != 0) bytes were irrecoverably
+     * lost: the RP2040 PL022 FIFOs are only 8 entries deep (RP2040
+     * datasheet §4.4), and if IRQ delivery latency ever exceeds the
+     * time to fill the RX FIFO, the tail of the transfer is dropped.
+     * Waiting for the lost bytes would deadlock forever -- the TX
+     * FIFO is already empty so no more clock edges (and no more RX
+     * bytes) will ever come. Abort immediately and reply with the
+     * error so the client can retry. */
+    if (xfer.error != 0 ||
+        (xfer.rx_pos >= xfer.len && xfer.tx_pos >= xfer.len))
     {
         /* Transfer complete (or aborted by an overrun): mask all
          * sources and return to idle. The main loop detects the
@@ -410,6 +435,10 @@ static void spi_service_irq(void)
     spi_update_interrupt_mask();
 }
 
+/* Defined below; forward-declared for spi_start_transfer()'s stale-RX
+ * flush. */
+static void spi_wait_idle(void);
+
 /* Kick off an asynchronous full-duplex transfer of the len bytes
  * the kernel has already copied into ipc_buffer. Saves the client
  * thread id for the completion reply, primes the TX FIFO, and
@@ -417,6 +446,18 @@ static void spi_service_irq(void)
  * reply is sent from the main loop when the transfer completes. */
 static void spi_start_transfer(L4_thread_id client, size_t len)
 {
+    /* Flush any stale data left in the RX FIFO by a previous aborted
+     * transfer. When a transfer is aborted due to a receive overrun,
+     * the SSP may still have been clocking when interrupts were
+     * masked, leaving unread bytes in the RX FIFO. If not flushed,
+     * the next transfer would read this stale data as its response.
+     * Wait for the SSP to go idle first so no new bytes arrive
+     * mid-flush. The RX FIFO is at most 8 entries (RP2040 datasheet
+     * §4.4), so the drain loop is inherently bounded. */
+    spi_wait_idle();
+    while (mmio_read32((uintptr_t)spi_reg(SSP_SR)) & (1 << SSP_SR_RNE))
+        (void)mmio_read32((uintptr_t)spi_reg(SSP_DR));
+
     xfer.state = SPI_XFER_TRANSFERRING;
     xfer.client = client;
     xfer.len = len;
