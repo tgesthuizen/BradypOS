@@ -307,7 +307,11 @@ static uint32_t spi_set_speed(uint32_t target_hz)
     uint32_t cpsdvsr, scr;
     uint32_t actual_hz = spi_compute_dividers(target_hz, &cpsdvsr, &scr);
 
-    const uint32_t cur_cpsdvsr = mmio_read32((uintptr_t)spi_reg(SSP_CPSR));
+    /* SSPCPSR is an 8-bit register; mask the read to avoid comparing
+     * garbage in the reserved upper 24 bits against the computed
+     * divider, which would defeat the unchanged-rate skip below. */
+    const uint32_t cur_cpsdvsr =
+        mmio_read32((uintptr_t)spi_reg(SSP_CPSR)) & 0xffu;
     const uint32_t cur_scr =
         (mmio_read32((uintptr_t)spi_reg(SSP_CR0)) >> SSP_CR0_SCR_LOW) & 0xffu;
     if (cur_cpsdvsr == cpsdvsr && cur_scr == scr)
@@ -379,25 +383,32 @@ static void spi_update_interrupt_mask(void)
 }
 
 /* Service the SPI interrupt: drain the RX FIFO, refill the TX FIFO,
- * clear the edge-triggered interrupt sources, and recompute the
- * interrupt mask. When the last RX byte has been drained the
- * transfer is complete: all interrupt sources are masked and the
- * state returns to SPI_XFER_IDLE so the main loop sends the reply.
+ * check for receive overrun, clear the receive-timeout interrupt,
+ * and recompute the interrupt mask. When the last RX byte has been
+ * drained the transfer is complete: all interrupt sources are masked
+ * and the state returns to SPI_XFER_IDLE so the main loop sends the
+ * reply.
+ *
+ * Overrun detection race (the bug that caused silent byte loss and
+ * deadlock): RORIS in SSPRIS is STICKY -- once an overrun occurs it
+ * stays set until explicitly cleared via SSPICR. The old code read
+ * SSPMIS, drained, then cleared RORIM. An overrun firing between the
+ * status read and the clear was silently discarded: error stayed 0
+ * and the driver waited forever for bytes that would never arrive.
+ *
+ * The fix: NEVER clear RORIM here. Check the sticky RORIS bit after
+ * draining; if set, the transfer is aborted with EIO and all
+ * interrupts are masked, so the still-asserted RORIS cannot storm
+ * the IRQ line. RORIM is cleared only at the next transfer start
+ * (spi_start_transfer), by which time the driver is idle and no
+ * race is possible. RTIM is still cleared here -- it is also sticky
+ * and would storm the IRQ line if left set with RTIM unmasked.
  *
  * Runs only in thread mode (called from the main loop upon receiving
  * an IRQ message), never in interrupt context -- the kernel delivers
  * IRQs as IPC messages. */
 static void spi_service_irq(void)
 {
-    const uint32_t mis = mmio_read32((uintptr_t)spi_reg(SSP_MIS));
-
-    /* Receive overrun: the RX FIFO overflowed because bytes were not
-     * drained fast enough. The transfer data is corrupt; record the
-     * error and let the completion check below finish the transfer
-     * so the client gets an error reply instead of hanging. */
-    if (mis & (1u << SSP_INT_RORIM))
-        xfer.error = EIO;
-
     /* Drain whatever the RX FIFO holds, then refill the TX FIFO.
      * Both loops are bounded by the FIFO status flags and never
      * spin. */
@@ -405,11 +416,20 @@ static void spi_service_irq(void)
     if (xfer.tx_pos < xfer.len)
         spi_fill_tx_fifo();
 
-    /* Clear the edge-triggered sources (RTIM, RORIM). TXIM and RXIM
-     * are level-sensitive and deassert on their own once the FIFO
-     * levels move out of the trigger band. */
-    mmio_write32((uintptr_t)spi_reg(SSP_ICR),
-                 (1u << SSP_INT_RTIM) | (1u << SSP_INT_RORIM));
+    /* Check the STICKY raw overrun status AFTER draining. Any
+     * overrun since the last transfer start (or since the last
+     * check, if the transfer was not aborted) is caught here --
+     * there is no read-clear race because RORIS is never cleared
+     * in this function. */
+    if (mmio_read32((uintptr_t)spi_reg(SSP_RIS)) & (1u << SSP_INT_RORIM))
+        xfer.error = EIO;
+
+    /* Clear ONLY the receive-timeout interrupt. RORIM is deliberately
+     * left set (see the comment above); it is cleared at the next
+     * transfer start. TXIM and RXIM are level-sensitive and deassert
+     * on their own once the FIFO levels move out of the trigger
+     * band. */
+    mmio_write32((uintptr_t)spi_reg(SSP_ICR), 1u << SSP_INT_RTIM);
 
     /* Complete or abort the transfer.
      *

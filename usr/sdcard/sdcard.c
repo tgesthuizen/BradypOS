@@ -40,23 +40,15 @@ enum
 
     SD_BLOCK_SIZE = 512,
 
-    /* SPI clock frequencies. The spec mandates 100-400 kHz until the
-     * card is initialized; 25 MHz is the mandatory maximum operating
-     * frequency afterwards. */
-    /* SPI clock frequencies. The spec mandates 100-400 kHz until the
-     * card is initialized; 25 MHz is the mandatory maximum operating
-     * frequency afterwards.
-     *
-     * Both rates are deliberately set to 200 kHz, well below the spec
-     * maximums. The RP2040 PL022 TX/RX FIFOs are only 8 entries deep
-     * (datasheet §4.4). The SPI driver is interrupt-driven: each IRQ
-     * delivery (kernel ISR + PendSV + context switch + driver wakeup)
-     * has a latency of tens of microseconds. The RX FIFO must not
-     * fill within that latency or bytes are irrecoverably lost
-     * (overrun). At 200 kHz one byte takes 40us -- 8 bytes take
-     * 320us, which init transfers have shown to be sufficient.
-     * Higher data rates overflow the FIFO; the rate can be raised
-     * once the driver gains DMA support. */
+    /* SPI clock frequencies. Both init and data run at 200 kHz --
+     * the highest rate at which the interrupt-driven SPI driver
+     * reliably keeps up with the RP2040's 8-entry PL022 FIFOs
+     * (datasheet §4.4). At 200 kHz the RX FIFO takes 320us to fill,
+     * which exceeds the kernel's IRQ delivery latency (ISR + PendSV
+     * + context switch + driver wakeup). Higher rates (tested: 1 MHz
+     * = 64us fill, 5 MHz = 12.8us fill) overflow the FIFO and lose
+     * bytes. Raising the rate requires DMA support in the SPI driver
+     * so the RX FIFO is drained without CPU involvement. */
     SD_SPI_INIT_HZ = 200000,
     SD_SPI_DATA_HZ = 200000,
 
