@@ -10,6 +10,24 @@
  *   TEST <suite>.<case> FAIL <detail>
  *   ITEST-DONE <suite> <passed> <failed>
  *
+ * Host-side trigger/check lines (printed by suites through the term
+ * service and intercepted in handleLine -- guest test binaries never
+ * touch hardware themselves):
+ *   ITEST-FEED <hexbyte> [<delay>]   feed one byte into UART0 RX
+ *   ITEST-PEND <irq> [<delay>]       pend an external IRQ line
+ *   ITEST-EXPECT-TX <hexbyte>        arm a UART0 TX output check: the
+ *                                    runner reports a synthetic case
+ *                                    "expect_tx_<hex>" for the running
+ *                                    suite -- PASS as soon as the byte
+ *                                    appears in the subsequent TX
+ *                                    output, FAIL at the suite's
+ *                                    ITEST-DONE when it never does.
+ *                                    Synthetic (host-reported) results
+ *                                    are excluded from the guest's
+ *                                    ITEST-DONE count comparison, since
+ *                                    the guest cannot know host-side
+ *                                    verdicts.
+ *
  * The runner exits as soon as every suite listed in the manifest has
  * printed its ITEST-DONE line:
  *   exit 0  all expected cases passed          (prints "ALL TESTS PASSED")
@@ -177,6 +195,35 @@ const pendingFeeds: { byte: number; at: number }[] = [];
  * `at`. */
 const pendingPends: { irq: number; at: number }[] = [];
 
+/* Host-side UART0 TX verification, armed via the ITEST-EXPECT-TX magic
+ * line (see handleLine): each entry watches the subsequent TX output
+ * for one byte. When the byte appears, the runner reports a synthetic
+ * TEST line for the derived case `expect_tx_<hex>` (from the onByte
+ * handler); when the suite reports ITEST-DONE without the byte ever
+ * appearing, the synthetic case is reported FAIL. */
+interface TxCheck {
+  byte: number;
+  found: boolean;
+  suite: string;
+  testCase: string;
+}
+const pendingTxChecks: TxCheck[] = [];
+
+/* Cases whose TEST lines are reported by the runner itself (the
+ * ITEST-EXPECT-TX synthetic cases), as "${suite}.${case}" keys. The
+ * guest cannot know host-side verdicts, so these are excluded from the
+ * ITEST-DONE count comparison -- the guest's counts cover only the
+ * cases it reports itself. */
+const syntheticResults = new Set<string>();
+
+/* Suite the runner most recently heard from (ITEST-CASES / TEST /
+ * ITEST-DONE line). The sequential driver runs one suite at a time, so
+ * this is the suite any host-trigger line printed in between
+ * (ITEST-EXPECT-TX) belongs to; null only before the first suite line
+ * (a late ITEST-EXPECT-TX after a suite's ITEST-DONE is caught by the
+ * st.done guard in that branch). */
+let currentSuiteContext: string | null = null;
+
 function getSuite(name: string): SuiteState {
   let st = suites.get(name);
   if (!st) {
@@ -184,6 +231,24 @@ function getSuite(name: string): SuiteState {
     suites.set(name, st);
   }
   return st;
+}
+
+/** Reports a host-verified case result (ITEST-EXPECT-TX) through the
+ * normal TEST-line path, marked synthetic so the ITEST-DONE count
+ * comparison can exclude it (the guest cannot know host-side
+ * verdicts). */
+function emitSyntheticTest(
+  suite: string,
+  testCase: string,
+  verdict: 'PASS' | 'FAIL',
+  detail?: string,
+): void {
+  syntheticResults.add(`${suite}.${testCase}`);
+  handleLine(
+    detail !== undefined
+      ? `TEST ${suite}.${testCase} ${verdict} ${detail}`
+      : `TEST ${suite}.${testCase} ${verdict}`,
+  );
 }
 
 function handleLine(line: string) {
@@ -243,8 +308,51 @@ function handleLine(line: string) {
     } else {
       mcu.core.setInterrupt(irq, true);
     }
+  } else if ((m = line.match(/^ITEST-EXPECT-TX ([0-9a-fA-F]{2})$/))) {
+    // Host-side verification trigger (used by itest_shell): watch the
+    // subsequent UART0 TX output for one specific byte and report a
+    // synthetic case `expect_tx_<hex>` for the running suite -- PASS as
+    // soon as the byte appears in the output (see the onByte handler),
+    // FAIL when the suite reports ITEST-DONE without it ever appearing.
+    // This verifies the TX direction of the same UART0 wiring that
+    // ITEST-FEED drives in the RX direction: guest test binaries never
+    // touch hardware themselves, so only the host can observe what the
+    // pl011 driver actually wrote to UARTDR.
+    //
+    // The expected byte must not be confusable with protocol output:
+    // suites use non-printable bytes (a printable byte could
+    // false-match protocol lines like "TEST ... PASS") and never
+    // 0x0a/0x0d (line framing; pl011 expands '\n' to "\r\n" on the
+    // wire, and every protocol line ends with '\n').
+    const byte = parseInt(m[1], 16);
+    const testCase = `expect_tx_${m[1].toLowerCase()}`;
+    if (currentSuiteContext === null) {
+      problems.push('ITEST-EXPECT-TX outside any running suite');
+    } else if (byte === 0x0a || byte === 0x0d) {
+      problems.push(`ITEST-EXPECT-TX byte 0x${m[1]} is a line-framing byte`);
+    } else {
+      const suite = currentSuiteContext;
+      const st = getSuite(suite);
+      if (st.done) {
+        problems.push(
+          `ITEST-EXPECT-TX for suite ${suite} after its ITEST-DONE`,
+        );
+      } else if (
+        st.results.has(testCase) ||
+        pendingTxChecks.some((c) => c.suite === suite && c.testCase === testCase)
+      ) {
+        problems.push(`duplicate ITEST-EXPECT-TX for ${suite}.${testCase}`);
+      } else {
+        // Auto-announce the derived case so evaluate() expects a result
+        // for it (the guest cannot announce host-verified cases
+        // itself).
+        st.cases.push(testCase);
+        pendingTxChecks.push({ byte, found: false, suite, testCase });
+      }
+    }
   } else if ((m = line.match(/^ITEST-CASES (\S+)((?: \S+)*)$/))) {
     const suite = m[1];
+    currentSuiteContext = suite;
     const st = getSuite(suite);
     if (!expectedSuites.includes(suite))
       problems.push(`unexpected suite ${suite} (not in manifest)`);
@@ -264,6 +372,7 @@ function handleLine(line: string) {
     st.announced = true;
   } else if ((m = line.match(/^TEST (\S+)\.(\S+) (PASS|FAIL)(?: (.*))?$/))) {
     const [, suite, testCase, verdict, detail] = m;
+    currentSuiteContext = suite;
     const st = getSuite(suite);
     if (!st.announced)
       problems.push(`TEST line for suite ${suite} that never announced cases`);
@@ -288,12 +397,39 @@ function handleLine(line: string) {
     const st = getSuite(suite);
     if (st.done) problems.push(`suite ${suite} reported ITEST-DONE twice`);
     st.done = true;
-    const passed = [...st.results.values()].filter((v) => v === 'PASS').length;
-    const failed = [...st.results.values()].filter((v) => v === 'FAIL').length;
+    // Resolve the host-side TX checks (ITEST-EXPECT-TX) armed for this
+    // suite: a check whose byte never appeared in the UART0 TX output
+    // is reported as a synthetic FAIL (a byte that did appear was
+    // already reported PASS from the onByte handler).
+    for (let i = pendingTxChecks.length - 1; i >= 0; i--) {
+      const check = pendingTxChecks[i];
+      if (check.suite !== suite) continue;
+      pendingTxChecks.splice(i, 1);
+      if (!check.found) {
+        emitSyntheticTest(
+          suite,
+          check.testCase,
+          'FAIL',
+          `expected TX byte 0x${check.byte.toString(16).padStart(2, '0')} never observed on UART0 TX`,
+        );
+      }
+    }
+    // The guest's ITEST-DONE counts cover only the cases it reports
+    // itself; host-reported (synthetic) results are excluded from the
+    // comparison.
+    const countResults = (verdict: 'PASS' | 'FAIL') =>
+      [...st.results.entries()].filter(
+        ([c, v]) => v === verdict && !syntheticResults.has(`${suite}.${c}`),
+      ).length;
+    const passed = countResults('PASS');
+    const failed = countResults('FAIL');
     if (passed !== parseInt(passedStr, 10) || failed !== parseInt(failedStr, 10))
       problems.push(
         `suite ${suite} ITEST-DONE counts (${passedStr}/${failedStr}) do not match observed results (${passed}/${failed})`,
       );
+    // Note: currentSuiteContext deliberately still names this suite --
+    // a late ITEST-EXPECT-TX is caught by the st.done guard in the
+    // ITEST-EXPECT-TX branch above.
   }
   // All other UART output (boot banner, shell prompt, ...) is ignored.
 }
@@ -313,6 +449,18 @@ loadHex(
 let lineBuf = '';
 mcu.uart[0].onByte = (value: number) => {
   process.stdout.write(new Uint8Array([value]));
+  // Host-side TX verification (ITEST-EXPECT-TX): check the raw output
+  // byte against the armed checks BEFORE line processing, so bytes
+  // that are no protocol line (e.g. non-printable test bytes) are
+  // verified too. A match is reported immediately as a synthetic PASS;
+  // checks whose byte never appears are failed at the suite's
+  // ITEST-DONE (see handleLine).
+  for (const check of pendingTxChecks) {
+    if (!check.found && value === check.byte) {
+      check.found = true;
+      emitSyntheticTest(check.suite, check.testCase, 'PASS');
+    }
+  }
   const ch = String.fromCharCode(value);
   if (ch === '\n') {
     handleLine(lineBuf);

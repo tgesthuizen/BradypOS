@@ -112,6 +112,7 @@ UTCB from its stack pointer, like `usr/root` does.
 | `itest_ipc` | `ping_pong`, `nonexistent_partner` | IPC message transfer (tag + untyped words) in both directions, sender id reporting, blocking/rendezvous, error paths |
 | `itest_alarm` | `clock_advances`, `clock_monotonic` | SysTick-driven system clock and the `SYS_SYSTEM_CLOCK` syscall |
 | `itest_irq` | `attach_detach`, `irq_wait_semantics`, `deliver_to_handler`, `no_delivery_to_wrong_thread` | Userspace IRQ handling (attach/detach/unmask via `SYS_PROCESSOR_CONTROL`, IRQ pseudo-thread-id receives, kernel-as-sender IRQ message delivery) and the interrupt-driven idling pl011 driver; see below |
+| `itest_shell` | `single_byte_input`, `sporadic_single_bytes`, `term_output_path`, `echo_roundtrip` (plus host-verified `expect_tx_01`..`expect_tx_04`) | Shell input/echo path: single-byte UART0 RX delivery through the idling pl011 driver, sporadic single bytes with delayed feeds, the TERM_WRITE -> UART TX output path (host-verified via `ITEST-EXPECT-TX`), and the TERM_READ -> TERM_WRITE round trip bsh's readline() echo relies on; see below |
 
 ### The IRQ suite (`itest_irq`) and the `ITEST-FEED` host trigger
 
@@ -143,6 +144,45 @@ and could consume fed bytes. The kernel's unregistered-IRQ ISR path
 an IRQ firing while its registration is simultaneously absent would
 require either test-binary hardware access or deleting the pl011
 driver the suite reports through.
+
+### The shell suite (`itest_shell`) and the `ITEST-EXPECT-TX` host check
+
+`tests/itest_shell.c` is the regression net for the shell input/echo
+path: the pl011 sporadic-input fix (UARTIFLS RX FIFO trigger level +
+receive-timeout interrupt unmask) and the bsh readline() echo fix. It
+uses the same host-fed UART0 RX model as `itest_irq` (`ITEST-FEED`,
+including the delayed-feed form) plus a second host trigger,
+`ITEST-EXPECT-TX <hexbyte>`: the runner watches the subsequent UART0
+TX output for that byte and reports a synthetic case `expect_tx_<hex>`
+for the running suite -- PASS as soon as the byte appears on the wire,
+FAIL at the suite's ITEST-DONE when it never does. Only the host can
+observe what the driver actually wrote to UARTDR, so TX verification
+is inherently host-side; synthetic (host-reported) results are excluded
+from the guest's ITEST-DONE count comparison because the guest cannot
+know host-side verdicts. Suites must arm checks with non-printable
+bytes that are neither `'\n'` nor `'\r'`, so a match cannot
+false-trigger on protocol output (printable ASCII only) or disturb the
+runner's line framing. Like `itest_irq`, the suite is deliberately only
+in `tests/dist/sequential.yaml`, not `itest.yaml` (bsh/shterm would
+consume the fed bytes).
+
+Emulator limitation, verified against the rp2040js UART model
+(`src/peripherals/uart.ts`): the STOCK emulator implements only the RX
+interrupt (RIM, IMSC bit 4) and TXINTR -- `feedByte()` sets the RX
+interrupt status unconditionally and neither UARTIFLS nor the
+receive-timeout interrupt (RTIM, bit 6) is modeled. In the emulator
+the suite therefore catches RIM-dropped-from-UARTIMSC, IRQ-attach,
+FIFO-drain, TERM_READ/TERM_WRITE and TX-path regressions; the
+UARTIFLS-trigger/RTIM half of the pl011 fix is only observable on real
+PL011 hardware, where the same binary fails cleanly (bounded timeouts)
+without a serial source, or against an rp2040js with
+`tests/emulator/rp2040js-uart-ifls-rtim.patch` applied (see "Host-side
+end-to-end shell test" below -- note that the patch changes `feedByte()`
+semantics, so the feed-based suites' bounded waits may need review
+before running THEM against the patched emulator). bsh itself is not in
+the test image; `echo_roundtrip` verifies the exact TERM_READ ->
+TERM_WRITE round trip the fixed readline() echo performs, with the
+echoed byte verified on the wire by the host.
 
 ### The libc-integration suite (`itest_libc`)
 
@@ -262,6 +302,136 @@ installing `patch(1)` via apt when missing) and then runs
 `tests/run-integration-tests.sh --mpu --no-build` off the shared build
 tree — see the "Run MPU integration tests" step in
 `.github/workflows/build-integration-tests.yaml`.
+
+## Host-side end-to-end shell test (default distribution)
+
+`tests/emulator/run-e2e-shell-test.ts` (driven by
+`tests/run-integration-tests.sh --shell-e2e`) boots the **default**
+distribution (`dist/default.yaml`: kernel + root + shterm + bsh +
+pl011, init entries bsh + pl011 -- no guest test suites) and tests the
+shell input/echo path entirely from the host. It exists to catch, in
+one emulator run:
+
+- the **PL011 UARTIFLS/RTIM sporadic-input bug** (fixed on main by
+  commit `adec5e135`: the driver now writes UARTIFLS=0x00 and unmasks
+  RTIM, IMSC bit 6, in addition to RXIM, bit 4), and
+- the **bsh missing-echo bug** (fixed by commit `d5e829c60`:
+  `readline()` echoes received characters via `term_write()`).
+
+It is deliberately **host-side**: with bsh running, bsh is the
+term-service consumer, so a guest test binary would compete with bsh
+for fed bytes (the same reason `itest_irq`/`itest_shell` are kept out
+of `tests/dist/itest.yaml`).
+
+### The emulator patch (`tests/emulator/rp2040js-uart-ifls-rtim.patch`)
+
+The stock rp2040js 1.4.4 UART model (`src/peripherals/uart.ts`) sets
+the RX interrupt unconditionally in `feedByte()` and does not model
+UARTIFLS or RTIM at all, so the sporadic-input bug is invisible in the
+emulator. The patch (precedent: `tests/emulator/rp2040js-mpu.patch`)
+teaches the model, per the PL011 TRM (ARM DDI0183G, `docs/pl011_uart.pdf`):
+
+- a **16-byte RX FIFO** (the stock model used 32); `feedByte()` pushes
+  into it, reading UARTDR pops from it, and UARTFR.RXFE/RXFF reflect
+  the fill level;
+- **UARTIFLS** (offset 0x034, reset value **0x12** -- both trigger
+  selects at half-full): RXIFLSEL is bits **5:3**, TXIFLSEL bits 2:0
+  (TRM table 3-13). The RX interrupt (RIM, raw status bit 4) is
+  level-sensitive: asserted while the fill level is **>=** the trigger
+  (2/4/8/12/14 bytes for 1/8, 1/4, 1/2, 3/4, 7/8 full; reserved
+  encodings clamp to 7/8). `feedByte()` no longer sets RIM
+  unconditionally;
+- **RTIM** (receive timeout, raw status bit 6): when the RX FIFO is
+  non-empty and no new data arrives for a **32-bit period**, RTIM is
+  asserted. The period is derived from the programmed baud rate
+  (32 bit periods; ~278 us at 115200 baud) and can be overridden from
+  the host via `uart.rtimTimeoutNanosOverride`. It is implemented with
+  a simulation-clock alarm (`rp2040.clock.createAlarm`), so it also
+  fires while the CPU is idle in WFI -- the runner's WFI fast-forward
+  ticks the clock to the alarm, exactly like the systick. Receiving a
+  byte or reading the FIFO restarts the period; reading UARTDR or
+  writing the RT bit of UARTICR clears the interrupt;
+- the TX path is unchanged.
+
+The patch also ships `test-uart-ifls-rtim.ts` (11 unit tests of the
+model: register semantics, trigger levels, level-sensitive RIM, RTIM
+assert/clear/restart, baud-derived timeout). It was type-checked but
+not executed during patch authoring -- run it to confirm:
+
+```sh
+# one-time: prepare a patched rp2040js (inside the emulator image or a
+# local rp2040js 1.4.4 checkout); run from the repository root so the
+# relative patch path resolves
+cp -r /workdir/rp2040js-1.4.4 /tmp/rpjs-uart       # or your local checkout
+patch -d /tmp/rpjs-uart -p1 < tests/emulator/rp2040js-uart-ifls-rtim.patch
+# sanity: the patch's own unit tests (NOT run during authoring)
+cd /tmp/rpjs-uart && npx tsx test-uart-ifls-rtim.ts # 11 UART IFLS/RTIM tests
+npx vitest run                                      # existing rp2040js tests
+
+# run the e2e shell test against the patched emulator (from the
+# repository root; the repo is mounted at the same path inside the
+# container because the runner script is passed by absolute path)
+ITEST_EMULATOR_CMD="docker run --rm \
+  --entrypoint /workdir/rp2040js-1.4.4/node_modules/.bin/tsx \
+  -v /tmp/rpjs-uart:/workdir/rp2040js-1.4.4:ro \
+  -v $PWD:$PWD:ro \
+  rp2040js-emulator:1.4.4" \
+  tests/run-integration-tests.sh --shell-e2e
+```
+
+Alternatively bake the patch into an image and point `EMULATOR_IMAGE`
+at it:
+
+```sh
+docker run --name rpjs-uart \
+  -v "$PWD/tests/emulator/rp2040js-uart-ifls-rtim.patch:/tmp/uart.patch:ro" \
+  --entrypoint bash rp2040js-emulator:1.4.4 -c \
+  'patch -d /workdir/rp2040js-1.4.4 -p1 --forward --batch < /tmp/uart.patch'
+docker commit rpjs-uart rp2040js-emulator:1.4.4-uart
+docker rm rpjs-uart
+EMULATOR_IMAGE=rp2040js-emulator:1.4.4-uart tests/run-integration-tests.sh --shell-e2e
+```
+
+### What the runner checks
+
+The runner (`tests/emulator/run-e2e-shell-test.ts`) waits for the bsh
+prompt on UART0 TX -- detected as the line-anchored sequence `"\n> "`
+because the boot motd ASCII art (`dist/motd.txt`) contains `"> "`
+mid-line -- then reports these cases through the usual ITEST line
+protocol (emitted by the runner itself; no guest suite exists in this
+image):
+
+| suite | case | what it proves |
+|-------|------|----------------|
+| `itest_hwconfig` | `uartifls` | host bus read of UARTIFLS (0x40034034): the whole 6-bit trigger-select field must be 0 (the fixed driver writes 0x00). Fails for the reset default 0x12 (half-full RX trigger) and -- with 0xffffffff -- on a stock emulator that does not model the register at all |
+| `itest_hwconfig` | `uartimsc_rxim` | UARTIMSC (0x40034038) bit 4 (RXIM) unmasked |
+| `itest_hwconfig` | `uartimsc_rtim` | UARTIMSC bit 6 (RTIM) unmasked -- without it single keystrokes below the RX trigger are never serviced |
+| `itest_bsh_echo` | `prompt_seen` | bsh booted and printed its prompt (precondition for everything below) |
+| `itest_bsh_echo` | `echo_single_byte` | host feeds one byte (0x41, 'A') via `mcu.uart[0].feedByte()` and waits for the echo on UART0 TX. With the bug + the patch: 1 byte does not reach the half-full trigger (8) and RTIM is masked, so the byte sits in the FIFO and no echo ever appears -> FAIL. With the fix: 1 byte still does not fire RIM (trigger is now 2), but RTIM fires after 32 bit periods, the driver drains the FIFO, bsh reads and echoes -> PASS. Also catches the bsh echo bug (received but never echoed -> FAIL) |
+| `itest_bsh_echo` | `command_roundtrip` | host feeds `'\r'` and waits for bsh to execute the line "A" and print `Invalid command` -- proves the full input -> line buffer -> parse -> output path |
+
+Exit codes follow the runner contract (0 pass, 1 case failure,
+2 timeout/boot failure/deadlock, 3 emulator fault) and every exit
+prints the `DISTRIBUTION RESULT:` verdict line.
+
+Expected outcomes:
+
+| emulator | pl011 driver | result |
+|----------|--------------|--------|
+| stock rp2040js | fixed (main) | `uartifls` FAILs (register reads 0xffffffff -- model missing); echo passes vacuously (stock `feedByte()` interrupts unconditionally) -- run stays red, apply the patch |
+| patched | buggy (pre-`adec5e135`) | `uartifls` + `uartimsc_rtim` FAIL (reset 0x12 / RTIM masked) and `echo_single_byte` FAILs (byte stuck in the FIFO) -- the bug is caught |
+| patched | fixed (main) | all 6 cases PASS |
+
+Caveat: the patch changes `feedByte()` semantics (no more
+unconditional RX interrupt), so the feed-based guest suites
+(`itest_irq`, `itest_shell`) must NOT be run against the patched
+emulator without reviewing their bounded waits -- a single fed byte is
+now delivered via RTIM after up to ~32 bit periods (~278 us at
+115200 baud) instead of immediately (e.g. `itest_shell`'s
+`READ_DEADLINE_TICKS` budget). The default CI runs stay on the stock
+emulator; `--shell-e2e` is not yet wired into
+`.github/workflows/build-integration-tests.yaml` (mirror the "Run MPU
+integration tests" step, applying this patch after the standard run).
 
 ## IPC payload test distribution
 

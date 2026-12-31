@@ -37,6 +37,11 @@ components:
     # itest.yaml because the concurrent distribution runs bsh/shterm,
     # which also read from the term service and could consume fed bytes.
     - itest_irq
+    # itest_shell needs the host runner's ITEST-FEED (UART0 RX feed) and
+    # ITEST-EXPECT-TX (UART0 TX observation) magic lines; deliberately
+    # NOT in itest.yaml for the same reason as itest_irq (bsh/shterm
+    # would consume the fed bytes nondeterministically).
+    - itest_shell
 init:
   - pl011
   - itest_driver
@@ -55,3 +60,4 @@ suites:
   - itest_kthread
   - itest_kipc
   - itest_irq
+  - itest_shell

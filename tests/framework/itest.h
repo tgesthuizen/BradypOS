@@ -123,6 +123,14 @@ void itest_print_hex_line(const char *prefix, unsigned value);
  * Used by suites that verify interrupt-driven RX (itest_irq); ordinary
  * suites only write. */
 int itest_term_read(void *buf, unsigned size);
+/* Writes `size` raw bytes at `buf` to the term service (pl011) via the
+ * TERM_WRITE protocol, WITHOUT the newline framing itest_print_line()
+ * adds, using the same chunked-write client logic as the framework's
+ * own output path. Exposed for suites that verify the UART TX path
+ * byte-exactly (itest_shell): the host runner observes the raw bytes on
+ * the wire and checks them via its ITEST-EXPECT-TX magic line. Returns
+ * true when the server accepted all bytes. */
+bool itest_term_write(const void *buf, unsigned size);
 /* Sends `size` bytes at `buf` to the term-protocol server `server`
  * (include/term.h TERM_WRITE protocol) using the same client logic as the
  * framework's own output path: chunked writes, and on a 0-byte reply

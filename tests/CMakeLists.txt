@@ -91,7 +91,8 @@ set(ITEST_BINARIES
   itest_kthread
   itest_kipc
   itest_mpu
-  itest_irq)
+  itest_irq
+  itest_shell)
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()

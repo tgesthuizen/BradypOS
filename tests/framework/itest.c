@@ -315,6 +315,19 @@ void itest_print_hex_line(const char *prefix, unsigned value)
     itest_print_line(line_buf);
 }
 
+/* Raw TERM_WRITE client (include/term.h protocol): sends `size` bytes
+ * at `buf` to the term service without itest_print_line()'s newline
+ * framing, via the same chunked-write client logic as the framework's
+ * own output path. Exposed so suites can verify the UART TX path
+ * byte-exactly (itest_shell); see itest.h. */
+bool itest_term_write(const void *buf, unsigned size)
+{
+    ensure_term_service();
+    if (L4_is_nil_thread(term_service))
+        return false;
+    return term_write_to(term_service, (const char *)buf, size);
+}
+
 /* TERM_READ client (include/term.h protocol): posts a string-item
  * acceptor over `buf`, requests up to `size` bytes and returns the
  * number of bytes the driver copied into `buf` (0 when its RX ring was

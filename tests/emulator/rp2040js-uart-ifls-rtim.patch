@@ -1,0 +1,454 @@
+diff -ruN a/src/peripherals/uart.ts b/src/peripherals/uart.ts
+--- a/src/peripherals/uart.ts	2026-12-31 14:16:20.418287662 +0100
++++ b/src/peripherals/uart.ts	2026-12-31 14:16:20.419044059 +0100
+@@ -1,3 +1,4 @@
++import { IAlarm } from '../clock/clock.js';
+ import { RP2040 } from '../rp2040.js';
+ import { FIFO } from '../utils/fifo.js';
+ import { DREQChannel } from './dma.js';
+@@ -9,6 +10,7 @@
+ const UARTFBRD = 0x28;
+ const UARTLCR_H = 0x2c;
+ const UARTCR = 0x30;
++const UARTIFLS = 0x34;
+ const UARTIMSC = 0x38;
+ const UARTIRIS = 0x3c;
+ const UARTIMIS = 0x40;
+@@ -38,6 +40,28 @@
+ // Interrupt bits
+ const UARTTXINTR = 1 << 5;
+ const UARTRXINTR = 1 << 4;
++const UARTRTINTR = 1 << 6;
++
++/**
++ * UARTIFLS reset value (PL011 TRM DDI0183G, register summary and
++ * section 3.3.9): both FIFO trigger selects reset to the half-way mark
++ * (RXIFLSEL=0b010 in bits 5:3, TXIFLSEL=0b010 in bits 2:0), i.e. 0x12.
++ */
++const UARTIFLS_RESET = 0x12;
++
++/**
++ * RX FIFO trigger levels in bytes for the 16-byte PL011 FIFO, indexed by
++ * UARTIFLS.RXIFLSEL (bits 5:3): 1/8, 1/4, 1/2, 3/4 and 7/8 full
++ * (2, 4, 8, 12, 14 bytes). Encodings 0b101-0b111 are reserved per the
++ * TRM; they clamp to the nearest defined level (7/8 full).
++ */
++const RX_TRIGGER_LEVELS = [2, 4, 8, 12, 14, 14, 14, 14];
++
++/**
++ * Fallback receive-timeout period in nanoseconds, used when no baud
++ * divisor has been programmed yet: 32 bit periods at 9600 baud.
++ */
++const DEFAULT_RTIM_TIMEOUT_NANOS = 3333333;
+ 
+ export interface IUARTDMAChannels {
+   rx: DREQChannel;
+@@ -47,15 +71,32 @@
+ export class RPUART extends BasePeripheral implements Peripheral {
+   private ctrlRegister = RXE | TXE;
+   private lineCtrlRegister = 0;
+-  private rxFIFO = new FIFO(32);
++  /** RX FIFO, 16 bytes deep like the real PL011 (the stock model used 32). */
++  private rxFIFO = new FIFO(16);
++  /** UARTIFLS: FIFO trigger levels (reset 0x12, see UARTIFLS_RESET). */
++  private iflsRegister = UARTIFLS_RESET;
+   private interruptMask = 0;
+   private interruptStatus = 0;
+   private intDivisor = 0;
+   private fracDivisor = 0;
++  /**
++   * Receive-timeout alarm. When the RX FIFO has been non-empty for a
++   * full timeout period without new data arriving, the alarm callback
++   * asserts RTIM (UARTRTINTR) in the raw interrupt status.
++   */
++  private readonly rtimAlarm: IAlarm;
+ 
+   public onByte?: (value: number) => void;
+   public onBaudRateChange?: (baudRate: number) => void;
+ 
++  /**
++   * Receive-timeout (RTIM) period override in nanoseconds. 0 (default)
++   * derives the period from the programmed baud rate: 32 bit periods,
++   * as specified by the PL011 TRM (section 2.8.4). Host-side tests can
++   * set a positive value to override the derived period.
++   */
++  public rtimTimeoutNanosOverride = 0;
++
+   constructor(
+     rp2040: RP2040,
+     name: string,
+@@ -63,6 +104,7 @@
+     readonly dreq: IUARTDMAChannels,
+   ) {
+     super(rp2040, name);
++    this.rtimAlarm = rp2040.clock.createAlarm(() => this.onReceiveTimeout());
+   }
+ 
+   get enabled() {
+@@ -116,6 +158,67 @@
+     return (this.rxFIFO.full ? RXFF : 0) | (this.rxFIFO.empty ? RXFE : 0) | TXFE;
+   }
+ 
++  /** RX FIFO trigger level in bytes, from UARTIFLS.RXIFLSEL (bits 5:3). */
++  private get rxTriggerLevel() {
++    return RX_TRIGGER_LEVELS[(this.iflsRegister >>> 3) & 0x7];
++  }
++
++  /**
++   * Receive-timeout period in nanoseconds: the override when set,
++   * otherwise 32 bit periods at the programmed baud rate (bit period =
++   * 16 * baudDivider / clkPeri seconds), falling back to
++   * DEFAULT_RTIM_TIMEOUT_NANOS when no divisor is programmed.
++   */
++  private get receiveTimeoutNanos() {
++    if (this.rtimTimeoutNanosOverride > 0) {
++      return this.rtimTimeoutNanosOverride;
++    }
++    if (this.baudDivider) {
++      return (32 * 16 * this.baudDivider * 1e9) / this.rp2040.clkPeri;
++    }
++    return DEFAULT_RTIM_TIMEOUT_NANOS;
++  }
++
++  /**
++   * Re-evaluates the level-sensitive receive interrupt (RIM, raw status
++   * bit 4): asserted while the RX FIFO fill level is at or above the
++   * UARTIFLS RX trigger level, deasserted below it.
++   */
++  private updateRxInterrupt() {
++    if (this.rxFIFO.itemCount >= this.rxTriggerLevel) {
++      this.interruptStatus |= UARTRXINTR;
++    } else {
++      this.interruptStatus &= ~UARTRXINTR;
++    }
++  }
++
++  /**
++   * (Re)arms the receive-timeout alarm when the RX FIFO is non-empty and
++   * cancels it when the FIFO is empty. Both receiving a byte and reading
++   * the FIFO restart the timeout period (PL011 TRM section 2.8.4), so
++   * this is called from feedByte() and the UARTDR read path.
++   */
++  private updateRtimAlarm() {
++    if (this.rxFIFO.empty) {
++      this.rtimAlarm.cancel();
++    } else {
++      this.rtimAlarm.schedule(this.receiveTimeoutNanos);
++    }
++  }
++
++  /**
++   * Receive-timeout alarm handler: the RX FIFO has stayed non-empty for
++   * a full timeout period with no new data. Asserts RTIM in the raw
++   * interrupt status; the interrupt line fires only when RTIM is
++   * unmasked in UARTIMSC (checkInterrupts).
++   */
++  private onReceiveTimeout() {
++    if (!this.rxFIFO.empty) {
++      this.interruptStatus |= UARTRTINTR;
++    }
++    this.checkInterrupts();
++  }
++
+   checkInterrupts() {
+     // TODO We should actually implement a proper FIFO for TX
+     this.interruptStatus |= UARTTXINTR;
+@@ -124,8 +227,12 @@
+ 
+   feedByte(value: number) {
+     this.rxFIFO.push(value);
+-    // TODO check if the FIFO has reached the threshold level
+-    this.interruptStatus |= UARTRXINTR;
++    // RIM is level-sensitive: it is asserted only when the fill level
++    // reaches the UARTIFLS RX trigger (the stock model set it
++    // unconditionally on every fed byte).
++    this.updateRxInterrupt();
++    // New data restarts the receive-timeout period.
++    this.updateRtimAlarm();
+     this.checkInterrupts();
+   }
+ 
+@@ -133,11 +240,12 @@
+     switch (offset) {
+       case UARTDR: {
+         const value = this.rxFIFO.pull();
+-        if (!this.rxFIFO.empty) {
+-          this.interruptStatus |= UARTRXINTR;
+-        } else {
+-          this.interruptStatus &= ~UARTRXINTR;
+-        }
++        // Reading the holding register clears the receive-timeout
++        // interrupt (PL011 TRM section 2.8.4); a fresh timeout period
++        // starts when data remains in the FIFO.
++        this.interruptStatus &= ~UARTRTINTR;
++        this.updateRxInterrupt();
++        this.updateRtimAlarm();
+         this.checkInterrupts();
+         return value;
+       }
+@@ -151,6 +259,8 @@
+         return this.lineCtrlRegister;
+       case UARTCR:
+         return this.ctrlRegister;
++      case UARTIFLS:
++        return this.iflsRegister;
+       case UARTIMSC:
+         return this.interruptMask;
+       case UARTIRIS:
+@@ -206,6 +316,15 @@
+         }
+         break;
+ 
++      case UARTIFLS:
++        // Only the six trigger-select bits are implemented.
++        this.iflsRegister = value & 0x3f;
++        // The new trigger level takes effect immediately for the
++        // level-sensitive RX interrupt.
++        this.updateRxInterrupt();
++        this.checkInterrupts();
++        break;
++
+       case UARTIMSC:
+         this.interruptMask = value & 0x7ff;
+         this.checkInterrupts();
+@@ -213,6 +332,11 @@
+ 
+       case UARTICR:
+         this.interruptStatus &= ~this.rawWriteValue;
++        if (this.rawWriteValue & UARTRTINTR) {
++          // Clearing RTIM while data is still pending re-arms the
++          // timeout so the condition can re-assert after a fresh period.
++          this.updateRtimAlarm();
++        }
+         this.checkInterrupts();
+         break;
+ 
+diff -ruN a/test-uart-ifls-rtim.ts b/test-uart-ifls-rtim.ts
+--- a/test-uart-ifls-rtim.ts	1970-01-01 01:00:00.000000000 +0100
++++ b/test-uart-ifls-rtim.ts	2026-12-31 14:21:12.211815104 +0100
+@@ -0,0 +1,225 @@
++/**
++ * Verification script for the PL011 UARTIFLS / RTIM emulation added to
++ * rp2040js 1.4.4 by tests/emulator/rp2040js-uart-ifls-rtim.patch
++ * (BradypOS). Architecture reference: ARM DDI0183G (PL011 TRM), sections
++ * 2.8.4 (receive timeout interrupt), 3.3.9 (UARTIFLS), 3.3.10-3.3.12
++ * (UARTIMSC/UARTRIS/UARTMIS).
++ *
++ * Run from the patched tree root:
++ *
++ *   cd /tmp/rpjs-uart && npx tsx test-uart-ifls-rtim.ts
++ *
++ * Node.js >= 18 is required. If node is not installed on the host, run
++ * the script inside the rp2040js-emulator:1.4.4 docker image the tree
++ * was extracted from (it ships node + the repo's node_modules; note the
++ * image's entrypoint is `npm start`, so it must be overridden):
++ *
++ *   docker run --rm --entrypoint npx -v /tmp/rpjs-uart:/uart -w /uart \
++ *     rp2040js-emulator:1.4.4 tsx test-uart-ifls-rtim.ts
++ *
++ * The script instantiates RP2040 + SimulationClock directly and drives
++ * mcu.uart[0] (feedByte / register reads / writes) plus clock.tick()
++ * to fire the receive-timeout alarm. It never executes guest
++ * instructions, so it is fully deterministic.
++ *
++ * NOTE: this script was type-checked (tsc --noEmit) but NOT executed
++ * during patch authoring; run it to confirm the model behaves as
++ * documented here.
++ */
++import assert from 'node:assert/strict';
++import { SimulationClock } from './src/clock/simulation-clock.js';
++import { RP2040 } from './src/rp2040.js';
++
++/* UART0 register offsets (bus base 0x40034000) */
++const UARTDR = 0x000;
++const UARTFR = 0x018;
++const UARTIBRD = 0x024;
++const UARTFBRD = 0x028;
++const UARTIFLS = 0x034;
++const UARTIMSC = 0x038;
++const UARTRIS = 0x03c;
++const UARTMIS = 0x040;
++const UARTICR = 0x044;
++
++/* Interrupt bits */
++const RXIM = 1 << 4;
++const TXIM = 1 << 5;
++const RTIM = 1 << 6;
++
++/* UARTFR bits */
++const RXFE = 1 << 4;
++
++const UART0_IRQ = 20;
++
++/** Deterministic receive-timeout period used by most tests (100 us). */
++const RTIM_OVERRIDE_NANOS = 100_000;
++
++function freshUart() {
++  const clock = new SimulationClock();
++  const mcu = new RP2040(clock);
++  const uart = mcu.uart[0];
++  uart.rtimTimeoutNanosOverride = RTIM_OVERRIDE_NANOS;
++  return { clock, mcu, uart };
++}
++
++/** IRQ 20 pending at the core (the UART0 interrupt line asserted). */
++function irqPending(mcu: RP2040): boolean {
++  return (mcu.core.pendingInterrupts & (1 << UART0_IRQ)) !== 0;
++}
++
++let testCount = 0;
++function test(name: string, fn: () => void) {
++  fn();
++  testCount++;
++  console.log(`ok ${testCount} - ${name}`);
++}
++
++test('UARTIFLS: reset value 0x12 (both triggers half-full), 6-bit read/write round-trip', () => {
++  const { uart } = freshUart();
++  assert.equal(uart.readUint32(UARTIFLS), 0x12, 'reset value');
++  uart.writeUint32(UARTIFLS, 0x00);
++  assert.equal(uart.readUint32(UARTIFLS), 0x00);
++  uart.writeUint32(UARTIFLS, 0xffffffff);
++  assert.equal(uart.readUint32(UARTIFLS), 0x3f, 'only bits 5:0 are implemented');
++  uart.writeUint32(UARTIFLS, 0x12);
++  assert.equal(uart.readUint32(UARTIFLS), 0x12);
++});
++
++test('RIM: default trigger (1/2 full = 8 bytes) — 7 bytes no interrupt, 8th asserts RIM', () => {
++  const { mcu, uart } = freshUart();
++  uart.writeUint32(UARTIMSC, RXIM);
++  for (let i = 0; i < 7; i++) uart.feedByte(0x41 + i);
++  assert.equal(uart.readUint32(UARTRIS) & RXIM, 0, 'RIM clear below trigger');
++  assert.equal(irqPending(mcu), false, 'no IRQ below trigger');
++  uart.feedByte(0x48); // 8th byte reaches the half-full trigger
++  assert.notEqual(uart.readUint32(UARTRIS) & RXIM, 0, 'RIM set at trigger');
++  assert.equal(irqPending(mcu), true, 'IRQ asserted at trigger');
++});
++
++test('RIM: UARTIFLS=0x00 (1/8 full = 2 bytes) — 1 byte no RIM, 2nd byte asserts RIM', () => {
++  const { mcu, uart } = freshUart();
++  uart.writeUint32(UARTIFLS, 0x00);
++  uart.writeUint32(UARTIMSC, RXIM);
++  uart.feedByte(0x41);
++  assert.equal(uart.readUint32(UARTRIS) & RXIM, 0, 'RIM clear with 1 < 2 bytes');
++  assert.equal(irqPending(mcu), false);
++  uart.feedByte(0x42);
++  assert.notEqual(uart.readUint32(UARTRIS) & RXIM, 0, 'RIM set at 2 bytes');
++  assert.equal(irqPending(mcu), true);
++});
++
++test('RIM is level-sensitive: draining below the trigger deasserts it', () => {
++  const { mcu, uart } = freshUart();
++  uart.writeUint32(UARTIFLS, 0x00); // trigger 2
++  uart.writeUint32(UARTIMSC, RXIM);
++  uart.feedByte(0x41);
++  uart.feedByte(0x42); // RIM asserts
++  assert.equal(irqPending(mcu), true);
++  assert.equal(uart.readUint32(UARTDR), 0x41); // fill 2 -> 1, below trigger
++  assert.equal(uart.readUint32(UARTRIS) & RXIM, 0, 'RIM deasserted below trigger');
++  assert.equal(irqPending(mcu), false, 'IRQ line deasserted');
++  assert.equal(uart.readUint32(UARTDR), 0x42);
++  assert.notEqual(uart.readUint32(UARTFR) & RXFE, 0, 'RXFE set when empty');
++});
++
++test('RTIM: single byte below trigger fires the receive timeout when unmasked', () => {
++  const { clock, mcu, uart } = freshUart();
++  uart.writeUint32(UARTIFLS, 0x00); // trigger 2: one byte does not reach it
++  uart.writeUint32(UARTIMSC, RXIM | RTIM);
++  uart.feedByte(0x41);
++  assert.equal(uart.readUint32(UARTMIS), 0, 'no masked interrupt before timeout');
++  assert.equal(irqPending(mcu), false);
++  clock.tick(RTIM_OVERRIDE_NANOS - 1);
++  assert.equal(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM not yet asserted');
++  clock.tick(1); // timeout period elapsed with the FIFO non-empty
++  assert.notEqual(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM asserted in RIS');
++  assert.notEqual(uart.readUint32(UARTMIS) & RTIM, 0, 'RTIM asserted in MIS');
++  assert.equal(irqPending(mcu), true, 'IRQ asserted via RTIM');
++  // Reading the holding register clears RTIM and pops the byte.
++  assert.equal(uart.readUint32(UARTDR), 0x41);
++  assert.equal(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM cleared by FIFO read');
++  assert.equal(irqPending(mcu), false, 'IRQ line deasserted after drain');
++});
++
++test('RTIM: masked RTIM (the adec5e135 bug) leaves the byte stuck — no interrupt ever', () => {
++  const { clock, mcu, uart } = freshUart();
++  // Buggy driver state: UARTIFLS never written (reset 0x12, trigger 8),
++  // UARTIMSC unmasks RIM only.
++  uart.writeUint32(UARTIMSC, RXIM);
++  uart.feedByte(0x41);
++  clock.tick(RTIM_OVERRIDE_NANOS * 4);
++  assert.notEqual(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM raw status asserts');
++  assert.equal(uart.readUint32(UARTMIS), 0, 'RTIM masked: no masked interrupt');
++  assert.equal(irqPending(mcu), false, 'no IRQ: byte stuck in the FIFO');
++  assert.equal(uart.readUint32(UARTFR) & RXFE, 0, 'FIFO still non-empty');
++});
++
++test('RTIM: new data restarts the timeout period', () => {
++  const { clock, uart } = freshUart();
++  uart.writeUint32(UARTIFLS, 0x00);
++  uart.writeUint32(UARTIMSC, RTIM);
++  uart.feedByte(0x41);
++  clock.tick(RTIM_OVERRIDE_NANOS - 1);
++  uart.feedByte(0x42); // restarts the period
++  clock.tick(1);
++  assert.equal(uart.readUint32(UARTRIS) & RTIM, 0, 'timeout restarted by new data');
++  clock.tick(RTIM_OVERRIDE_NANOS);
++  assert.notEqual(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM after the fresh period');
++});
++
++test('RTIM: emptying the FIFO cancels the pending timeout', () => {
++  const { clock, uart } = freshUart();
++  uart.writeUint32(UARTIFLS, 0x00);
++  uart.writeUint32(UARTIMSC, RTIM);
++  uart.feedByte(0x41);
++  assert.equal(uart.readUint32(UARTDR), 0x41); // drain before the timeout
++  clock.tick(RTIM_OVERRIDE_NANOS * 4);
++  assert.equal(uart.readUint32(UARTRIS) & RTIM, 0, 'no RTIM once the FIFO is empty');
++});
++
++test('RTIM: clearing RTIM via UARTICR re-arms the timeout while data is pending', () => {
++  const { clock, uart } = freshUart();
++  uart.writeUint32(UARTIFLS, 0x00);
++  uart.writeUint32(UARTIMSC, RTIM);
++  uart.feedByte(0x41);
++  clock.tick(RTIM_OVERRIDE_NANOS);
++  assert.notEqual(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM asserted');
++  // NB: the ICR handler clears bits named by rawWriteValue, which the
++  // bus write path (writeUint32Atomic) sets -- mirror that here.
++  uart.writeUint32Atomic(UARTICR, RTIM, 0);
++  assert.equal(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM cleared via ICR');
++  clock.tick(RTIM_OVERRIDE_NANOS);
++  assert.notEqual(
++    uart.readUint32(UARTRIS) & RTIM,
++    0,
++    'RTIM re-asserts after a fresh period (FIFO still non-empty)',
++  );
++});
++
++test('RTIM: timeout period derives from the programmed baud rate (32 bit periods)', () => {
++  const clock = new SimulationClock();
++  const mcu = new RP2040(clock);
++  const uart = mcu.uart[0];
++  // 115200 baud at 125 MHz clkPeri: IBRD=67, FBRD=52 -> divider 67.8125
++  // -> 32 bit periods = 32 * 16 * 67.8125 / 125e6 s = 277760 ns.
++  uart.writeUint32(UARTIBRD, 67);
++  uart.writeUint32(UARTFBRD, 52);
++  uart.writeUint32(UARTIFLS, 0x00);
++  uart.writeUint32(UARTIMSC, RTIM);
++  uart.feedByte(0x41);
++  clock.tick(277759);
++  assert.equal(uart.readUint32(UARTRIS) & RTIM, 0, 'not yet at 32 bit periods');
++  clock.tick(1);
++  assert.notEqual(uart.readUint32(UARTRIS) & RTIM, 0, 'RTIM at 32 bit periods (277760 ns)');
++});
++
++test('UARTFR RXFE tracks the RX FIFO across feed/read', () => {
++  const { uart } = freshUart();
++  assert.notEqual(uart.readUint32(UARTFR) & RXFE, 0, 'empty at reset');
++  uart.feedByte(0x41);
++  assert.equal(uart.readUint32(UARTFR) & RXFE, 0, 'non-empty after feed');
++  uart.readUint32(UARTDR);
++  assert.notEqual(uart.readUint32(UARTFR) & RXFE, 0, 'empty after drain');
++});
++
++console.log(`\nAll ${testCount} UART IFLS/RTIM tests passed.`);
