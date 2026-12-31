@@ -230,6 +230,8 @@ static bool readline(L4_thread_id term_service)
 
         if (c == '\r' || c == '\n')
         {
+            /* Echo newline; pl011 expands '\n' to '\r\n' on the wire. */
+            term_write(term_service, (const unsigned char *)"\n", 1);
             if (line_pos < MAX_COMMAND_LINE_LEN - 2)
             {
                 line_buffer[line_pos++] = '\n';
@@ -242,11 +244,17 @@ static bool readline(L4_thread_id term_service)
         else if (c == 0x7f || c == '\b')
         {
             if (line_pos > 0)
+            {
                 line_pos--;
+                /* Echo "\b \b" to visually erase the previous character. */
+                term_write(term_service, (const unsigned char *)"\b \b", 3);
+            }
         }
         else if (line_pos < MAX_COMMAND_LINE_LEN - 3)
         {
             line_buffer[line_pos++] = c;
+            /* Echo the accepted character back to the terminal. */
+            term_write(term_service, &c, 1);
         }
     }
 
