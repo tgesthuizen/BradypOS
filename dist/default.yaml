@@ -24,6 +24,7 @@ components:
     - pl011
     - spi
     - sdcard
+    - sdinfo
 init:
   - bsh
   - pl011
