@@ -253,8 +253,11 @@ int main(void)
     term_put_hex(capacity_hi, 8);
     term_put_hex(capacity_lo, 8);
     term_write_str(" bytes (");
-    /* Print capacity in MiB (capacity_lo / 1048576, ignoring hi). */
-    term_put_dec(capacity_lo / 1048576u);
+    /* Print capacity in MiB using the full 64-bit value:
+     * (hi << 32 | lo) / 1048576 = (hi << 12) + (lo >> 20).
+     * hi is at most 20 bits for any realistic card size, so
+     * hi << 12 fits in 32 bits. */
+    term_put_dec((capacity_hi << 12) | (capacity_lo >> 20));
     term_write_str(" MiB)\n");
 
     if (block_count == 0)

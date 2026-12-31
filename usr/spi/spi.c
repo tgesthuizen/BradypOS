@@ -258,11 +258,12 @@ static void spi_cs_set(int asserted)
 
 static void spi_gpio_init(void)
 {
-    reset_component(reset_component_io_bank_0);
-    reset_component(reset_component_pads_bank0);
-    while (!component_ready(reset_component_io_bank_0) ||
-           !component_ready(reset_component_pads_bank0))
-        L4_yield();
+    /* Do NOT reset io_bank_0/pads_bank0 here: those peripherals are
+     * shared with the pl011 UART driver (GPIO0/1), which may already
+     * have configured its pins. Resetting them would wipe the UART
+     * pin mux and kill serial output. The GPIO subsystem is already
+     * out of reset at boot; each driver only configures its own
+     * pins. */
 
     /* SCK, TX, RX -> SPI0 peripheral function (FN1) */
     gpio_set_function(SPI_PIN_SCK, GPIO_FN1);
