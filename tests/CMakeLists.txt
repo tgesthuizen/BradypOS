@@ -92,7 +92,8 @@ set(ITEST_BINARIES
   itest_kipc
   itest_mpu
   itest_irq
-  itest_shell)
+  itest_shell
+  itest_sdcard)
 foreach(bin ${ITEST_BINARIES})
   add_itest_binary(${bin})
 endforeach()

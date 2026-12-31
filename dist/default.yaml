@@ -2,8 +2,10 @@
 #
 # Reproduces the image the previously hardwired dist/CMakeLists.txt
 # produced: kernel + init in /sbin, the standard userspace programs in
-# /bin (shterm is shipped but not spawned), bsh and pl011 spawned via
-# /etc/inittab, plus /etc/version and /etc/motd.txt.
+# /bin (shterm is shipped but not spawned), bsh, pl011, spi and sdcard
+# spawned via /etc/inittab (spi before sdcard: the SD card driver finds
+# the SPI driver's "spi0" service over IPC), plus /etc/version and
+# /etc/motd.txt.
 #
 # Assembled by tools/mkdist.py (invoked by the `image` target); see the
 # mkdist.py docstring for the full spec format. Init modes come from the
@@ -20,9 +22,13 @@ components:
     - shterm
     - bsh
     - pl011
+    - spi
+    - sdcard
 init:
   - bsh
   - pl011
+  - spi
+  - sdcard
 etc:
   version: true
   motd: true

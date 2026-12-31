@@ -201,7 +201,11 @@ static const struct libelf_ops elf_ops = {
  * aligned to 16 KiB and each window covers exactly one peripheral plus
  * its aliases -- no neighboring peripheral is granted. The pl011 driver
  * owns UART0 and drives it through the RESETS, IO_BANK0 (GPIO muxing)
- * and PADS_BANK0 (pad controls) peripherals. */
+ * and PADS_BANK0 (pad controls) peripherals. The spi driver owns SPI0
+ * and drives it through the same RESETS, IO_BANK0 (GPIO muxing) and
+ * PADS_BANK0 (pad controls) peripherals. The sdcard driver needs no
+ * MMIO windows: it reaches the SD card through the spi driver over
+ * IPC. */
 struct driver_mmio
 {
     const char *name;
@@ -214,6 +218,10 @@ static const struct driver_mmio driver_mmios[] = {
     {"pl011", 0x4000c000u, 14}, /* RESETS + atomic aliases, RW + XN */
     {"pl011", 0x40014000u, 14}, /* IO_BANK0 + atomic aliases, RW + XN */
     {"pl011", 0x4001c000u, 14}, /* PADS_BANK0 + atomic aliases, RW + XN */
+    {"spi", 0x4003c000u, 14},   /* SPI0 + atomic aliases, RW + XN */
+    {"spi", 0x4000c000u, 14},   /* RESETS + atomic aliases, RW + XN */
+    {"spi", 0x40014000u, 14},   /* IO_BANK0 (GPIO) + atomic aliases, RW + XN */
+    {"spi", 0x4001c000u, 14},   /* PADS_BANK0 + atomic aliases, RW + XN */
 };
 
 const char *path_basename(const char *path)
