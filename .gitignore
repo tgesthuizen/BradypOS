@@ -6,6 +6,3 @@
 # build folders (root and any nesting level)
 /build*
 build*/
-# Private notes - never commit
-TODO.org
-bugs.md
