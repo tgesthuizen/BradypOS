@@ -157,9 +157,9 @@ enum pl011_int_bits
     PL011_INT_RIM = 4,  /* receive interrupt (RX FIFO at/above trigger) */
     PL011_INT_TXIM = 5, /* transmit interrupt (TX FIFO at/below half) */
     PL011_INT_RTIM = 6, /* receive timeout (FIFO non-empty, no data for
-                          * 32-bit period) -- catches sporadic single
-                          * keystrokes that don't reach the RX trigger
-                          * level */
+                         * 32-bit period) -- catches sporadic single
+                         * keystrokes that don't reach the RX trigger
+                         * level */
 };
 
 enum pl011_parity
@@ -325,8 +325,7 @@ static void uart_init(uint32_t baud)
      * promptly. */
     *uart_reg(PL011_UARTIFLS) = 0x00;
 
-    *uart_reg(PL011_UARTIMSC) =
-        (1 << PL011_INT_RIM) | (1 << PL011_INT_RTIM);
+    *uart_reg(PL011_UARTIMSC) = (1 << PL011_INT_RIM) | (1 << PL011_INT_RTIM);
 }
 
 static bool uart_is_readable()
