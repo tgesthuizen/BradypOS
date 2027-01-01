@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(
   newlib_bradypos
   LANGUAGES C ASM
-  VERSION 0.1.0
+  VERSION 0.2.0
 )
 
 # BradypOS support library for standard C (newlib) programs: crt0, the
