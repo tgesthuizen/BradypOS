@@ -94,6 +94,12 @@ static int relocate_elf_file(struct libelf_state *state)
     // TODO: Respect total_rel_sz, relcount and rel_sz instead of implicit
     // assumptions made below
 
+    // A PT_DYNAMIC segment without a DT_REL tag -- or with a DT_REL address
+    // outside every loaded segment -- leaves current_reloc NULL; there is
+    // nothing to relocate in that case.
+    if (!current_reloc)
+        return LIBELF_OK;
+
     for (; current_reloc->r_info != R_ARM_NONE; ++current_reloc)
     {
         switch (current_reloc->r_info)
