@@ -190,7 +190,17 @@ struct kip
     uint32_t reserved2[18];
     uint32_t utcb_info;
     uint32_t kip_area_info;
-    uint32_t reserved3[2];
+    /**
+     * BradypOS extension, living in the L4-reserved area before
+     * boot_info (offsets must match the .word directives in
+     * kern/kip.s): the number of threads currently allocated,
+     * written by kern/thread.c on every thread create/delete.
+     * Read it from userspace via L4_kernel_interface(); pair it
+     * with thread_info.t (the total TCB budget) for a
+     * threads-used/total metric.
+     */
+    uint32_t thread_count;
+    uint32_t reserved3;
     uint32_t boot_info;
     uint32_t proc_desc_ptr;
     uint32_t clock_info;

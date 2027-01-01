@@ -43,7 +43,8 @@ the_kip:
 	// lowermost bits 0) and are sizeof(L4_utcb_t) = 140 bytes large
 	.word (9 << 16) | (6 << 10) | (140 / 4)
 	.word 0xA0 /* KIP is 1024 bytes */
-	.zero 0x8
+	.word 0 /* thread_count, written by kern/thread.c (include/l4/kip.h) */
+	.word 0 /* reserved */
 	.word __L4_boot_info - the_kip
 	.word proc_desc - the_kip
 	.word 0 /* TODO: clock info */
