@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(
   bradypos_integration_tests
   LANGUAGES C ASM
-  VERSION 0.1.1
+  VERSION 0.2.0
 )
 
 # Same user-space link setup as the programs in usr/ (those variables are

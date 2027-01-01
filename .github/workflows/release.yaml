@@ -1,0 +1,119 @@
+name: Release
+
+# Publishes a Gitea/GitHub release when a BradypOS release tag is pushed.
+# The repo also carries toolchain tags (v3.x, v4.x), so the job only acts
+# when the pushed tag matches the top-level CMakeLists.txt VERSION.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # create the release (github.token / GITEA_TOKEN)
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container:
+      # Same builder image as the other workflows; registry selected via
+      # the repository variable CONTAINER_REGISTRY (gitea.lan on the local
+      # Gitea, ghcr.io on GitHub).
+      image: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}/${{ github.repository_owner }}/builder-arm-none-eabi
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+      # See https://github.com/actions/checkout/issues/1014
+      options: --user root
+    timeout-minutes: 15
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_MAXSIZE: "2G"
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          # full history + tags, needed for the release notes
+          fetch-depth: 0
+
+      - name: Check tag matches project VERSION
+        id: check
+        run: |
+          v=$(sed -n 's/^  VERSION \([0-9][0-9.]*\)$/\1/p' CMakeLists.txt)
+          echo "project VERSION: $v, pushed tag: ${{ github.ref_name }}"
+          if [ "v$v" != "${{ github.ref_name }}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "tag does not match project version, not a BradypOS release"
+          fi
+
+      - name: restore ccache
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-release-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-release-
+            ccache-${{ runner.os }}-
+
+      - name: build release image
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=arm-gcc.tc \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_ASM_COMPILER_LAUNCHER=ccache
+          cmake --build build --target image
+          arm-none-eabi-objcopy -I binary -O ihex -B arm \
+            --change-addresses 0x10000000 \
+            build/dist/bradypos.bin build/dist/bradypos.hex
+
+      - name: create release and attach image
+        if: steps.check.outputs.skip != 'true'
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          tag="$TAG"
+          # Release notes: commits since the previous tag (if any)
+          prev=$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)
+          notes=$( { echo "BradypOS release \`$tag\`."; echo
+                     if [ -n "$prev" ]; then
+                       echo "Commits since \`$prev\`:"; echo
+                       git log --oneline "$prev..$tag"
+                     else
+                       git log --oneline "$tag"
+                     fi; } )
+          body=$(printf '%s' "$notes" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
+          payload=$(python3 -c 'import json,sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[1], "body": json.loads(sys.argv[2]), "draft": False, "prerelease": False}))' "$tag" "$body")
+          is_github=0
+          case "$API_URL" in *api.github.com*) is_github=1;; esac
+          auth="Authorization: Bearer $RELEASE_TOKEN"
+          # Idempotent: reuse an existing release for this tag if present
+          id=$(curl -sf -H "$auth" "$API_URL/repos/$REPO/releases/tags/$tag" \
+                | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null || true)
+          if [ -z "$id" ]; then
+            if [ "$is_github" = 1 ]; then
+              resp=$(curl -sf -X POST -H "$auth" -H "Accept: application/vnd.github+json" \
+                     -d "$payload" "$API_URL/repos/$REPO/releases")
+            else
+              resp=$(curl -sf -X POST -H "$auth" -d "$payload" "$API_URL/repos/$REPO/releases")
+            fi
+            id=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          fi
+          echo "release id=$id for tag $tag"
+          for f in build/dist/bradypos.bin build/dist/bradypos.hex; do
+            name="bradypos-${tag#v}-$(basename "$f")"
+            if [ "$is_github" = 1 ]; then
+              curl -sf -X POST -H "$auth" -H "Content-Type: application/octet-stream" \
+                   --data-binary @"$f" \
+                   "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$name"
+            else
+              curl -sf -X POST -H "$auth" -F "attachment=@$f" \
+                   "$API_URL/repos/$REPO/releases/$id/assets?name=$name"
+            fi
+            echo "attached $name"
+          done
