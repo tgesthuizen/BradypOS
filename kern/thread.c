@@ -269,19 +269,20 @@ static unsigned find_thread_idx_to_schedule()
     return idx;
 }
 
-static unsigned find_thread_idx_to_schedule_from_target()
+static unsigned
+find_thread_idx_to_schedule_from_target(struct tcb_t *const target)
 {
     unsigned idx = 0;
-    const unsigned target_thread_map_idx = schedule_target - tcb_store;
+    const unsigned target_thread_map_idx = target - tcb_store;
     for (idx = 0; idx < thread_schedule_state.size; ++idx)
     {
         if (thread_schedule_state.data[idx] == target_thread_map_idx)
         {
             thread_schedule_delete(idx);
-            if (schedule_target->state != TS_RUNNABLE)
+            if (target->state != TS_RUNNABLE)
             {
                 panic("Thread %u is not active, but shall be scheduled\n",
-                      schedule_target->global_id);
+                      target->global_id);
             }
             return target_thread_map_idx;
         }
@@ -318,8 +319,15 @@ void schedule_next_thread()
     if (softirq_any_pending())
         set_thread_state(get_kernel_tcb(), TS_RUNNABLE);
 
-    const unsigned idx = schedule_target != NULL
-                             ? find_thread_idx_to_schedule_from_target()
+    /* Consume the reschedule request: a stale schedule_target left
+     * behind after use kept forcing later PendSV runs to the same
+     * thread (and dangled after the target was deleted). Runs with
+     * interrupts disabled, so request_reschedule() from SVC context
+     * cannot race the clear. */
+    struct tcb_t *const target = schedule_target;
+    schedule_target = NULL;
+    const unsigned idx = target != NULL
+                             ? find_thread_idx_to_schedule_from_target(target)
                              : find_thread_idx_to_schedule();
 
     // TODO: Actual quota management
@@ -413,6 +421,11 @@ void delete_thread(struct tcb_t *tcb)
      * to on the next context switch. */
     if (current_thread_idx == (unsigned)(tcb - tcb_store))
         current_thread_idx = THREAD_IDX_INVALID;
+    /* Drop a reschedule request that targets this thread: the TCB slot
+     * is about to be recycled, so a dangling schedule_target would
+     * point into a reused slot. */
+    if (schedule_target == tcb)
+        schedule_target = NULL;
     tcb->global_id = L4_NILTHREAD;
     tcb->fault_ipc = false;
     free_tcb(tcb);

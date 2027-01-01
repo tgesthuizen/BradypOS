@@ -26,7 +26,12 @@ inline L4_thread_id L4_global_id(unsigned number, unsigned version)
 {
     return (number << 14) | version;
 }
-inline unsigned L4_version(L4_thread_id tid) { return tid & ((1 << 15) - 1); }
+/* L4 X.2 p.14: a global thread ID is thread number (bits 14+) | version
+ * (low 14 bits); L4_global_id packs number << 14 | version and
+ * L4_thread_no shifts by 14, so the version field is exactly 14 bits.
+ * Masking 15 bits wrongly included bit 14 -- the thread number's low
+ * bit -- and read a wrong version for odd thread numbers. */
+inline unsigned L4_version(L4_thread_id tid) { return tid & ((1 << 14) - 1); }
 inline unsigned L4_thread_no(L4_thread_id tid) { return tid >> 14; }
 inline bool L4_same_threads(L4_thread_id lhs, L4_thread_id rhs)
 {
