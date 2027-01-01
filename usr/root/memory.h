@@ -13,6 +13,10 @@ void *alloc_pages(size_t num_pages);
 void *alloc_pages_aligned(size_t num_pages, unsigned align_log2);
 void free_pages(void *base, size_t num_pages);
 
+/* Heap usage in 512-byte pages: pages currently allocated to
+ * userspace and the total heap size. Served via ROOT_STATS. */
+void mem_stats(unsigned *used_pages, unsigned *total_pages);
+
 void handle_ipc_alloc(L4_msg_tag_t msg_tag, L4_thread_id from);
 void handle_ipc_free(L4_msg_tag_t msg_tag, L4_thread_id from);
 

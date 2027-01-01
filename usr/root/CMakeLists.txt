@@ -27,6 +27,7 @@ add_executable(
   root.c
   service.c
   spawn.c
+  stats.c
 )
 target_compile_options(
   root

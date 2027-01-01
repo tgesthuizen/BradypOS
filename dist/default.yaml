@@ -4,8 +4,8 @@
 # produced: kernel + init in /sbin, the standard userspace programs in
 # /bin (shterm is shipped but not spawned), bsh, pl011, spi and sdcard
 # spawned via /etc/inittab (spi before sdcard: the SD card driver finds
-# the SPI driver's "spi0" service over IPC), plus /etc/version and
-# /etc/motd.txt.
+# the SPI driver's "spi0" service over IPC), rootstat prints root's
+# metrics once at boot, plus /etc/version and /etc/motd.txt.
 #
 # Assembled by tools/mkdist.py (invoked by the `image` target); see the
 # mkdist.py docstring for the full spec format. Init modes come from the
@@ -25,11 +25,13 @@ components:
     - spi
     - sdcard
     - sdinfo
+    - rootstat
 init:
   - bsh
   - pl011
   - spi
   - sdcard
+  - rootstat
 etc:
   version: true
   motd: true

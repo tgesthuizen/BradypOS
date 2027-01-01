@@ -3,6 +3,7 @@
 #include "exec.h"
 #include "memory.h"
 #include "spawn.h"
+#include "stats.h"
 #include "variables.h"
 #include <errno.h>
 #include <l4/ipc.h>
@@ -226,6 +227,9 @@ int main()
             break;
         case ROOT_THREAD_DELETE:
             handle_ipc_thread_delete(msg_tag, from);
+            break;
+        case ROOT_STATS:
+            handle_ipc_stats(msg_tag, from);
             break;
         case ROOT_EXIT_NOTIFY:
         {
