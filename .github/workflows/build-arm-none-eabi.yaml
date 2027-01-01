@@ -134,12 +134,6 @@ jobs:
 
       # One download step per profile (a merged pattern download would
       # collide on the identical bradypos.bin names).
-      - name: download release image (Release)
-        if: steps.check.outputs.skip != 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: bradypos-image-Release
-          path: image-Release
       - name: download release image (MinSizeRel-LTO)
         if: steps.check.outputs.skip != 'true'
         uses: actions/download-artifact@v4
@@ -166,7 +160,7 @@ jobs:
         run: |
           set -e
           tag="$TAG"
-          for prof in Release MinSizeRel-LTO Debug; do
+          for prof in MinSizeRel-LTO Debug; do
             arm-none-eabi-objcopy -I binary -O ihex -B arm \
               --change-addresses 0x10000000 \
               "image-$prof/bradypos.bin" "image-$prof/bradypos.hex"
@@ -198,9 +192,9 @@ jobs:
             id=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
           fi
           echo "release id=$id for tag $tag"
-          for prof in Release MinSizeRel-LTO Debug; do
+          for prof in MinSizeRel-LTO Debug; do
             suffix=""
-            [ "$prof" != "Release" ] && suffix="-$prof"
+            [ "$prof" = "Debug" ] && suffix="-debug"
             for f in "image-$prof/bradypos.bin" "image-$prof/bradypos.hex"; do
             name="bradypos-${tag#v}${suffix}-$(basename "$f")"
             if [ "$is_github" = 1 ]; then
