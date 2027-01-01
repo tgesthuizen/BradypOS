@@ -114,6 +114,10 @@ jobs:
     permissions:
       contents: write # create the release
       actions: read   # download this run's artifacts
+      # pull the job container image; on GitHub the ghcr.io package is
+      # private and linked to this repo, so the run token needs
+      # packages:read for the pull (Gitea's runner does not enforce this)
+      packages: read
     timeout-minutes: 10
     steps:
       - name: checkout
