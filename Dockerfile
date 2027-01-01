@@ -46,12 +46,13 @@ RUN PREFIX=/opt/bradypos \
     && /opt/bradypos/bin/arm-none-eabi-ld --version
 
 FROM debian:stable
-# git: the release workflow (release.yaml) runs git describe / git log
-# inside the job container to generate release notes.
+# git + curl: the release workflow (release.yaml) runs git describe /
+# git log inside the job container for release notes and calls the
+# Gitea/GitHub API with curl to create the release and upload assets.
 RUN apt-get update \
     && apt-get -y upgrade \
     && apt-get install -y --no-install-recommends cmake ninja-build genromfs nodejs npm wget ccache python3 python3-yaml \
-       git ca-certificates \
+       git curl ca-certificates \
        libgmp10 libmpfr6 libmpc3 \
     && apt-get clean
 
