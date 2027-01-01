@@ -54,8 +54,7 @@ static void term_write_str(const char *s)
                 .raw);
         L4_load_mr(TERM_WRITE_FLAGS, 0);
         struct L4_simple_string_item item = {.c = 0,
-                                             .type =
-                                                 L4_data_type_string_item,
+                                             .type = L4_data_type_string_item,
                                              .compound = 0,
                                              .length = len,
                                              .ptr = (unsigned)s};
@@ -153,11 +152,9 @@ static L4_thread_id wait_for_service(const char name[4])
 static int sd_get_info(unsigned *block_size, unsigned *block_count,
                        unsigned *capacity_hi, unsigned *capacity_lo)
 {
-    L4_load_mr(0, (L4_msg_tag_t){.u = 0,
-                                 .t = 0,
-                                 .flags = 0,
-                                 .label = BLOCK_GET_INFO}
-                    .raw);
+    L4_load_mr(
+        0, (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = BLOCK_GET_INFO}
+               .raw);
     L4_thread_id from;
     const L4_msg_tag_t tag = L4_ipc(sd0_service, sd0_service,
                                     L4_timeouts(L4_never, L4_never), &from);
@@ -177,26 +174,23 @@ static int sd_read_block(unsigned block, unsigned char *buf)
     /* Post a receive window so the kernel can copy the reply's string
      * item (the block data) into buf. */
     L4_load_br(0, L4_string_items_acceptor.raw);
-    const struct L4_simple_string_item rcv_item = {
-        .c = 0,
-        .type = L4_data_type_string_item,
-        .compound = 0,
-        .length = SD_BLOCK_SIZE,
-        .ptr = (unsigned)buf};
+    const struct L4_simple_string_item rcv_item = {.c = 0,
+                                                   .type =
+                                                       L4_data_type_string_item,
+                                                   .compound = 0,
+                                                   .length = SD_BLOCK_SIZE,
+                                                   .ptr = (unsigned)buf};
     L4_load_br_string_item(1, &rcv_item);
 
-    L4_load_mr(0, (L4_msg_tag_t){.u = 1,
-                                 .t = 2,
-                                 .flags = 0,
-                                 .label = BLOCK_READ}
-                    .raw);
+    L4_load_mr(
+        0, (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = BLOCK_READ}.raw);
     L4_load_mr(1, block);
-    const struct L4_simple_string_item snd_item = {
-        .c = 0,
-        .type = L4_data_type_string_item,
-        .compound = 0,
-        .length = SD_BLOCK_SIZE,
-        .ptr = (unsigned)buf};
+    const struct L4_simple_string_item snd_item = {.c = 0,
+                                                   .type =
+                                                       L4_data_type_string_item,
+                                                   .compound = 0,
+                                                   .length = SD_BLOCK_SIZE,
+                                                   .ptr = (unsigned)buf};
     L4_load_string_item(2, &snd_item);
 
     L4_thread_id from;
@@ -235,8 +229,7 @@ int main(void)
 
     /* --- Card geometry --- */
     unsigned block_size, block_count, capacity_hi, capacity_lo;
-    if (sd_get_info(&block_size, &block_count, &capacity_hi,
-                    &capacity_lo) != 0)
+    if (sd_get_info(&block_size, &block_count, &capacity_hi, &capacity_lo) != 0)
     {
         term_write_str("sdinfo: FAIL - BLOCK_GET_INFO IPC error\n");
         return 1;
@@ -281,10 +274,9 @@ int main(void)
     term_write_str("sdinfo: MBR signature = 0x");
     term_put_hex(ipc_buffer[511], 2);
     term_put_hex(ipc_buffer[510], 2);
-    term_write_str(
-        (ipc_buffer[510] == 0x55 && ipc_buffer[511] == 0xAA)
-            ? " (valid boot signature)\n"
-            : " (WARNING: expected 0xAA55)\n");
+    term_write_str((ipc_buffer[510] == 0x55 && ipc_buffer[511] == 0xAA)
+                       ? " (valid boot signature)\n"
+                       : " (WARNING: expected 0xAA55)\n");
 
     /* Hex dump of the first 32 bytes. */
     term_write_str("sdinfo: first 32 bytes of block 0:\n");
@@ -319,11 +311,10 @@ int main(void)
                                    ((unsigned)ipc_buffer[446 + 9] << 8) |
                                    ((unsigned)ipc_buffer[446 + 10] << 16) |
                                    ((unsigned)ipc_buffer[446 + 11] << 24);
-        const unsigned sect_count =
-            (unsigned)ipc_buffer[446 + 12] |
-            ((unsigned)ipc_buffer[446 + 13] << 8) |
-            ((unsigned)ipc_buffer[446 + 14] << 16) |
-            ((unsigned)ipc_buffer[446 + 15] << 24);
+        const unsigned sect_count = (unsigned)ipc_buffer[446 + 12] |
+                                    ((unsigned)ipc_buffer[446 + 13] << 8) |
+                                    ((unsigned)ipc_buffer[446 + 14] << 16) |
+                                    ((unsigned)ipc_buffer[446 + 15] << 24);
         term_write_str("sdinfo:   type=0x");
         term_put_hex(ptype, 2);
         term_write_str(" lba_start=");
@@ -350,16 +341,15 @@ static void program_exit(int code)
             .u = 1, .t = 0, .flags = 0, .label = ROOT_EXIT_NOTIFY});
         L4_load_mr(1, (unsigned)code);
         L4_thread_id from;
-        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time),
-               &from);
+        L4_ipc(pager, L4_NILTHREAD, L4_timeouts(L4_never, L4_zero_time), &from);
     }
     /* Park without burning CPU until root deletes us (blocked receive
      * from ourselves; nobody ever sends to us). */
     while (1)
     {
         L4_thread_id park_from;
-        L4_ipc(L4_NILTHREAD, L4_my_global_id(),
-               L4_timeouts(L4_never, L4_never), &park_from);
+        L4_ipc(L4_NILTHREAD, L4_my_global_id(), L4_timeouts(L4_never, L4_never),
+               &park_from);
     }
 }
 

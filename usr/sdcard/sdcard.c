@@ -1,8 +1,8 @@
+#include <block.h>
 #include <errno.h>
 #include <l4/ipc.h>
 #include <l4/schedule.h>
 #include <l4/utcb.h>
-#include <block.h>
 #include <service.h>
 #include <spi.h>
 #include <stdbool.h>
@@ -86,8 +86,8 @@ enum sd_cmd_index
 /* R1 response bits. */
 enum sd_r1_bits
 {
-    SD_R1_IDLE = 0x01,         /* card is in idle state */
-    SD_R1_ILLEGAL_CMD = 0x04,  /* illegal command detected */
+    SD_R1_IDLE = 0x01,        /* card is in idle state */
+    SD_R1_ILLEGAL_CMD = 0x04, /* illegal command detected */
 };
 
 /* Data tokens on the MISO line during a read data phase. */
@@ -102,8 +102,8 @@ extern L4_utcb_t __utcb;
 
 static L4_thread_id spi_service;
 
-static bool sd_card_present;   /* card initialized successfully */
-static bool sd_high_capacity;  /* CCS: block addressed (SDHC/SDXC) */
+static bool sd_card_present;    /* card initialized successfully */
+static bool sd_high_capacity;   /* CCS: block addressed (SDHC/SDXC) */
 static uint32_t sd_block_count; /* capacity in 512-byte blocks */
 static uint64_t sd_capacity;    /* capacity in bytes */
 
@@ -123,7 +123,8 @@ static uint8_t sd_data[SD_BLOCK_SIZE]; /* block read data */
 static void make_ipc_error(int err_no)
 {
     L4_load_mr(
-        0, (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = BLOCK_ERROR}.raw);
+        0,
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = BLOCK_ERROR}.raw);
     L4_load_mr(1, err_no);
 }
 
@@ -183,8 +184,7 @@ static L4_thread_id wait_for_service(const char *name)
 static int spi_transfer(uint8_t *buf, size_t len)
 {
     const struct L4_simple_string_item item = {.c = 0,
-                                               .type =
-                                                   L4_data_type_string_item,
+                                               .type = L4_data_type_string_item,
                                                .compound = 0,
                                                .length = len,
                                                .ptr = (unsigned)buf};
@@ -194,12 +194,9 @@ static int spi_transfer(uint8_t *buf, size_t len)
     L4_load_br(0, acceptor.raw);
     L4_load_br_string_item(1, &item);
 
-    L4_load_mr(SPI_TRANSFER_OP,
-               (L4_msg_tag_t){.u = 0,
-                              .t = 2,
-                              .flags = 0,
-                              .label = SPI_TRANSFER}
-                   .raw);
+    L4_load_mr(
+        SPI_TRANSFER_OP,
+        (L4_msg_tag_t){.u = 0, .t = 2, .flags = 0, .label = SPI_TRANSFER}.raw);
     L4_load_string_item(SPI_TRANSFER_TX_BUF, &item);
 
     L4_thread_id from;
@@ -220,12 +217,9 @@ static int spi_set_cs(int asserted)
     const L4_acceptor_t acceptor = L4_untyped_words_acceptor;
     L4_load_br(0, acceptor.raw);
 
-    L4_load_mr(SPI_SET_CS_OP,
-               (L4_msg_tag_t){.u = 1,
-                              .t = 0,
-                              .flags = 0,
-                              .label = SPI_SET_CS}
-                   .raw);
+    L4_load_mr(
+        SPI_SET_CS_OP,
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = SPI_SET_CS}.raw);
     L4_load_mr(SPI_SET_CS_STATE, asserted ? 1 : 0);
 
     L4_thread_id from;
@@ -244,12 +238,9 @@ static int spi_set_speed(uint32_t hz, uint32_t *actual)
     const L4_acceptor_t acceptor = L4_untyped_words_acceptor;
     L4_load_br(0, acceptor.raw);
 
-    L4_load_mr(SPI_SET_SPEED_OP,
-               (L4_msg_tag_t){.u = 1,
-                              .t = 0,
-                              .flags = 0,
-                              .label = SPI_SET_SPEED}
-                   .raw);
+    L4_load_mr(
+        SPI_SET_SPEED_OP,
+        (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = SPI_SET_SPEED}.raw);
     L4_load_mr(SPI_SET_SPEED_HZ, hz);
 
     L4_thread_id from;
@@ -323,7 +314,7 @@ static int sd_cmd_begin(uint8_t cmd, uint32_t arg, uint8_t crc)
     (void)sd_wait_ready();
 
     uint8_t frame[6] = {(uint8_t)(0x40 | cmd), (uint8_t)(arg >> 24),
-                        (uint8_t)(arg >> 16), (uint8_t)(arg >> 8),
+                        (uint8_t)(arg >> 16),  (uint8_t)(arg >> 8),
                         (uint8_t)arg,          crc};
     if (spi_transfer(frame, sizeof frame) != 0)
         return -1;
@@ -343,8 +334,7 @@ static int sd_cmd_begin(uint8_t cmd, uint32_t arg, uint8_t crc)
  * R3/R7 responses (CMD58, CMD8) resp4 receives the 4 bytes following
  * R1; pass NULL for plain R1 responses. CS is deasserted before
  * returning. Returns the R1 byte or -1 on error. */
-static int sd_command(uint8_t cmd, uint32_t arg, uint8_t crc,
-                      uint8_t resp4[4])
+static int sd_command(uint8_t cmd, uint32_t arg, uint8_t crc, uint8_t resp4[4])
 {
     int r1 = sd_cmd_begin(cmd, arg, crc);
     if (r1 >= 0 && resp4 != NULL)
@@ -439,8 +429,7 @@ static int sd_parse_csd(void)
          * 512-byte blocks and
          *   capacity = (C_SIZE + 1) * 512 KB, C_SIZE is [69:48]. */
         const uint32_t c_size = ((uint32_t)(csd[7] & 0x3f) << 16) |
-                                ((uint32_t)csd[8] << 8) |
-                                (uint32_t)csd[9];
+                                ((uint32_t)csd[8] << 8) | (uint32_t)csd[9];
         capacity = ((uint64_t)c_size + 1) * 512u * 1024u;
     }
     else
@@ -456,8 +445,7 @@ static int sd_parse_csd(void)
     /* A 2 TB SDXC card has exactly 2^32 blocks, which does not fit
      * in the 32-bit block_count word; clamp and let clients use the
      * 64-bit byte capacity instead. */
-    sd_block_count =
-        blocks > 0xffffffffu ? 0xffffffffu : (uint32_t)blocks;
+    sd_block_count = blocks > 0xffffffffu ? 0xffffffffu : (uint32_t)blocks;
     return 0;
 }
 
@@ -512,8 +500,7 @@ static int sd_init_card(void)
         {
             cmd8_done = true; /* legacy card: no CMD8, no HCS/CCS */
         }
-        else if (r1 == SD_R1_IDLE && resp4[2] == 0x01 &&
-                 resp4[3] == 0xAA)
+        else if (r1 == SD_R1_IDLE && resp4[2] == 0x01 && resp4[3] == 0xAA)
         {
             v2_card = true;
             cmd8_done = true;
@@ -651,12 +638,10 @@ static void sd_handle_get_info(L4_msg_tag_t tag, L4_thread_id from)
     sd_ensure_card();
 
     const uint64_t capacity = sd_card_present ? sd_capacity : 0;
-    L4_load_mr(BLOCK_GET_INFO_RET_OP,
-               (L4_msg_tag_t){.u = 4,
-                              .t = 0,
-                              .flags = 0,
-                              .label = BLOCK_GET_INFO_RET}
-                   .raw);
+    L4_load_mr(
+        BLOCK_GET_INFO_RET_OP,
+        (L4_msg_tag_t){.u = 4, .t = 0, .flags = 0, .label = BLOCK_GET_INFO_RET}
+            .raw);
     L4_load_mr(BLOCK_GET_INFO_RET_BLOCK_SIZE, SD_BLOCK_SIZE);
     L4_load_mr(BLOCK_GET_INFO_RET_BLOCK_COUNT,
                sd_card_present ? sd_block_count : 0);
@@ -704,12 +689,10 @@ static void sd_handle_read(L4_msg_tag_t tag, L4_thread_id from)
 
     if (status != 0)
     {
-        L4_load_mr(BLOCK_READ_RET_OP,
-                   (L4_msg_tag_t){.u = 1,
-                                  .t = 0,
-                                  .flags = 0,
-                                  .label = BLOCK_READ_RET}
-                       .raw);
+        L4_load_mr(
+            BLOCK_READ_RET_OP,
+            (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = BLOCK_READ_RET}
+                .raw);
         L4_load_mr(BLOCK_READ_RET_STATUS, status);
         return;
     }
@@ -718,17 +701,14 @@ static void sd_handle_read(L4_msg_tag_t tag, L4_thread_id from)
      * item; the kernel copies it into the acceptor buffer the client
      * posted before sending the request. */
     const struct L4_simple_string_item item = {.c = 0,
-                                               .type =
-                                                   L4_data_type_string_item,
+                                               .type = L4_data_type_string_item,
                                                .compound = 0,
                                                .length = SD_BLOCK_SIZE,
                                                .ptr = (unsigned)&sd_data};
-    L4_load_mr(BLOCK_READ_RET_OP,
-               (L4_msg_tag_t){.u = 1,
-                              .t = 2,
-                              .flags = 0,
-                              .label = BLOCK_READ_RET}
-                   .raw);
+    L4_load_mr(
+        BLOCK_READ_RET_OP,
+        (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = BLOCK_READ_RET}
+            .raw);
     L4_load_mr(BLOCK_READ_RET_STATUS, 0);
     L4_load_string_item(BLOCK_READ_RET_STR, &item);
 }
@@ -743,12 +723,10 @@ static void register_service()
         const L4_acceptor_t acceptor = L4_untyped_words_acceptor;
         L4_load_br(0, acceptor.raw);
 
-        L4_load_mr(SERV_REGISTER_OP,
-                   (L4_msg_tag_t){.u = 1,
-                                  .t = 0,
-                                  .flags = 0,
-                                  .label = SERV_REGISTER}
-                       .raw);
+        L4_load_mr(
+            SERV_REGISTER_OP,
+            (L4_msg_tag_t){.u = 1, .t = 0, .flags = 0, .label = SERV_REGISTER}
+                .raw);
         unsigned serv_name;
         memcpy(&serv_name, "sd0", sizeof(unsigned));
         L4_load_mr(SERV_REGISTER_NAME, serv_name);

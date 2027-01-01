@@ -441,8 +441,7 @@ static void spi_service_irq(void)
      * FIFO is already empty so no more clock edges (and no more RX
      * bytes) will ever come. Abort immediately and reply with the
      * error so the client can retry. */
-    if (xfer.error != 0 ||
-        (xfer.rx_pos >= xfer.len && xfer.tx_pos >= xfer.len))
+    if (xfer.error != 0 || (xfer.rx_pos >= xfer.len && xfer.tx_pos >= xfer.len))
     {
         /* Transfer complete (or aborted by an overrun): mask all
          * sources and return to idle. The main loop detects the

@@ -132,8 +132,7 @@ static void case_single_byte_input(void)
     const int res = wait_for_term_byte(0x41);
     ITEST_CHECK_MSG(res == 1,
                     "single_byte_input: fed byte never arrived via term read");
-    ITEST_CHECK_MSG(res != -1,
-                    "single_byte_input: wrong byte from term read");
+    ITEST_CHECK_MSG(res != -1, "single_byte_input: wrong byte from term read");
 }
 
 /* ------------------------------------------------------------------ */

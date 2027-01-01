@@ -81,15 +81,15 @@ enum block_answer_ops
 enum
 {
     /* BLOCK_GET_INFO_RET reply (tag.u=4) */
-    BLOCK_MR_INFO_BLOCK_SIZE = 1,   /* MR1: block size in bytes (512) */
-    BLOCK_MR_INFO_BLOCK_COUNT = 2,  /* MR2: number of blocks */
-    BLOCK_MR_INFO_CAPACITY_HI = 3,  /* MR3: capacity in bytes, high word */
-    BLOCK_MR_INFO_CAPACITY_LO = 4,  /* MR4: capacity in bytes, low word */
+    BLOCK_MR_INFO_BLOCK_SIZE = 1,  /* MR1: block size in bytes (512) */
+    BLOCK_MR_INFO_BLOCK_COUNT = 2, /* MR2: number of blocks */
+    BLOCK_MR_INFO_CAPACITY_HI = 3, /* MR3: capacity in bytes, high word */
+    BLOCK_MR_INFO_CAPACITY_LO = 4, /* MR4: capacity in bytes, low word */
     /* BLOCK_READ request (tag.u=1, tag.t=2) */
     BLOCK_MR_READ_BLOCK_NUMBER = 1, /* MR1: block number */
     BLOCK_MR_READ_BUFFER = 2,       /* MR2..3: string item, 512-byte buffer */
     /* BLOCK_READ_RET reply (tag.u=1) */
-    BLOCK_MR_READ_RET_STATUS = 1,   /* MR1: status, 0 = success */
+    BLOCK_MR_READ_RET_STATUS = 1, /* MR1: status, 0 = success */
 };
 
 #define SD_BLOCK_SIZE 512u
@@ -192,14 +192,12 @@ static void case_get_info(void)
     }
 
     /* BLOCK_GET_INFO: no payload words (tag.u=0, tag.t=0). */
-    L4_load_mr(0, (L4_msg_tag_t){.u = 0,
-                                 .t = 0,
-                                 .flags = 0,
-                                 .label = BLOCK_GET_INFO}
-                    .raw);
+    L4_load_mr(
+        0, (L4_msg_tag_t){.u = 0, .t = 0, .flags = 0, .label = BLOCK_GET_INFO}
+               .raw);
     L4_thread_id from;
-    const L4_msg_tag_t tag = L4_ipc(sd0, sd0,
-                                    L4_timeouts(L4_never, L4_never), &from);
+    const L4_msg_tag_t tag =
+        L4_ipc(sd0, sd0, L4_timeouts(L4_never, L4_never), &from);
     ITEST_CHECK_MSG(!L4_ipc_failed(tag), "BLOCK_GET_INFO ipc failed");
     if (L4_ipc_failed(tag))
     {
@@ -221,11 +219,9 @@ static void case_get_info(void)
     L4_store_mr(BLOCK_MR_INFO_CAPACITY_HI, &capacity_hi);
     L4_store_mr(BLOCK_MR_INFO_CAPACITY_LO, &capacity_lo);
 
-    ITEST_CHECK_MSG(block_size == SD_BLOCK_SIZE,
-                    "block size is not 512");
+    ITEST_CHECK_MSG(block_size == SD_BLOCK_SIZE, "block size is not 512");
     ITEST_CHECK_MSG(block_count > 0, "block count is zero");
-    ITEST_CHECK_MSG(capacity_hi != 0 || capacity_lo != 0,
-                    "capacity is zero");
+    ITEST_CHECK_MSG(capacity_hi != 0 || capacity_lo != 0, "capacity is zero");
 }
 
 /* Receive buffer for the block data of case_read_first_block. Static
@@ -252,35 +248,32 @@ static void case_read_first_block(void)
      * replies with a string item (see the header comment). Harmless if
      * the reply carries no string item. */
     L4_load_br(0, L4_string_items_acceptor.raw);
-    const struct L4_simple_string_item rcv_item = {
-        .c = 0,
-        .type = L4_data_type_string_item,
-        .compound = 0,
-        .length = sizeof(block_buf),
-        .ptr = (unsigned)block_buf};
+    const struct L4_simple_string_item rcv_item = {.c = 0,
+                                                   .type =
+                                                       L4_data_type_string_item,
+                                                   .compound = 0,
+                                                   .length = sizeof(block_buf),
+                                                   .ptr = (unsigned)block_buf};
     L4_load_br_string_item(1, &rcv_item);
 
     /* BLOCK_READ request: MR1 = block number, MR2..3 = string item
      * describing the 512-byte buffer (tag.u=1, tag.t=2). The driver
      * needs a matching posted receive window of its own, otherwise the
      * kernel rejects this send with message_overflow. */
-    L4_load_mr(0, (L4_msg_tag_t){.u = 1,
-                                 .t = 2,
-                                 .flags = 0,
-                                 .label = BLOCK_READ}
-                    .raw);
+    L4_load_mr(
+        0, (L4_msg_tag_t){.u = 1, .t = 2, .flags = 0, .label = BLOCK_READ}.raw);
     L4_load_mr(BLOCK_MR_READ_BLOCK_NUMBER, 0u); /* block 0: MBR */
-    const struct L4_simple_string_item snd_item = {
-        .c = 0,
-        .type = L4_data_type_string_item,
-        .compound = 0,
-        .length = sizeof(block_buf),
-        .ptr = (unsigned)block_buf};
+    const struct L4_simple_string_item snd_item = {.c = 0,
+                                                   .type =
+                                                       L4_data_type_string_item,
+                                                   .compound = 0,
+                                                   .length = sizeof(block_buf),
+                                                   .ptr = (unsigned)block_buf};
     L4_load_string_item(BLOCK_MR_READ_BUFFER, &snd_item);
 
     L4_thread_id from;
-    const L4_msg_tag_t tag = L4_ipc(sd0, sd0,
-                                    L4_timeouts(L4_never, L4_never), &from);
+    const L4_msg_tag_t tag =
+        L4_ipc(sd0, sd0, L4_timeouts(L4_never, L4_never), &from);
     ITEST_CHECK_MSG(!L4_ipc_failed(tag), "BLOCK_READ ipc failed");
     if (L4_ipc_failed(tag))
     {
