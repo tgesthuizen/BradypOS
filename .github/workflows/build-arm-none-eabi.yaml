@@ -132,12 +132,26 @@ jobs:
             echo "tag does not match project VERSION, skipping release"
           fi
 
-      - name: download release image
+      # One download step per profile (a merged pattern download would
+      # collide on the identical bradypos.bin names).
+      - name: download release image (Release)
         if: steps.check.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
           name: bradypos-image-Release
-          path: image
+          path: image-Release
+      - name: download release image (MinSizeRel-LTO)
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: bradypos-image-MinSizeRel-LTO
+          path: image-MinSizeRel-LTO
+      - name: download release image (Debug)
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: bradypos-image-Debug
+          path: image-Debug
 
       - name: create release and attach image
         if: steps.check.outputs.skip != 'true'
@@ -152,8 +166,11 @@ jobs:
         run: |
           set -e
           tag="$TAG"
-          arm-none-eabi-objcopy -I binary -O ihex -B arm \
-            --change-addresses 0x10000000 image/bradypos.bin image/bradypos.hex
+          for prof in Release MinSizeRel-LTO Debug; do
+            arm-none-eabi-objcopy -I binary -O ihex -B arm \
+              --change-addresses 0x10000000 \
+              "image-$prof/bradypos.bin" "image-$prof/bradypos.hex"
+          done
           # Release notes: commits since the previous tag (if any)
           prev=$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)
           notes=$( { echo "BradypOS release \`$tag\`."; echo
@@ -181,8 +198,11 @@ jobs:
             id=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
           fi
           echo "release id=$id for tag $tag"
-          for f in image/bradypos.bin image/bradypos.hex; do
-            name="bradypos-${tag#v}-$(basename "$f")"
+          for prof in Release MinSizeRel-LTO Debug; do
+            suffix=""
+            [ "$prof" != "Release" ] && suffix="-$prof"
+            for f in "image-$prof/bradypos.bin" "image-$prof/bradypos.hex"; do
+            name="bradypos-${tag#v}${suffix}-$(basename "$f")"
             if [ "$is_github" = 1 ]; then
               # GitHub uploads assets via a different host with octet-stream
               curl -sf -X POST -H "$auth" -H "Content-Type: application/octet-stream" \
@@ -193,4 +213,5 @@ jobs:
                    "$API_URL/repos/$REPO/releases/$id/assets?name=$name"
             fi
             echo "attached $name"
+            done
           done
