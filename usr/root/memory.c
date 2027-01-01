@@ -140,18 +140,43 @@ void init_memory_management()
                                  num_pages);
 }
 
+/* Pages currently handed out via alloc_pages()/alloc_pages_aligned()
+ * and not yet returned through free_pages(). Every hand-out and return
+ * funnels through these three wrappers (load_executable() RW segments,
+ * ROOT_ALLOC_MEM grants, mem_reclaim_owner()), so the counter stays
+ * exact. Reported to userspace via ROOT_STATS (see stats.c). */
+static size_t heap_pages_allocated;
+
 void *alloc_pages(size_t num_pages)
 {
-    return linked_list_alloc_pages(&state, num_pages);
+    void *const mem = linked_list_alloc_pages(&state, num_pages);
+    if (mem != NULL)
+        heap_pages_allocated += num_pages;
+    return mem;
 }
 
 void *alloc_pages_aligned(size_t num_pages, unsigned align_log2)
 {
-    return linked_list_alloc_pages_aligned(&state, num_pages, align_log2);
+    void *const mem =
+        linked_list_alloc_pages_aligned(&state, num_pages, align_log2);
+    if (mem != NULL)
+        heap_pages_allocated += num_pages;
+    return mem;
 }
 void free_pages(void *base, size_t num_pages)
 {
+    if (heap_pages_allocated >= num_pages)
+        heap_pages_allocated -= num_pages;
+    else
+        heap_pages_allocated = 0;
     return linked_list_free_pages(&state, base, num_pages);
+}
+
+/* Heap usage in 512-byte pages, for the ROOT_STATS reply. */
+void mem_stats(unsigned *used_pages, unsigned *total_pages)
+{
+    *used_pages = (unsigned)heap_pages_allocated;
+    *total_pages = (unsigned)state.page_count;
 }
 
 static void create_ipc_alloc_error(int errno)

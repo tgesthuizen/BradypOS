@@ -10,10 +10,14 @@
 #include <kern/thread.h>
 #include <l4/errors.h>
 #include <l4/ipc.h>
+#include <l4/kip.h>
 #include <l4/space.h>
 #include <l4/thread.h>
 #include <stddef.h>
 #include <string.h>
+
+/* Defined in kern/kip.s. */
+extern L4_kip_t the_kip;
 
 enum
 {
@@ -194,6 +198,11 @@ static void free_tcb(struct tcb_t *tcb)
     tcb_store_allocated &= ~(unsigned)(1 << idx);
 }
 
+/* Publish the live thread count in the KIP reserved word (see
+ * include/l4/kip.h, "thread_count") so userspace can read
+ * threads-used/total without a syscall (root's ROOT_STATS metric). */
+static void publish_thread_count() { the_kip.thread_count = thread_count; }
+
 static void thread_list_insert(unsigned tcb_idx, L4_thread_id global_id)
 {
     unsigned idx = thread_list_find(global_id);
@@ -207,6 +216,7 @@ static void thread_list_insert(unsigned tcb_idx, L4_thread_id global_id)
         thread_list[i] = tcb_idx;
         tcb_idx = tmp;
     }
+    publish_thread_count();
 }
 
 static void thread_list_delete(L4_thread_id global_id)
@@ -221,6 +231,7 @@ static void thread_list_delete(L4_thread_id global_id)
     for (unsigned i = idx; i + 1 < thread_count; ++i)
         thread_list[i] = thread_list[i + 1];
     --thread_count;
+    publish_thread_count();
 }
 
 struct tcb_t *create_thread(L4_thread_id global_id)

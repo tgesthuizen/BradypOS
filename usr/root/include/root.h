@@ -45,6 +45,15 @@ enum root_thread_ops
  * on success, 0 on failure. */
 #define ROOT_THREAD_DELETE 0x54
 
+/* Performance metrics: ROOT_STATS takes no arguments (u = 0, t = 0) and
+ * replies with label ROOT_STATS_RET and four untyped words:
+ *   MR1 = threads currently allocated (KIP thread_count)
+ *   MR2 = total thread budget (KIP thread_info.t)
+ *   MR3 = root heap currently allocated to userspace, in bytes
+ *   MR4 = root heap total size, in bytes
+ * Any requester may call it; it reveals no private state. */
+#define ROOT_STATS 0x55
+
 enum root_thread_create_mode
 {
     ROOT_THREAD_CREATE_CALLER_AS = 0, /* child joins the requester's AS */
@@ -88,6 +97,15 @@ enum root_thread_return_codes
     ROOT_SPAWN_RET,
     ROOT_THREAD_CREATE_RET,
     ROOT_THREAD_DELETE_RET,
+    ROOT_STATS_RET,
+};
+
+enum root_stats_reply
+{
+    root_stats_ret_threads_used = 1, /* MR1 */
+    root_stats_ret_threads_max,      /* MR2 */
+    root_stats_ret_mem_used,         /* MR3 */
+    root_stats_ret_mem_total,        /* MR4 */
 };
 
 #endif
