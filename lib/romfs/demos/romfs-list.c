@@ -57,7 +57,11 @@ void check_romfs(void *user)
             fprintf(stderr, "error: Failed to fetch file info!\n");
             break;
         }
-        printf("%s\n", info.name);
+        if (info.name_len >= sizeof(info.name))
+            printf("%s... [truncated, full length %zu]\n", info.name,
+                   info.name_len);
+        else
+            printf("%s\n", info.name);
         current_file = romfs_next_file(&mmap_iface, current_file, user);
 
     } while (current_file != ROMFS_INVALID_FILE);

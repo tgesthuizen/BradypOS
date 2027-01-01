@@ -377,8 +377,15 @@ static void handle_vfs_stat(L4_thread_id from, L4_msg_tag_t msg_tag)
     L4_load_mr(VFS_STAT_RET_SIZE, file_info.size);
     L4_load_mr(VFS_STAT_RET_TYPE,
                (unsigned)vfs_type_from_romfs(file_info.type));
+    // name_len is the full length from the image; fail cleanly when the
+    // name does not fit the reply buffer instead of truncating it.
+    if (file_info.name_len + 1 > sizeof(stat_reply_name))
+    {
+        make_ipc_error(ENAMETOOLONG);
+        return;
+    }
     // Include the terminating NUL so the receiver gets a valid C string.
-    const size_t name_len = strlen(file_info.name) + 1;
+    const size_t name_len = file_info.name_len + 1;
     memcpy(stat_reply_name, file_info.name, name_len);
     const struct L4_simple_string_item name_item = {
         .c = 0,
@@ -472,8 +479,15 @@ static void handle_vfs_readdir(L4_thread_id from, L4_msg_tag_t msg_tag)
     L4_load_mr(VFS_READDIR_RET_SIZE, target_info.size);
     L4_load_mr(VFS_READDIR_RET_OFF_NEXT,
                romfs_next_file(&romfs_ops, offset, NULL));
+    // name_len is the full length from the image; fail cleanly when the
+    // name does not fit the reply buffer instead of truncating it.
+    if (target_info.name_len + 1 > sizeof(readdir_reply_name))
+    {
+        make_ipc_error(ENAMETOOLONG);
+        return;
+    }
     // Include the terminating NUL so the receiver gets a valid C string.
-    const size_t name_len = strlen(target_info.name) + 1;
+    const size_t name_len = target_info.name_len + 1;
     memcpy(readdir_reply_name, target_info.name, name_len);
     const struct L4_simple_string_item name_item = {
         .c = 0,
