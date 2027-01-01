@@ -88,26 +88,36 @@ static int relocate_elf_file(struct libelf_state *state)
         }
     }
 
-    (void)rel_sz;
-    (void)total_rel_sz;
-    (void)relcount;
-    // TODO: Respect total_rel_sz, relcount and rel_sz instead of implicit
-    // assumptions made below
+    // A PT_DYNAMIC segment without a DT_REL tag -- or with a DT_REL address
+    // outside every loaded segment -- leaves current_reloc NULL; there is
+    // nothing to relocate in that case.
+    if (!current_reloc)
+        return LIBELF_OK;
 
-    for (; current_reloc->r_info != R_ARM_NONE; ++current_reloc)
+    // Walk exactly the entries described by DT_RELSZ/DT_RELENT: the linker
+    // does not emit an R_ARM_NONE terminator inside .rel.dyn, so scanning
+    // for one runs past the table into unrelated data. Fall back to
+    // DT_RELCOUNT when RELSZ/RELENT are absent.
+    size_t num_relocs = relcount;
+    if (rel_sz && total_rel_sz)
+        num_relocs = total_rel_sz / rel_sz;
+
+    for (size_t i = 0; i < num_relocs; ++i, ++current_reloc)
     {
         switch (current_reloc->r_info)
         {
+        case R_ARM_NONE:
+            break;
         case R_ARM_RELATIVE:
         {
             Elf32_Addr *reloc_pos =
                 linked_to_loaded_addr(state, current_reloc->r_offset);
+            if (!reloc_pos)
+                return LIBELF_UNKNOWN_RELOC;
             *reloc_pos = (Elf32_Addr)linked_to_loaded_addr(state, *reloc_pos);
         }
         break;
         default:
-            // Oops
-            ;
             return LIBELF_UNKNOWN_RELOC;
         }
     }
@@ -188,7 +198,9 @@ int load_elf_file(const struct libelf_ops *ops, struct libelf_state *state,
         }
     }
 
-    relocate_elf_file(state);
+    err = relocate_elf_file(state);
+    if (err)
+        return err;
     state->entry_point =
         (uintptr_t)linked_to_loaded_addr(state, elf_hdr.e_entry);
 
