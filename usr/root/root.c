@@ -45,7 +45,11 @@ enum
      * server +UTCB_ALIGN, privileged-spawn blocks at +384/+960
      * (usr/root/exec.c). */
     UTCB_ALIGN = 192,
-    ROMFS_SERVER_STACK_SIZE = 512,
+    /* The romfs server handlers keep one or two struct romfs_file_info
+     * (ROMFS_NAME_MAX + fields each) on their stack plus libromfs' own
+     * locals; 512 bytes overflowed and corrupted adjacent .bss once the
+     * name buffer grew from 16 to ROMFS_NAME_MAX bytes. */
+    ROMFS_SERVER_STACK_SIZE = 1024,
 };
 static unsigned char romfs_server_stack[ROMFS_SERVER_STACK_SIZE]
     __attribute__((aligned(16)));

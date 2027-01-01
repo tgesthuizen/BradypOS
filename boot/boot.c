@@ -164,8 +164,10 @@ int main()
         if (!romfs_file_info(&romfs_rom_mapping, current_file, &file_info,
                              NULL))
             continue;
-        // This is safe: The buffer for the filename is at least 16 bytes long
-        if (memcmp(file_info.name, sbin_dir_name, sizeof(sbin_dir_name)) == 0)
+        // Compare the full name length: file_info.name may be truncated
+        // for names longer than ROMFS_NAME_MAX - 1 (lib/romfs).
+        if (file_info.name_len == sizeof(sbin_dir_name) - 1 &&
+            memcmp(file_info.name, sbin_dir_name, file_info.name_len) == 0)
         {
             sbin_dir = current_file;
             break;
